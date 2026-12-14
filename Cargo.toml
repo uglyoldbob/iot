@@ -109,8 +109,8 @@ features = ["default-rustls"]
 [dependencies.ocsp]
 git = "https://github.com/uglyoldbob/ocsp-rs"
 
-[dependencies.p256]
-version = "0.13.2"
+[dependencies.p384]
+version = "0.13.1"
 features = ["ecdsa"]
 
 [dependencies.pkcs8]

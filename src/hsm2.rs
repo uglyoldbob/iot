@@ -6,7 +6,7 @@ use std::{
 };
 
 use cert_common::{
-    oid::{OID_ECDSA_P256_SHA256_SIGNING, OID_PKCS1_SHA256_RSA_ENCRYPTION},
+    oid::{OID_ECDSA_P384_SHA384_SIGNING, OID_PKCS1_SHA256_RSA_ENCRYPTION},
     HttpsSigningMethod,
 };
 use cryptoki::object::Attribute;
@@ -38,10 +38,10 @@ pub enum KeyPair {
     RsaSha256(RsaSha256Keypair),
     /// An rsa sha256 keypair in software
     SoftRsaSha256(SsmRsaSha256Keypair),
-    /// An ecdsa sha256 keypair in software
-    SoftEcdsaSha256(SsmEcdsaSha256Keypair),
-    /// An ecdsa sha256 keypair
-    EcdsaSha256(EcdsaSha256Keypair),
+    /// An ecdsa sha384 keypair in software
+    SoftEcdsaSha384(SsmEcdsaSha384Keypair),
+    /// An ecdsa sha384 keypair
+    EcdsaSha384(EcdsaSha384Keypair),
 }
 
 impl KeyPair {
@@ -67,27 +67,27 @@ impl rcgen::RemoteKeyPair for KeyPair {
     fn public_key(&self) -> &[u8] {
         match self {
             KeyPair::RsaSha256(m) => m.public_key(),
-            KeyPair::EcdsaSha256(m) => m.public_key(),
+            KeyPair::EcdsaSha384(m) => m.public_key(),
             KeyPair::SoftRsaSha256(m) => m.public_key(),
-            KeyPair::SoftEcdsaSha256(m) => m.public_key(),
+            KeyPair::SoftEcdsaSha384(m) => m.public_key(),
         }
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         match self {
             KeyPair::RsaSha256(m) => m.sign(msg),
-            KeyPair::EcdsaSha256(m) => m.sign(msg),
+            KeyPair::EcdsaSha384(m) => m.sign(msg),
             KeyPair::SoftRsaSha256(m) => m.sign(msg),
-            KeyPair::SoftEcdsaSha256(m) => m.sign(msg),
+            KeyPair::SoftEcdsaSha384(m) => m.sign(msg),
         }
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
         match self {
             KeyPair::RsaSha256(m) => m.algorithm(),
-            KeyPair::EcdsaSha256(m) => m.algorithm(),
+            KeyPair::EcdsaSha384(m) => m.algorithm(),
             KeyPair::SoftRsaSha256(m) => m.algorithm(),
-            KeyPair::SoftEcdsaSha256(m) => m.algorithm(),
+            KeyPair::SoftEcdsaSha384(m) => m.algorithm(),
         }
     }
 }
@@ -101,9 +101,9 @@ pub struct EcdsaSignature {
     pub s: der::asn1::Uint,
 }
 
-/// An ecdsa sha-256 ssm keypair
+/// An ecdsa sha-384 ssm keypair
 #[derive(Clone, Debug)]
-pub struct SsmEcdsaSha256Keypair {
+pub struct SsmEcdsaSha384Keypair {
     /// The cert contents
     cert: Vec<u8>,
     /// The actual public key
@@ -112,9 +112,9 @@ pub struct SsmEcdsaSha256Keypair {
     label: String,
 }
 
-impl KeyPairTrait for SsmEcdsaSha256Keypair {
+impl KeyPairTrait for SsmEcdsaSha384Keypair {
     fn keypair(&self) -> rcgen::KeyPair {
-        let alg = rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P256_SHA256_SIGNING.components())
+        let alg = rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components())
             .unwrap();
         let p = rustls_pki_types::PrivatePkcs8KeyDer::from(self.cert.clone());
         rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&p, alg).unwrap()
@@ -125,18 +125,18 @@ impl KeyPairTrait for SsmEcdsaSha256Keypair {
     }
 
     fn https_algorithm(&self) -> Option<HttpsSigningMethod> {
-        Some(HttpsSigningMethod::EcdsaSha256)
+        Some(HttpsSigningMethod::EcdsaSha384)
     }
 }
 
-impl rcgen::RemoteKeyPair for SsmEcdsaSha256Keypair {
+impl rcgen::RemoteKeyPair for SsmEcdsaSha384Keypair {
     fn public_key(&self) -> &[u8] {
         &self.pubkey
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-        use p256::pkcs8::DecodePrivateKey;
+        use p384::ecdsa::{signature::Signer, Signature, SigningKey};
+        use p384::pkcs8::DecodePrivateKey;
 
         // Parse the private key from PKCS#8 DER format
         let signing_key =
@@ -150,13 +150,13 @@ impl rcgen::RemoteKeyPair for SsmEcdsaSha256Keypair {
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P256_SHA256_SIGNING.components()).unwrap()
+        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
     }
 }
 
-/// An ecdsa sha-256 hsm keypair
+/// An ecdsa sha-384 hsm keypair
 #[derive(Clone, Debug)]
-pub struct EcdsaSha256Keypair {
+pub struct EcdsaSha384Keypair {
     /// The handle for the public key
     _public: cryptoki::object::ObjectHandle,
     /// The handle for the private key
@@ -169,7 +169,7 @@ pub struct EcdsaSha256Keypair {
     hsm: Arc<crate::hsm2::HsmInner>,
 }
 
-impl KeyPairTrait for EcdsaSha256Keypair {
+impl KeyPairTrait for EcdsaSha384Keypair {
     fn keypair(&self) -> rcgen::KeyPair {
         rcgen::KeyPair::from_remote(Box::new(self.clone())).unwrap()
     }
@@ -179,7 +179,7 @@ impl KeyPairTrait for EcdsaSha256Keypair {
     }
 
     fn https_algorithm(&self) -> Option<HttpsSigningMethod> {
-        Some(HttpsSigningMethod::EcdsaSha256)
+        Some(HttpsSigningMethod::EcdsaSha384)
     }
 }
 
@@ -201,7 +201,7 @@ impl rcgen::RemoteKeyPair for SsmRsaSha256Keypair {
     }
 }
 
-impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
+impl rcgen::RemoteKeyPair for EcdsaSha384Keypair {
     fn public_key(&self) -> &[u8] {
         &self.pubkey
     }
@@ -209,7 +209,7 @@ impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         let session = self.hsm.session.lock().unwrap();
         let hash = session
-            .digest(&cryptoki::mechanism::Mechanism::Sha256, &msg)
+            .digest(&cryptoki::mechanism::Mechanism::Sha384, &msg)
             .map_err(|_| rcgen::Error::RemoteKeyError)?;
 
         let r = session.sign(&cryptoki::mechanism::Mechanism::Ecdsa, self.private, &hash);
@@ -219,8 +219,8 @@ impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
         })?;
 
         let sig = EcdsaSignature {
-            r: der::asn1::Uint::new(&raw[0..32]).unwrap(),
-            s: der::asn1::Uint::new(&raw[32..64]).unwrap(),
+            r: der::asn1::Uint::new(&raw[0..48]).unwrap(),
+            s: der::asn1::Uint::new(&raw[48..96]).unwrap(),
         };
 
         use der::Encode;
@@ -230,7 +230,7 @@ impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P256_SHA256_SIGNING.components()).unwrap()
+        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
     }
 }
 
@@ -388,15 +388,15 @@ impl SecurityModuleTrait for Ssm {
                 };
                 Some(KeyPair::SoftRsaSha256(k))
             }
-            HttpsSigningMethod::EcdsaSha256 => {
+            HttpsSigningMethod::EcdsaSha384 => {
                 let rand = ring::rand::SystemRandom::new();
                 let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(
-                    &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                    &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
                     &rand,
                 )
                 .ok()?;
                 let keypair = ring::signature::EcdsaKeyPair::from_pkcs8(
-                    &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                    &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
                     doc.as_ref(),
                     &rand,
                 )
@@ -405,14 +405,14 @@ impl SecurityModuleTrait for Ssm {
                 let newpath = self.path.join(name);
                 let mut f = std::fs::File::create(newpath).ok()?;
                 f.write_all(&cert).ok()?;
-                let k = SsmEcdsaSha256Keypair {
+                let k = SsmEcdsaSha384Keypair {
                     cert,
                     pubkey: ring::signature::KeyPair::public_key(&keypair)
                         .as_ref()
                         .to_vec(),
                     label: name.to_string(),
                 };
-                Some(KeyPair::SoftEcdsaSha256(k))
+                Some(KeyPair::SoftEcdsaSha384(k))
             }
         }
     }
@@ -426,16 +426,16 @@ impl SecurityModuleTrait for Ssm {
         let mut contents = Vec::new();
         f.read_to_end(&mut contents).ok()?;
         if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(
-            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
             &contents,
             &rand,
         ) {
-            let k = SsmEcdsaSha256Keypair {
+            let k = SsmEcdsaSha384Keypair {
                 cert: contents,
                 pubkey: ring::signature::KeyPair::public_key(&kp).as_ref().to_vec(),
                 label: label.to_string(),
             };
-            Some(KeyPair::SoftEcdsaSha256(k))
+            Some(KeyPair::SoftEcdsaSha384(k))
         } else if let Ok(kp) = rsa::RsaPrivateKey::from_pkcs1_der(&contents) {
             let pubkey = rsa::RsaPublicKey::from(kp.clone());
             let pubbytes = rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&pubkey)
@@ -574,8 +574,8 @@ impl SecurityModuleTrait for Hsm {
                 }
                 cryptoki::object::KeyType::EC => {
                     let pubkey = get_ecdsa_public_key(&session, public);
-                    //TODO Pick the correct ecdsa keypair instead of assuming sha256
-                    Some(KeyPair::EcdsaSha256(EcdsaSha256Keypair {
+                    //TODO Pick the correct ecdsa keypair instead of assuming sha384
+                    Some(KeyPair::EcdsaSha384(EcdsaSha384Keypair {
                         _public: public,
                         private,
                         pubkey,
@@ -675,14 +675,14 @@ impl SecurityModuleTrait for Hsm {
                 };
                 Some(KeyPair::RsaSha256(rkp))
             }
-            HttpsSigningMethod::EcdsaSha256 => {
+            HttpsSigningMethod::EcdsaSha384 => {
                 let mechanism = cryptoki::mechanism::Mechanism::EccKeyPairGen;
 
                 let pub_key_template = vec![
                     cryptoki::object::Attribute::Token(true),
                     cryptoki::object::Attribute::Label(name.as_bytes().to_vec()),
                     cryptoki::object::Attribute::EcParams(vec![
-                        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+                        0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22,
                     ]),
                     cryptoki::object::Attribute::Private(false),
                     cryptoki::object::Attribute::Encrypt(true),
@@ -700,14 +700,14 @@ impl SecurityModuleTrait for Hsm {
                     .expect("Failed to generate keypair");
                 let pubvec = get_ecdsa_public_key(&session, public);
 
-                let rkp = EcdsaSha256Keypair {
+                let rkp = EcdsaSha384Keypair {
                     _public: public,
                     private,
                     pubkey: pubvec,
                     hsm: self.inner.clone(),
                     label: name.to_string(),
                 };
-                Some(KeyPair::EcdsaSha256(rkp))
+                Some(KeyPair::EcdsaSha384(rkp))
             }
         }
     }

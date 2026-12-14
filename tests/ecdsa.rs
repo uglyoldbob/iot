@@ -12,7 +12,7 @@
 //! - Cross-library signature verification and compatibility testing
 //! - Both fixed-length and ASN.1 DER encoded signature formats
 //!
-//! All tests use the P-256 curve with SHA-256 hashing for consistency
+//! All tests use the P-384 curve with SHA-384 hashing for consistency
 //! across different cryptographic implementations.
 
 #[path = "../src/hsm2.rs"]
@@ -34,19 +34,19 @@ use ring::signature::EcdsaSigningAlgorithm;
 /// Test ECDSA signature generation using the rcgen library for X.509 certificates
 ///
 /// This test validates:
-/// 1. ECDSA P-256 key pair generation using rcgen
+/// 1. ECDSA P-384 key pair generation using rcgen
 /// 2. Self-signed certificate creation with ECDSA signatures
 /// 3. X.509 certificate parsing and signature extraction
 /// 4. Public key raw format validation
 ///
-/// The test uses PKCS_ECDSA_P256_SHA256 algorithm for certificate signing.
+/// The test uses PKCS_ECDSA_P384_SHA384 algorithm for certificate signing.
 #[test]
 fn ecdsa_with_rcgen() {
-    // Use ECDSA P-256 with SHA-256 for certificate signing
-    let alg = &rcgen::PKCS_ECDSA_P256_SHA256;
+    // Use ECDSA P-384 with SHA-384 for certificate signing
+    let alg = &rcgen::PKCS_ECDSA_P384_SHA384;
 
     // Generate a new ECDSA key pair
-    let kp = rcgen::KeyPair::generate().unwrap();
+    let kp = rcgen::KeyPair::generate_for(alg).unwrap();
 
     // Create certificate parameters with a test subject
     let cp = rcgen::CertificateParams::new(vec!["whatever".to_string()]).unwrap();
@@ -71,13 +71,13 @@ fn ecdsa_with_rcgen() {
 /// Test ECDSA signature generation and verification using Ring with fixed-length signatures
 ///
 /// This test validates:
-/// 1. ECDSA P-256 key pair generation using Ring's cryptographic library
+/// 1. ECDSA P-384 key pair generation using Ring's cryptographic library
 /// 2. PKCS#8 key encoding and decoding
-/// 3. Fixed-length signature generation (64 bytes for P-256)
+/// 3. Fixed-length signature generation (96 bytes for P-384)
 /// 4. Signature verification using the public key
 /// 5. Round-trip consistency of sign-then-verify operations
 ///
-/// Uses ECDSA_P256_SHA256_FIXED_SIGNING for deterministic 64-byte signatures.
+/// Uses ECDSA_P384_SHA384_FIXED_SIGNING for deterministic 96-byte signatures.
 #[test]
 fn ecdsa_with_ring() {
     use ring::signature::KeyPair;
@@ -85,8 +85,8 @@ fn ecdsa_with_ring() {
     // Initialize secure random number generator
     let rng = ring::rand::SystemRandom::new();
 
-    // Use ECDSA P-256 with SHA-256 for fixed-length signatures
-    let alg = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+    // Use ECDSA P-384 with SHA-384 for fixed-length signatures
+    let alg = &ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
 
     // Generate PKCS#8-encoded key pair
     let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
@@ -105,7 +105,7 @@ fn ecdsa_with_ring() {
         5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8,
     ];
 
-    // Generate ECDSA signature (should be 64 bytes for P-256)
+    // Generate ECDSA signature (should be 96 bytes for P-384)
     let sig = kp.sign(&rng, &data).unwrap();
     println!(
         "The signature is {} {:02x?}",
@@ -118,7 +118,7 @@ fn ecdsa_with_ring() {
 
     // Create verification key with fixed-length signature algorithm
     let peer_public_key = ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ECDSA_P256_SHA256_FIXED,
+        &ring::signature::ECDSA_P384_SHA384_FIXED,
         peer_public_key_bytes,
     );
 
@@ -129,13 +129,13 @@ fn ecdsa_with_ring() {
 /// Test ECDSA signature generation using Ring with ASN.1 DER encoding
 ///
 /// This test validates:
-/// 1. ECDSA P-256 key pair generation with ASN.1 DER signature encoding
+/// 1. ECDSA P-384 key pair generation with ASN.1 DER signature encoding
 /// 2. Cross-library signature parsing (Ring -> HSM2 signature structures)
 /// 3. ASN.1 DER signature format validation and decoding
 /// 4. Signature verification with ASN.1 encoded signatures
 /// 5. Debug output formatting for signatures and public keys
 ///
-/// Uses ECDSA_P256_SHA256_ASN1_SIGNING for variable-length ASN.1 DER signatures.
+/// Uses ECDSA_P384_SHA384_ASN1_SIGNING for variable-length ASN.1 DER signatures.
 #[test]
 fn ecdsa_with_ring2() {
     use ring::signature::KeyPair;
@@ -143,8 +143,8 @@ fn ecdsa_with_ring2() {
     // Initialize secure random number generator
     let rng = ring::rand::SystemRandom::new();
 
-    // Use ECDSA P-256 with SHA-256 for ASN.1 DER signatures
-    let alg = &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING;
+    // Use ECDSA P-384 with SHA-384 for ASN.1 DER signatures
+    let alg = &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING;
 
     // Generate PKCS#8-encoded key pair
     let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
@@ -187,7 +187,7 @@ fn ecdsa_with_ring2() {
 
     // Create verification key with ASN.1 signature algorithm
     let peer_public_key = ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ECDSA_P256_SHA256_ASN1,
+        &ring::signature::ECDSA_P384_SHA384_ASN1,
         peer_public_key_bytes,
     );
 
@@ -274,7 +274,7 @@ library.reset_on_fork = false
 
     // Generate ECDSA key pair for HTTPS certificate signing
     let kp = hsm
-        .generate_https_keypair("testing", cert_common::HttpsSigningMethod::EcdsaSha256, 256)
+        .generate_https_keypair("testing", cert_common::HttpsSigningMethod::EcdsaSha384, 384)
         .unwrap();
 
     // Generate test data for signing (1023 bytes of random password data)
@@ -303,7 +303,7 @@ library.reset_on_fork = false
 
     // Create Ring verification key for cross-library validation
     let peer_public_key = ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ECDSA_P256_SHA256_ASN1,
+        &ring::signature::ECDSA_P384_SHA384_ASN1,
         peer_public_key_bytes,
     );
 

@@ -14,7 +14,7 @@ Examine a certificate signing request der format
 
 
 Generate an ecdsa private key
-`openssl ecparam -name prime256v1 -genkey -noout -out private.ec.key`
+`openssl ecparam -name secp384r1 -genkey -noout -out private.ec.key`
 
 Generate a certificate to be signed by a certificate authority:
 ```

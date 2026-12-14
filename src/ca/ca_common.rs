@@ -1621,8 +1621,8 @@ impl CaCertificateStorage {
                         let alg_b = cert_common::oid::Oid::from_const(cid);
                         let alg = if alg_b == *cert_common::oid::OID_PKCS1_SHA256_RSA_ENCRYPTION {
                             HttpsSigningMethod::RsaSha256
-                        } else if alg_b == *cert_common::oid::OID_ECDSA_P256_SHA256_SIGNING {
-                            HttpsSigningMethod::EcdsaSha256
+                        } else if alg_b == *cert_common::oid::OID_ECDSA_P384_SHA384_SIGNING {
+                            HttpsSigningMethod::EcdsaSha384
                         } else {
                             panic!("Unknown signing algorithm : {:?}", alg_b);
                         };
@@ -5945,7 +5945,7 @@ impl RawCsrRequest {
                     let param = if alg == OID_PKCS1_SHA256_RSA_ENCRYPTION.to_yasna() {
                         r.next().read_null()?;
                         Ok(der::asn1::Any::null())
-                    } else if alg == OID_ECDSA_P256_SHA256_SIGNING.to_yasna() {
+                    } else if alg == OID_ECDSA_P384_SHA384_SIGNING.to_yasna() {
                         Ok(der::asn1::Any::null())
                     } else {
                         Err(yasna::ASN1Error::new(yasna::ASN1ErrorKind::Invalid))
@@ -6121,8 +6121,8 @@ impl InternalSignature {
         sig: Vec<u8>,
     ) -> Self {
         let key = match algorithm {
-            HttpsSigningMethod::EcdsaSha256 => ring::signature::UnparsedPublicKey::new(
-                &ring::signature::ECDSA_P256_SHA256_ASN1,
+            HttpsSigningMethod::EcdsaSha384 => ring::signature::UnparsedPublicKey::new(
+                &ring::signature::ECDSA_P384_SHA384_ASN1,
                 key,
             ),
             HttpsSigningMethod::RsaSha256 => ring::signature::UnparsedPublicKey::new(

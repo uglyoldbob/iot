@@ -745,8 +745,8 @@ async fn main() {
                                 .name("object")
                                 .value(utility::build_toml_string(&toml))
                         });
-                        f.input(|i| i.type_("hidden").name("method").value("EcdsaSha256"));
-                        f.button(|b| b.text("EcdsaSha256"))
+                        f.input(|i| i.type_("hidden").name("method").value("EcdsaSha384"));
+                        f.button(|b| b.text("EcdsaSha384"))
                     });
                     b.line_break(|lb| lb);
                     b
@@ -762,9 +762,9 @@ async fn main() {
                             config.sign_method =
                                 CertificateSigningMethod::Https(HttpsSigningMethod::RsaSha256);
                         }
-                        "EcdsaSha256" => {
+                        "EcdsaSha384" => {
                             config.sign_method =
-                                CertificateSigningMethod::Https(HttpsSigningMethod::EcdsaSha256);
+                                CertificateSigningMethod::Https(HttpsSigningMethod::EcdsaSha384);
                         }
                         _ => {
                             return cgi::html_response(500, "Invalid signing method");

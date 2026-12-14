@@ -70,8 +70,8 @@ async fn handle_ca_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
                                         HttpsSigningMethod::RsaSha256 => {
                                             b.onclick("wasm_bindgen.generate_csr_rsa_sha256()");
                                         }
-                                        HttpsSigningMethod::EcdsaSha256 => {
-                                            b.onclick("wasm_bindgen.generate_csr_ecdsa_sha256()");
+                                        HttpsSigningMethod::EcdsaSha384 => {
+                                            b.onclick("wasm_bindgen.generate_csr_ecdsa_sha384()");
                                         }
                                     }
                                     CertificateSigningMethod::Ssh(m) => {
@@ -321,8 +321,8 @@ async fn handle_ca_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
                                                 HttpsSigningMethod::RsaSha256 => {
                                                     b.onclick("wasm_bindgen.generate_csr_rsa_sha256()");
                                                 }
-                                                HttpsSigningMethod::EcdsaSha256 => {
-                                                    b.onclick("wasm_bindgen.generate_csr_ecdsa_sha256()");
+                                                HttpsSigningMethod::EcdsaSha384 => {
+                                                    b.onclick("wasm_bindgen.generate_csr_ecdsa_sha384()");
                                                 }
                                             }
                                             CertificateSigningMethod::Ssh(m) => {

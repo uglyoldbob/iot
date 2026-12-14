@@ -938,7 +938,7 @@ dependencies = [
 [[package]]
 name = "cert-common"
 version = "0.2.6"
-source = "git+https://github.com/uglyoldbob/cert-common.git#cd253d329e4e175b786ac74448d58cb1d177f54f"
+source = "git+https://github.com/uglyoldbob/cert-common.git#a20a3e3994f103a30190f2c06fc74f955a3c2035"
 dependencies = [
  "cms",
  "const-oid",
@@ -5203,7 +5203,7 @@ dependencies = [
  "nix 0.28.0",
  "ocsp",
  "openssl",
- "p256",
+ "p384",
  "pcsc",
  "pem",
  "pin-project-lite",

@@ -9,7 +9,7 @@
 //! - CA (Certificate Authority) setup and certificate signing workflows
 //! - PKI (Public Key Infrastructure) hierarchical certificate management
 //! - HTTPS certificate generation and validation
-//! - Cryptographic signature testing (RSA-SHA256, ECDSA-SHA256)
+//! - Cryptographic signature testing (RSA-SHA256, ECDSA-SHA384)
 //! - Certificate Signing Request (CSR) processing and validation
 //! - Web interface endpoint testing for certificate management
 //! - Configuration file handling and persistence
@@ -139,7 +139,7 @@ fn from_certificate_type_answers() {
     }
 }
 
-/// Test HTTPS certificate signing methods (RSA-SHA256 and ECDSA-SHA256)
+/// Test HTTPS certificate signing methods (RSA-SHA256 and ECDSA-SHA384)
 #[test]
 fn https_signing() {
     let ai = x509_cert::spki::AlgorithmIdentifier::<()> {
@@ -157,11 +157,11 @@ fn https_signing() {
     assert_eq!(h, cert_common::HttpsSigningMethod::RsaSha256);
 
     let ai = x509_cert::spki::AlgorithmIdentifier::<()> {
-        oid: x509_cert::spki::ObjectIdentifier::new("1.2.840.10045.4.3.2").unwrap(),
+        oid: x509_cert::spki::ObjectIdentifier::new("1.2.840.10045.4.3.3").unwrap(),
         parameters: None,
     };
     let h: cert_common::HttpsSigningMethod = ai.try_into().unwrap();
-    assert_eq!(h, cert_common::HttpsSigningMethod::EcdsaSha256);
+    assert_eq!(h, cert_common::HttpsSigningMethod::EcdsaSha384);
 
     let y: Result<cert_common::HttpsSigningMethod, ()> = cert_common::oid::OID_AES_256_CBC
         .clone()
@@ -1424,7 +1424,7 @@ async fn build_ca() -> Result<(), Box<dyn std::error::Error>> {
 
     let methods = vec![
         cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::RsaSha256),
-        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha256),
+        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha384),
     ];
 
     run_ca(methods, |config| async { config }).await.unwrap();
@@ -1442,7 +1442,7 @@ async fn build_pki() -> Result<(), Box<dyn std::error::Error>> {
 
     let methods = vec![
         cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::RsaSha256),
-        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha256),
+        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha384),
     ];
 
     run_ca(methods, |mut config| async {
