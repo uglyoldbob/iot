@@ -17,6 +17,19 @@
 #[path = "../src/tpm2.rs"]
 mod tpm2;
 
+#[path = "../src/applets/mod.rs"]
+mod applets;
+
+#[path = "../src/ca/ca_common.rs"]
+mod ca;
+
+#[path = "../src/hsm2.rs"]
+mod hsm2;
+
+#[path = "../src/main_config.rs"]
+mod main_config;
+pub use main_config::MainConfiguration;
+
 #[path = "../src/utility.rs"]
 mod utility;
 

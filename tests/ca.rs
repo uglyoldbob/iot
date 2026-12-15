@@ -20,6 +20,9 @@
 #[path = "../src/hsm2.rs"]
 mod hsm2;
 
+#[path = "../src/applets/mod.rs"]
+mod applets;
+
 #[path = "../src/ca/ca_common.rs"]
 mod ca;
 
@@ -1029,7 +1032,7 @@ async fn run_web_checks(
         .await
         .expect("No content");
     println!("Individual cert is {}", t);
-    assert_eq!(true, predicate::str::contains("Sign this request").eval(&t));
+    assert_eq!(true, predicate::str::contains("Sign This Request").eval(&t));
 
     let t = reqwest::Client::builder()
         .add_root_certificate(cert.clone())
@@ -1385,7 +1388,13 @@ where
         {
             use futures::FutureExt;
             use predicates::prelude::*;
-            //Wait until the service is ready by polling it
+            //Wait until the service is ready by polling it. Only a successful
+            //response counts as ready: a transport level response from anything
+            //else (a proxy error page, for example) must not be mistaken for a
+            //started service, otherwise the checks below fail later on with a
+            //confusingly unrelated error.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+            let mut last_attempt = "no attempt made".to_string();
             loop {
                 tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
                 let c = reqwest::Client::new();
@@ -1396,14 +1405,33 @@ where
                 .await;
                 match d {
                     Ok(Ok(t)) => {
-                        let t2 = t.text().await.expect("No text?");
-                        break;
+                        let status = t.status();
+                        if status.is_success() {
+                            service::log::debug!("Service ready with status {}", status);
+                            break;
+                        }
+                        let body: String = t
+                            .text()
+                            .await
+                            .unwrap_or_default()
+                            .chars()
+                            .take(200)
+                            .collect();
+                        last_attempt = format!("status {} body {:?}", status, body);
+                        service::log::error!("Service not ready, {}", last_attempt);
                     }
-                    Ok(Err(e)) => {}
-                    Err(e) => {
-                        service::log::error!("Timeout polling the service: {}", e);
-                        panic!("Timeout polling the service: {}", e);
+                    Ok(Err(e)) => {
+                        last_attempt = format!("request error {}", e);
+                        service::log::debug!("Service not accepting requests: {}", last_attempt);
                     }
+                    Err(_) => {
+                        last_attempt = "request timed out after 10 seconds".to_string();
+                        service::log::error!("{}", last_attempt);
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    service::log::error!("Timed out polling the service: {}", last_attempt);
+                    panic!("Timed out polling the service: {}", last_attempt);
                 }
             }
             //now run all the checks

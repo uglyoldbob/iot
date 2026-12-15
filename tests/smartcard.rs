@@ -6,6 +6,9 @@
 #[path = "../src/hsm2.rs"]
 mod hsm2;
 
+#[path = "../src/applets/mod.rs"]
+mod applets;
+
 #[path = "../src/ca/ca_common.rs"]
 mod ca;
 

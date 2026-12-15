@@ -11,6 +11,9 @@ use std::{
 #[path = "../src/hsm2.rs"]
 mod hsm2;
 
+#[path = "../src/applets/mod.rs"]
+mod applets;
+
 #[path = "../src/ca/ca_common.rs"]
 mod ca;
 
@@ -30,7 +33,8 @@ use tokio_rustls::rustls::{server::WebPkiClientVerifier, RootCertStore, ServerCo
 use crate::{
     ca::CaCertificate,
     main_config::HttpsSettings,
-    webserver::{ExtraContext, UserCert, UserCerts, WebHandlerTrait, WebResponse, WebRouter},
+    utility::{PostContent, UserCert, UserCerts},
+    webserver::{ExtraContext, WebHandlerTrait, WebResponse, WebRouter},
 };
 
 #[path = "../src/utility.rs"]
@@ -205,7 +209,7 @@ async fn handle<'a>(
     }
     let webrequest_data = post_data.clone().unwrap_or_default();
 
-    let post_data = webserver::PostContent::new(post_data, rparts.headers.to_owned());
+    let post_data = utility::PostContent::new(post_data, rparts.headers.to_owned());
 
     let mut get_map = HashMap::new();
     let get_data = rparts.uri.query().unwrap_or("");
