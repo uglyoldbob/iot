@@ -2426,17 +2426,23 @@ async fn build_ocsp_response(
     for r in req.tbs_request.request_list {
         service::log::info!("Looking up a certificate");
         let stat = ca.get_cert_status(&root_x509_cert, &r.certid).await;
-        if let Ok(stat) = stat {
-            let resp = ocsp::response::OneResp {
-                cid: r.certid,
-                cert_status: stat,
-                this_update: ocsp::common::asn1::GeneralizedTime::now(),
-                next_update: None,
-                one_resp_ext: None,
-            };
-            responses.push(resp);
-        } else {
-            todo!();
+        match stat {
+            Ok(stat) => {
+                let resp = ocsp::response::OneResp {
+                    cid: r.certid,
+                    cert_status: stat,
+                    this_update: ocsp::common::asn1::GeneralizedTime::now(),
+                    next_update: None,
+                    one_resp_ext: None,
+                };
+                responses.push(resp);
+            }
+            Err(()) => {
+                // The certid asked for something that cannot be computed here, such as a
+                // hash algorithm that is not supported
+                service::log::error!("Unable to determine the status of a certificate");
+                return Err(ocsp::response::OcspRespStatus::MalformedReq);
+            }
         }
     }
     if let Some(extensions) = req.tbs_request.request_ext {
@@ -2445,6 +2451,13 @@ async fn build_ocsp_response(
                 ocsp::common::ocsp::OcspExt::Nonce { nonce: n } => nonce = Some(n),
                 ocsp::common::ocsp::OcspExt::CrlRef { url, num, time } => {
                     crl = Some((url, num, time));
+                }
+                // RFC 6960 4.1.2, an extension that the responder does not act on is
+                // ignored. This responder only produces basic responses signed with the
+                // certificate authority key, so none of the remaining extensions change
+                // the response
+                other => {
+                    service::log::info!("Ignoring ocsp request extension {other:?}");
                 }
             }
         }

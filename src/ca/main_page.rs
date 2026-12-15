@@ -232,7 +232,11 @@ fn android_app_anchor(
     s: &WebPageContext,
     nav_section: &mut html::text_content::builders::DivisionBuilder,
 ) {
-    let name = ca.public_names.first().unwrap();
+    //The deep link needs the public name of the service, which an inferior ca of a pki
+    //does not have. Without one there is nothing to link to
+    let Some(name) = ca.public_names.first() else {
+        return;
+    };
     let intenturl = match s.delivery {
         crate::main_config::PageDelivery::Cgi => {
             format!("{}{}/rust-iot.cgi", name.domain, name.subdomain)
@@ -842,29 +846,33 @@ async fn handle_ca_main_user_page(
                             });
                             d2
                         });
-                        d.division(|d2| {
-                            d2.style("background: white; border-radius: 12px; padding: 24px; border: 2px solid #e2e8f0; transition: all 0.2s ease;");
-                            d2.division(|d3| {
-                                d3.style("display: flex; align-items: center; gap: 12px; margin-bottom: 16px;");
-                                d3.division(|d4| {
-                                    d4.style("width: 48px; height: 48px; background: linear-gradient(135deg, #f7fafc 0%, #edf2f7 100%); border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 24px;");
-                                    d4.text("📝");
-                                    d4
+                        //The android deep link is built from a public name, which only a
+                        //standalone ca has. A member ca of a pki does not offer the card
+                        if !ca.public_names.is_empty() {
+                            d.division(|d2| {
+                                d2.style("background: white; border-radius: 12px; padding: 24px; border: 2px solid #e2e8f0; transition: all 0.2s ease;");
+                                d2.division(|d3| {
+                                    d3.style("display: flex; align-items: center; gap: 12px; margin-bottom: 16px;");
+                                    d3.division(|d4| {
+                                        d4.style("width: 48px; height: 48px; background: linear-gradient(135deg, #f7fafc 0%, #edf2f7 100%); border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 24px;");
+                                        d4.text("📝");
+                                        d4
+                                    });
+                                    d3.division(|d4| {
+                                        d4.style("font-size: 18px; font-weight: 700; color: #1a202c;").text("Register in Android app")
+                                    });
+                                    d3
                                 });
-                                d3.division(|d4| {
-                                    d4.style("font-size: 18px; font-weight: 700; color: #1a202c;").text("Register in Android app")
+                                d2.division(|d3| {
+                                    d3.style("color: #4a5568; font-size: 14px; line-height: 1.6; margin-bottom: 16px;");
+                                    d3.text("Opens the registration page in the android app so the app can be registered with the Certificate Authority.");
+                                    d3.line_break(|a|a);
+                                    android_app_anchor(ca, s, d3);
+                                    d3
                                 });
-                                d3
+                                d2
                             });
-                            d2.division(|d3| {
-                                d3.style("color: #4a5568; font-size: 14px; line-height: 1.6; margin-bottom: 16px;");
-                                d3.text("Opens the registration page in the android app so the app can be registered with the Certificate Authority.");
-                                d3.line_break(|a|a);
-                                android_app_anchor(ca, s, d3);
-                                d3
-                            });
-                            d2
-                        });
+                        }
                         d.division(|d2| {
                             d2.style("background: white; border-radius: 12px; padding: 24px; border: 2px solid #e2e8f0; transition: all 0.2s ease;");
                             d2.division(|d3| {

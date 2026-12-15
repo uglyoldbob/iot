@@ -5590,6 +5590,12 @@ impl Ca {
         let hash = if oid == OID_HASH_SHA1.to_yasna() {
             service::log::info!("Using sha1 for hashing");
             HashType::Sha1
+        } else if oid == OID_SHA256.to_yasna() {
+            service::log::info!("Using sha256 for hashing");
+            HashType::Sha256
+        } else if oid == yasna::models::ObjectIdentifier::from_slice(&OID_SHA384) {
+            service::log::info!("Using sha384 for hashing");
+            HashType::Sha384
         } else {
             service::log::error!("Unknown OID for hash is {:?}", oid);
             HashType::Unknown
@@ -6026,10 +6032,17 @@ pub struct CsrRequest {
     pub sn: Vec<u8>,
 }
 
+/// The components of the sha384 oid, 2.16.840.1.101.3.4.2.2
+const OID_SHA384: [u64; 9] = [2, 16, 840, 1, 101, 3, 4, 2, 2];
+
 /// The ways to hash data for the certificate checks
 pub enum HashType {
     /// Use the sha1 algorithm
     Sha1,
+    /// Use the sha256 algorithm
+    Sha256,
+    /// Use the sha384 algorithm
+    Sha384,
     /// Unknown algorithm
     Unknown,
 }
@@ -6042,6 +6055,18 @@ impl HashType {
             HashType::Sha1 => {
                 use sha1::{Digest, Sha1};
                 let mut hasher = Sha1::new();
+                hasher.update(data);
+                Some(hasher.finalize().to_vec())
+            }
+            HashType::Sha256 => {
+                use sha2::{Digest, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(data);
+                Some(hasher.finalize().to_vec())
+            }
+            HashType::Sha384 => {
+                use sha2::{Digest, Sha384};
+                let mut hasher = Sha384::new();
                 hasher.update(data);
                 Some(hasher.finalize().to_vec())
             }

@@ -3876,7 +3876,7 @@ dependencies = [
 [[package]]
 name = "ocsp"
 version = "0.4.0"
-source = "git+https://github.com/uglyoldbob/ocsp-rs#cbb2858ce3b5875307bf38cabbad54a0bf20c215"
+source = "git+https://github.com/uglyoldbob/ocsp-rs#fb189897da530bdfad20f432eb2bd9f40015dd74"
 dependencies = [
  "asn1_der",
  "chrono",
