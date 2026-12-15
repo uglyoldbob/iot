@@ -515,7 +515,8 @@ impl StandaloneCaConfigurationAnswers {
             ocsp_signature: self.ocsp_signature,
             http_port,
             https_port,
-            proxy: Some(self.public_names[0].subdomain.to_owned()),
+            //A standalone ca does not require a public name
+            proxy: self.public_names.first().map(|n| n.subdomain.to_owned()),
             pki_name: Some(format!("pki/{}", full_name)),
         }
     }

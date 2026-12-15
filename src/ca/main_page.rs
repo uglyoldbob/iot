@@ -2,7 +2,7 @@
 
 use crate::applets::AppletTrait;
 use crate::{
-    ca::{Ca, CsrRequest, LocalOrRemoteCa, PkiInstance},
+    ca::{Ca, ComplexName, CsrRequest, LocalOrRemoteCa, PkiInstance},
     utility::WebPageContext,
     webserver::WebResponse,
 };
@@ -227,14 +227,25 @@ fn certificate_info(
     });
 }
 
+/// The public names that a link to this service can be built from
+///
+/// A ca that is a member of a pki does not have public names of its own, the pki is
+/// the thing that is published, so the pki names are used instead
+fn effective_public_names<'a>(ca: &'a Ca, pki_names: &'a [ComplexName]) -> &'a [ComplexName] {
+    if ca.public_names.is_empty() {
+        pki_names
+    } else {
+        &ca.public_names
+    }
+}
+
 fn android_app_anchor(
-    ca: &mut Ca,
+    names: &[ComplexName],
     s: &WebPageContext,
     nav_section: &mut html::text_content::builders::DivisionBuilder,
 ) {
-    //The deep link needs the public name of the service, which an inferior ca of a pki
-    //does not have. Without one there is nothing to link to
-    let Some(name) = ca.public_names.first() else {
+    //Without a public name there is no where to point the deep link at
+    let Some(name) = names.first() else {
         return;
     };
     let intenturl = match s.delivery {
@@ -263,6 +274,7 @@ fn android_app_anchor(
 async fn handle_ca_main_admin_page(
     ca: &mut Ca,
     s: &WebPageContext,
+    pki_names: &[ComplexName],
     html: &mut html::root::builders::HtmlBuilder,
 ) -> WebResponse {
     let mut applets = Vec::new();
@@ -359,7 +371,7 @@ async fn handle_ca_main_admin_page(
                                 a.text("Create a new CSR");
                                 a
                             });
-                            android_app_anchor(ca, s, nav_section);
+                            android_app_anchor(effective_public_names(ca, pki_names), s, nav_section);
                             nav_section
                         });
                         nav.division(|nav_section| {
@@ -728,6 +740,7 @@ async fn handle_ca_main_admin_page(
 async fn handle_ca_main_user_page(
     ca: &mut Ca,
     s: &WebPageContext,
+    pki_names: &[ComplexName],
     html: &mut html::root::builders::HtmlBuilder,
     user: Option<String>,
 ) -> WebResponse {
@@ -846,9 +859,9 @@ async fn handle_ca_main_user_page(
                             });
                             d2
                         });
-                        //The android deep link is built from a public name, which only a
-                        //standalone ca has. A member ca of a pki does not offer the card
-                        if !ca.public_names.is_empty() {
+                        //The android deep link is built from a public name, so the card
+                        //is only offered when the service has one
+                        if !effective_public_names(ca, pki_names).is_empty() {
                             d.division(|d2| {
                                 d2.style("background: white; border-radius: 12px; padding: 24px; border: 2px solid #e2e8f0; transition: all 0.2s ease;");
                                 d2.division(|d3| {
@@ -867,7 +880,7 @@ async fn handle_ca_main_user_page(
                                     d3.style("color: #4a5568; font-size: 14px; line-height: 1.6; margin-bottom: 16px;");
                                     d3.text("Opens the registration page in the android app so the app can be registered with the Certificate Authority.");
                                     d3.line_break(|a|a);
-                                    android_app_anchor(ca, s, d3);
+                                    android_app_anchor(effective_public_names(ca, pki_names), s, d3);
                                     d3
                                 });
                                 d2
@@ -979,7 +992,11 @@ async fn handle_ca_main_user_page(
 }
 
 /// The main page for a certificate authority
-async fn handle_ca_main_page(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
+async fn handle_ca_main_page(
+    ca: &mut Ca,
+    s: &WebPageContext,
+    pki_names: &[ComplexName],
+) -> WebResponse {
     use crate::applets::AppletTrait;
     let mut admin = false;
     let mut user = None;
@@ -1011,9 +1028,9 @@ async fn handle_ca_main_page(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
             })
     });
     if admin {
-        handle_ca_main_admin_page(ca, s, &mut html).await
+        handle_ca_main_admin_page(ca, s, pki_names, &mut html).await
     } else {
-        handle_ca_main_user_page(ca, s, &mut html, user).await
+        handle_ca_main_user_page(ca, s, pki_names, &mut html, user).await
     }
 }
 
@@ -1022,16 +1039,19 @@ pub async fn ca_main_page(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
     match std::ops::DerefMut::deref_mut(&mut pki) {
         PkiInstance::Pki(pki) => {
+            //The pki owns the public names of the ca's that belong to it, so they are
+            //passed down to the page
+            let public_names = pki.public_names.clone();
             let mut pb = s.page.clone();
             pb.pop();
             let name = pb.file_name().unwrap().to_str().unwrap();
             let ca = pki.all_ca.get_mut(name).unwrap();
             if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_main_page(ca, &s).await
+                handle_ca_main_page(ca, &s, &public_names).await
             } else {
                 todo!("Handle remote ca here")
             }
         }
-        PkiInstance::Ca(ca) => handle_ca_main_page(ca, &s).await,
+        PkiInstance::Ca(ca) => handle_ca_main_page(ca, &s, &[]).await,
     }
 }
