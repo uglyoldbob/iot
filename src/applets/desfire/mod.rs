@@ -4,10 +4,9 @@ mod templates;
 
 use std::collections::HashMap;
 
-use async_sqlite::rusqlite::ToSql;
 use rand::RngCore;
 
-use crate::ca::{Ca, CertAttribute, DbEntry, DbRow};
+use crate::ca::{Ca, CertAttribute, DbEntry, DbError, DbValue};
 
 use super::{AppletTable, AppletTableField, FieldType};
 
@@ -40,7 +39,7 @@ struct CardApplication {
 }
 
 impl<'a> TryFrom<DbEntry<'a>> for CardApplication {
-    type Error = async_sqlite::rusqlite::Error;
+    type Error = DbError;
     fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
         let aid: Vec<u8> = val.row_data.get(0)?;
         let aid = [aid[0], aid[1], aid[2]];
@@ -82,7 +81,7 @@ struct ApplicationBuilder {
 }
 
 impl<'a> TryFrom<DbEntry<'a>> for ApplicationBuilder {
-    type Error = async_sqlite::rusqlite::Error;
+    type Error = DbError;
     fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
         Ok(Self {
             id: val.row_data.get(0)?,
@@ -106,7 +105,7 @@ struct ApplicationBuilderFile {
 }
 
 impl<'a> TryFrom<DbEntry<'a>> for ApplicationBuilderFile {
-    type Error = async_sqlite::rusqlite::Error;
+    type Error = DbError;
     fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
         Ok(Self {
             id: val.row_data.get(0)?,
@@ -125,35 +124,17 @@ impl ApplicationBuilder {
         ev1: &Ev1,
     ) -> Option<HashMap<u8, FileGenerator>> {
         let tablename = ca.get_applet_specific_table_name(appletid, "application_builder_files");
-        use crate::ca::CaCertificateStorage;
-        let id = self.id;
         let mut hm = HashMap::new();
-        if let Some(abfs) = match &ca.medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT * FROM {tablename} WHERE application_instance_id=?1"
-                    ))?;
-                    let rows = stmt.query_map([app_builder_id.to_sql().unwrap()], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: ApplicationBuilderFile = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    let mut data = Vec::new();
-                    for r in rows {
-                        if let Ok(r) = r {
-                            data.push(r);
-                        }
-                    }
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
-        } {
-            for abf in abfs {
+        let abfs = ca
+            .medium
+            .query(
+                &format!("SELECT * FROM {tablename} WHERE application_instance_id=?"),
+                &[DbValue::int(app_builder_id)],
+            )
+            .await
+            .ok()?;
+        for abf in abfs {
+            if let Ok(abf) = ApplicationBuilderFile::try_from(DbEntry::new(&abf)) {
                 let ftid = abf.file_template_id;
                 let ft_table_name = ca.get_applet_specific_table_name(appletid, "file_templates");
                 if let Some(ftempd) = ev1
@@ -182,7 +163,7 @@ struct CardKey {
 }
 
 impl<'a> TryFrom<DbEntry<'a>> for CardKey {
-    type Error = async_sqlite::rusqlite::Error;
+    type Error = DbError;
     fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
         Ok(Self {
             id: val.row_data.get(0)?,
@@ -208,7 +189,7 @@ struct FileTemplateEntry {
 }
 
 impl<'a> TryFrom<DbEntry<'a>> for FileTemplateEntry {
-    type Error = async_sqlite::rusqlite::Error;
+    type Error = DbError;
     fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
         Ok(Self {
             id: val.row_data.get(0)?,
@@ -755,26 +736,14 @@ impl Ev1 {
         app_table: &str,
         appname: String,
     ) -> Option<CardApplication> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt =
-                        conn.prepare(&format!("SELECT * FROM {app_table2} WHERE name=?1 LIMIT 1"))?;
-                    let data = stmt.query_row([appname], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: CardApplication = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
-        }
+        let row = medium
+            .query_one(
+                &format!("SELECT * FROM {app_table} WHERE name=? LIMIT 1"),
+                &[DbValue::Text(appname)],
+            )
+            .await
+            .ok()?;
+        CardApplication::try_from(DbEntry::new(&row)).ok()
     }
 
     /// Retrieve a single applet by name
@@ -784,27 +753,14 @@ impl Ev1 {
         app_table: &str,
         aid: Vec<u8>,
     ) -> Option<CardApplication> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => p
-                .conn(move |conn| {
-                    let query = format!(
-                        "SELECT * FROM {} WHERE aid=x'{}' LIMIT 1",
-                        app_table2,
-                        crate::utility::encode_hex(&aid)
-                    );
-                    conn.query_row(&query, [], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: CardApplication = dbentry.try_into()?;
-                        Ok(t)
-                    })
-                })
-                .await
-                .ok(),
-        }
+        let row = medium
+            .query_one(
+                &format!("SELECT * FROM {app_table} WHERE aid=? LIMIT 1"),
+                &[DbValue::Blob(aid)],
+            )
+            .await
+            .ok()?;
+        CardApplication::try_from(DbEntry::new(&row)).ok()
     }
 
     /// Retrieve a single applet by name
@@ -814,26 +770,14 @@ impl Ev1 {
         app_table: &str,
         appname: String,
     ) -> Option<CardKey> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt =
-                        conn.prepare(&format!("SELECT * FROM {app_table2} WHERE name=?1 LIMIT 1"))?;
-                    let data = stmt.query_row([appname], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: CardKey = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
-        }
+        let row = medium
+            .query_one(
+                &format!("SELECT * FROM {app_table} WHERE name=? LIMIT 1"),
+                &[DbValue::Text(appname)],
+            )
+            .await
+            .ok()?;
+        CardKey::try_from(DbEntry::new(&row)).ok()
     }
 
     /// Retrieve all applets
@@ -842,31 +786,17 @@ impl Ev1 {
         medium: &crate::ca::CaCertificateStorage,
         app_table: &str,
     ) -> Option<Vec<CardApplication>> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
-                    let rows = stmt.query_map([], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: CardApplication = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    let mut data = Vec::new();
-                    for r in rows {
-                        if let Ok(r) = r {
-                            data.push(r);
-                        }
-                    }
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
+        let rows = medium
+            .query(&format!("SELECT * FROM {app_table}"), &[])
+            .await
+            .ok()?;
+        let mut data = Vec::new();
+        for row in rows {
+            if let Ok(t) = CardApplication::try_from(DbEntry::new(&row)) {
+                data.push(t);
+            }
         }
+        Some(data)
     }
 
     /// Retrieve a specific file template
@@ -876,26 +806,14 @@ impl Ev1 {
         app_table: &str,
         id: i64,
     ) -> Option<FileTemplateEntry> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt =
-                        conn.prepare(&format!("SELECT * FROM {app_table2} WHERE id=?1 LIMIT 1"))?;
-                    let data = stmt.query_row([id], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: FileTemplateEntry = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
-        }
+        let row = medium
+            .query_one(
+                &format!("SELECT * FROM {app_table} WHERE id=? LIMIT 1"),
+                &[DbValue::int(id)],
+            )
+            .await
+            .ok()?;
+        FileTemplateEntry::try_from(DbEntry::new(&row)).ok()
     }
 
     /// Retrieve all file templates
@@ -904,31 +822,17 @@ impl Ev1 {
         medium: &crate::ca::CaCertificateStorage,
         app_table: &str,
     ) -> Option<Vec<FileTemplateEntry>> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
-                    let rows = stmt.query_map([], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: FileTemplateEntry = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    let mut data = Vec::new();
-                    for r in rows {
-                        if let Ok(r) = r {
-                            data.push(r);
-                        }
-                    }
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
+        let rows = medium
+            .query(&format!("SELECT * FROM {app_table}"), &[])
+            .await
+            .ok()?;
+        let mut data = Vec::new();
+        for row in rows {
+            if let Ok(t) = FileTemplateEntry::try_from(DbEntry::new(&row)) {
+                data.push(t);
+            }
         }
+        Some(data)
     }
 
     /// Retrieve all applets
@@ -937,31 +841,17 @@ impl Ev1 {
         medium: &crate::ca::CaCertificateStorage,
         app_table: &str,
     ) -> Option<Vec<CardKey>> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
-                    let rows = stmt.query_map([], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: CardKey = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    let mut data = Vec::new();
-                    for r in rows {
-                        if let Ok(r) = r {
-                            data.push(r);
-                        }
-                    }
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
+        let rows = medium
+            .query(&format!("SELECT * FROM {app_table}"), &[])
+            .await
+            .ok()?;
+        let mut data = Vec::new();
+        for row in rows {
+            if let Ok(t) = CardKey::try_from(DbEntry::new(&row)) {
+                data.push(t);
+            }
         }
+        Some(data)
     }
 
     async fn create_application_form<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
@@ -1110,30 +1000,26 @@ impl Ev1 {
         app: CardApplication,
     ) -> Result<(), ()> {
         let app_table = ca.get_applet_specific_table_name(appletid, "card_applications");
-        use crate::ca::CaCertificateStorage;
-        use async_sqlite::rusqlite::ToSql;
-        match &ca.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!(
-                        "INSERT INTO {app_table} (aid, name) VALUES (?1, ?2)"
-                    ))?;
-                    stmt.execute([app.aid.to_sql().unwrap(), app.name.to_sql().unwrap()])?;
-                    for key in &app.key_ids {
-                        let mut stmt = conn.prepare(&format!(
-                            "UPDATE {} SET key{} = ?1 WHERE name=?2",
-                            app_table, key.0
-                        ))?;
-                        stmt.execute([key.1.to_sql().unwrap(), app.name.to_sql().unwrap()])?;
-                    }
-                    Ok(())
-                })
+        ca.medium
+            .execute(
+                &format!("INSERT INTO {app_table} (aid, name) VALUES (?, ?)"),
+                &[
+                    DbValue::Blob(app.aid.to_vec()),
+                    DbValue::Text(app.name.clone()),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        for key in &app.key_ids {
+            ca.medium
+                .execute(
+                    &format!("UPDATE {} SET key{} = ? WHERE name=?", app_table, key.0),
+                    &[DbValue::int(key.1), DbValue::Text(app.name.clone())],
+                )
                 .await
                 .map_err(|_| ())?;
-                Ok(())
-            }
         }
+        Ok(())
     }
 
     async fn modify_application(
@@ -1143,31 +1029,26 @@ impl Ev1 {
         app: CardApplication,
     ) -> Result<(), ()> {
         let app_table = ca.get_applet_specific_table_name(appletid, "card_applications");
-        use crate::ca::CaCertificateStorage;
-        use async_sqlite::rusqlite::ToSql;
-        match &ca.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!(
-                            "UPDATE {} SET key0=NULL, key1=NULL, key2=NULL, key3=NULL, key4=NULL, key5=NULL, key6=NULL, key7=NULL, key8=NULL, key9=NULL, key10=NULL, key11=NULL, key12=NULL, key13=NULL, key14=NULL WHERE name=?1",
-                        app_table
-                    ))?;
-                    stmt.execute([app.name.to_sql().unwrap()])?;
-                    for key in &app.key_ids {
-                        let mut stmt = conn.prepare(&format!(
-                            "UPDATE {} SET key{} = ?1 WHERE name=?2",
-                            app_table, key.0
-                        ))?;
-                        stmt.execute([key.1.to_sql().unwrap(), app.name.to_sql().unwrap()])?;
-                    }
-                    Ok(())
-                })
+        ca.medium
+            .execute(
+                &format!(
+                    "UPDATE {} SET key0=NULL, key1=NULL, key2=NULL, key3=NULL, key4=NULL, key5=NULL, key6=NULL, key7=NULL, key8=NULL, key9=NULL, key10=NULL, key11=NULL, key12=NULL, key13=NULL, key14=NULL WHERE name=?",
+                    app_table
+                ),
+                &[DbValue::Text(app.name.clone())],
+            )
+            .await
+            .map_err(|_| ())?;
+        for key in &app.key_ids {
+            ca.medium
+                .execute(
+                    &format!("UPDATE {} SET key{} = ? WHERE name=?", app_table, key.0),
+                    &[DbValue::int(key.1), DbValue::Text(app.name.clone())],
+                )
                 .await
                 .map_err(|_| ())?;
-                Ok(())
-            }
         }
+        Ok(())
     }
 
     async fn update_existing_application(
@@ -1458,28 +1339,23 @@ impl Ev1 {
 
     async fn insert_new_key(&self, ca: &mut Ca, appletid: i64, app: CardKey) -> Result<(), ()> {
         let app_table = ca.get_applet_specific_table_name(appletid, "card_keys");
-        use crate::ca::CaCertificateStorage;
-        use async_sqlite::rusqlite::ToSql;
-        match &ca.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!(
-                        "INSERT INTO {app_table} (name, key, keytype, auth) VALUES (?1, ?2, ?3, ?4)"
-                    ))?;
-                    stmt.execute([
-                        app.name.to_sql().unwrap(),
-                        app.key.to_sql().unwrap(),
-                        app.keytype.to_sql().unwrap(),
-                        app.auth.to_sql().unwrap(),
-                    ])?;
-                    Ok(())
-                })
-                .await
-                .map_err(|_| ())?;
-                Ok(())
-            }
-        }
+        ca.medium
+            .execute(
+                // `key` is a word mysql reserves, so it has to be quoted to be a column name
+                // there.
+                &format!(
+                    "INSERT INTO {app_table} (name, `key`, keytype, auth) VALUES (?, ?, ?, ?)"
+                ),
+                &[
+                    DbValue::Text(app.name),
+                    DbValue::Blob(app.key),
+                    DbValue::Text(app.keytype),
+                    DbValue::Text(app.auth),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
     }
 
     async fn submit_new_key_form(
@@ -1747,26 +1623,17 @@ impl Ev1 {
         template: FileTemplate,
     ) -> Result<(), ()> {
         let table = ca.get_applet_specific_table_name(appletid, "file_templates");
-        use crate::ca::CaCertificateStorage;
-        use async_sqlite::rusqlite::ToSql;
-        match &ca.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!(
-                        "INSERT INTO {table} (name, definition) VALUES (?1, ?2)"
-                    ))?;
-                    stmt.execute([
-                        name.to_sql().unwrap(),
-                        toml::to_string(&template).unwrap().to_sql().unwrap(),
-                    ])?;
-                    Ok(())
-                })
-                .await
-                .map_err(|_| ())?;
-                Ok(())
-            }
-        }
+        ca.medium
+            .execute(
+                &format!("INSERT INTO {table} (name, definition) VALUES (?, ?)"),
+                &[
+                    DbValue::Text(name),
+                    DbValue::Text(toml::to_string(&template).unwrap()),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
     }
 
     async fn update_file_template(
@@ -1778,27 +1645,21 @@ impl Ev1 {
         templateid: i64,
     ) -> Result<(), ()> {
         let table = ca.get_applet_specific_table_name(appletid, "file_templates");
-        use crate::ca::CaCertificateStorage;
-        use async_sqlite::rusqlite::ToSql;
-        match &ca.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!(
-                        "REPLACE INTO {table} (id, name, definition) VALUES (?1, ?2, ?3)"
-                    ))?;
-                    stmt.execute([
-                        templateid.to_sql().unwrap(),
-                        name.to_sql().unwrap(),
-                        toml::to_string(&template).unwrap().to_sql().unwrap(),
-                    ])?;
-                    Ok(())
-                })
-                .await
-                .map_err(|_| ())?;
-                Ok(())
-            }
-        }
+        let sql = ca
+            .medium
+            .upsert_statement(&table, &["id", "name", "definition"]);
+        ca.medium
+            .execute(
+                &sql,
+                &[
+                    DbValue::int(templateid),
+                    DbValue::Text(name),
+                    DbValue::Text(toml::to_string(&template).unwrap()),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
     }
 
     async fn create_file_template_form<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
@@ -2058,26 +1919,14 @@ impl Ev1 {
         app_table: &str,
         id: i64,
     ) -> Option<ApplicationBuilder> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt =
-                        conn.prepare(&format!("SELECT * FROM {app_table2} WHERE id=?1 LIMIT 1"))?;
-                    let data = stmt.query_row([id], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: ApplicationBuilder = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
-        }
+        let row = medium
+            .query_one(
+                &format!("SELECT * FROM {app_table} WHERE id=? LIMIT 1"),
+                &[DbValue::int(id)],
+            )
+            .await
+            .ok()?;
+        ApplicationBuilder::try_from(DbEntry::new(&row)).ok()
     }
 
     /// Retrieve all file templates
@@ -2086,31 +1935,17 @@ impl Ev1 {
         medium: &crate::ca::CaCertificateStorage,
         app_table: &str,
     ) -> Option<Vec<ApplicationBuilder>> {
-        let app_table2 = app_table.to_string();
-        use crate::ca::CaCertificateStorage;
-        match medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => Some(
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
-                    let rows = stmt.query_map([], |row| {
-                        let dbrow = DbRow::from_rusqlite(row)?;
-                        let dbentry = DbEntry::new(&dbrow);
-                        let t: ApplicationBuilder = dbentry.try_into()?;
-                        Ok(t)
-                    })?;
-                    let mut data = Vec::new();
-                    for r in rows {
-                        if let Ok(r) = r {
-                            data.push(r);
-                        }
-                    }
-                    Ok(data)
-                })
-                .await
-                .ok()?,
-            ),
+        let rows = medium
+            .query(&format!("SELECT * FROM {app_table}"), &[])
+            .await
+            .ok()?;
+        let mut data = Vec::new();
+        for row in rows {
+            if let Ok(t) = ApplicationBuilder::try_from(DbEntry::new(&row)) {
+                data.push(t);
+            }
         }
+        Some(data)
     }
 
     async fn view_specific_application_instance<
@@ -2278,23 +2113,14 @@ impl Ev1 {
         aid: Vec<u8>,
     ) -> Result<(), ()> {
         let table = ca.get_applet_specific_table_name(appletid, "application_builder");
-        use crate::ca::CaCertificateStorage;
-        use async_sqlite::rusqlite::ToSql;
-        match &ca.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare(&format!(
-                        "INSERT INTO {table} (name, card_application_aid) VALUES (?1, ?2)"
-                    ))?;
-                    stmt.execute([name.to_sql().unwrap(), aid.to_sql().unwrap()])?;
-                    Ok(())
-                })
-                .await
-                .map_err(|_| ())?;
-                Ok(())
-            }
-        }
+        ca.medium
+            .execute(
+                &format!("INSERT INTO {table} (name, card_application_aid) VALUES (?, ?)"),
+                &[DbValue::Text(name), DbValue::Blob(aid)],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
     }
 
     async fn submit_new_application_instance_form(
@@ -2534,25 +2360,20 @@ impl Ev1 {
                                             appletid,
                                             "application_builder_files",
                                         );
-                                        use crate::ca::CaCertificateStorage;
-                                        use async_sqlite::rusqlite::ToSql;
-                                        let r: Result<(), ()> = match &ca.medium {
-                                            CaCertificateStorage::Nowhere => Ok(()),
-                                            CaCertificateStorage::Sqlite(p) => {
-                                                p.conn(move |conn| {
-                                                    let mut stmt = conn.prepare(&format!(
-                                                        "INSERT INTO {table} (application_instance_id, file_number, file_template) VALUES (?1, ?2, ?3)"
-                                                    ))?;
-                                                    stmt.execute([
-                                                        ai_id.to_sql().unwrap(),
-                                                        file_num.to_sql().unwrap(),
-                                                        file_template.to_sql().unwrap()])?;
-                                                    Ok(())
-                                                })
-                                                .await
-                                                .map_err(|_| ())
-                                            }
-                                        };
+                                        let r: Result<(), ()> = ca
+                                            .medium
+                                            .execute(
+                                                &format!(
+                                                    "INSERT INTO {table} (application_instance_id, file_number, file_template) VALUES (?, ?, ?)"
+                                                ),
+                                                &[
+                                                    DbValue::int(ai_id),
+                                                    DbValue::int(file_num),
+                                                    DbValue::int(file_template),
+                                                ],
+                                            )
+                                            .await
+                                            .map_err(|_| ());
                                         match r {
                                             Ok(_) => {
                                                 html.body(|b| {

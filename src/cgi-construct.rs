@@ -901,8 +901,9 @@ async fn main() {
                     return cgi::html_response(500, "Missing argument");
                 };
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
-                    config.path = CaCertificateStorageBuilderAnswers::Sqlite(
-                        std::path::PathBuf::from(cert_path).into(),
+                    config.path = CaCertificateStorageBuilderAnswers::from_wizard(
+                        std::path::PathBuf::from(cert_path),
+                        config.database.as_ref(),
                     );
                     html.body(|b: &mut html::root::builders::BodyBuilder| {
                         b.text("Applied certificate path settings");

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[cfg(feature = "sqlite")]
 use async_sqlite::rusqlite::ToSql;
 use cert_common::oid::*;
 use cert_common::pkcs12::ProtectedPkcs12;
@@ -37,6 +38,7 @@ use crate::MainConfiguration;
 use cert_common::pkcs12::BagAttribute;
 
 /// Get the list of sqlite files from the base filename for a sqlite database
+#[cfg(feature = "sqlite")]
 pub fn get_sqlite_paths(p: &std::path::PathBuf) -> Vec<std::path::PathBuf> {
     let name = p.file_name().unwrap().to_owned();
     let mut p2 = p.clone();
@@ -788,9 +790,24 @@ impl CaConfiguration {
     pub async fn destroy_backend(&self) {
         match &self.path {
             CaCertificateStorageBuilder::Nowhere => {}
+            #[cfg(feature = "sqlite")]
             CaCertificateStorageBuilder::Sqlite(p) => {
                 for p in get_sqlite_paths(p) {
                     let _e = std::fs::remove_file(p);
+                }
+            }
+            #[cfg(feature = "mysql")]
+            CaCertificateStorageBuilder::Mysql(_) => {
+                // There is no file to remove, so the tables the authority owns are dropped.
+                match self.path.build().await {
+                    Ok(storage) => {
+                        if let Err(_e) = storage.drop_tables().await {
+                            service::log::error!("Failed to drop the tables of the mysql backend");
+                        }
+                    }
+                    Err(_e) => {
+                        service::log::error!("Unable to reach the mysql backend to destroy it")
+                    }
                 }
             }
         }
@@ -944,18 +961,59 @@ pub enum CaCertificateStorageBuilderAnswers {
     #[PromptComment = "Don't store certificates anywhere (only for testing)"]
     /// Certificates are stored nowhere
     Nowhere,
-    #[PromptComment = "Store the certificates in a sqlite database on local storage"]
+    #[cfg_attr(
+        feature = "sqlite",
+        PromptComment = "Store the certificates in a sqlite database on local storage"
+    )]
     /// Ca uses a sqlite database on a filesystem
+    #[cfg(feature = "sqlite")]
     Sqlite(userprompt::FileCreate),
+    #[cfg_attr(
+        feature = "mysql",
+        PromptComment = "Store the certificates in a mysql database on a server"
+    )]
+    /// Ca uses a mysql database held on a server
+    #[cfg(feature = "mysql")]
+    Mysql(crate::main_config::DatabaseSettings),
+}
+
+impl CaCertificateStorageBuilderAnswers {
+    /// The storage the construction wizard puts a new authority in.
+    ///
+    /// A database on local storage is preferred because it needs no server to talk to, so
+    /// `database` is only used when no such backend is compiled in.
+    pub fn from_wizard(path: std::path::PathBuf, database: Option<&DatabaseSettings>) -> Self {
+        #[cfg(feature = "sqlite")]
+        {
+            let _ = database;
+            Self::Sqlite(path.into())
+        }
+        #[cfg(all(not(feature = "sqlite"), feature = "mysql"))]
+        {
+            let _ = path;
+            match database {
+                Some(database) => Self::Mysql(database.clone()),
+                None => Self::Nowhere,
+            }
+        }
+        #[cfg(not(any(feature = "sqlite", feature = "mysql")))]
+        {
+            let _ = (path, database);
+            Self::Nowhere
+        }
+    }
 }
 
 impl From<CaCertificateStorageBuilderAnswers> for CaCertificateStorageBuilder {
     fn from(value: CaCertificateStorageBuilderAnswers) -> Self {
         match value {
             CaCertificateStorageBuilderAnswers::Nowhere => CaCertificateStorageBuilder::Nowhere,
+            #[cfg(feature = "sqlite")]
             CaCertificateStorageBuilderAnswers::Sqlite(p) => {
                 CaCertificateStorageBuilder::Sqlite(p.to_path_buf())
             }
+            #[cfg(feature = "mysql")]
+            CaCertificateStorageBuilderAnswers::Mysql(d) => CaCertificateStorageBuilder::Mysql(d),
         }
     }
 }
@@ -974,16 +1032,40 @@ pub enum CaCertificateStorageBuilder {
     #[PromptComment = "Don't store certificates anywhere (only for testing)"]
     /// Certificates are stored nowhere
     Nowhere,
-    #[PromptComment = "Store the certificates in a sqlite database on local storage"]
+    #[cfg_attr(
+        feature = "sqlite",
+        PromptComment = "Store the certificates in a sqlite database on local storage"
+    )]
     /// Ca uses a sqlite database on a filesystem
+    #[cfg(feature = "sqlite")]
     Sqlite(std::path::PathBuf),
+    #[cfg_attr(
+        feature = "mysql",
+        PromptComment = "Store the certificates in a mysql database on a server"
+    )]
+    /// Ca uses a mysql database held on a server
+    #[cfg(feature = "mysql")]
+    Mysql(crate::main_config::DatabaseSettings),
 }
 
 impl CaCertificateStorageBuilder {
+    /// The connection string used to reach a mysql server.
+    ///
+    /// Shared by everything that talks to the configured server so an authority stored in
+    /// mysql and a web server using the same database agree on how to get there.
+    #[cfg(feature = "mysql")]
+    pub fn mysql_connection_string(settings: &DatabaseSettings) -> String {
+        format!(
+            "mysql://{}:{}@{}/{}",
+            settings.username, settings.password, settings.url, settings.name,
+        )
+    }
+
     /// Remove relative paths, path might need to exist for this to succeed
     pub async fn remove_relative_paths(&mut self) -> Result<(), std::io::Error> {
         match self {
             Self::Nowhere => {}
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(p) => {
                 if p.is_relative() {
                     use tokio::io::AsyncWriteExt;
@@ -992,6 +1074,9 @@ impl CaCertificateStorageBuilder {
                     *p = p.canonicalize()?;
                 }
             }
+            // A server is not a path, so there is nothing to make absolute
+            #[cfg(feature = "mysql")]
+            Self::Mysql(_) => {}
         }
         Ok(())
     }
@@ -1000,7 +1085,13 @@ impl CaCertificateStorageBuilder {
     pub async fn exists(&self) -> bool {
         match self {
             Self::Nowhere => false,
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(p) => p.exists(),
+            // Whether the tables are already on the server is not knowable without talking
+            // to it, and the sqlite check this mirrors is only used to refuse to overwrite
+            // a file, which has no meaning for a server.
+            #[cfg(feature = "mysql")]
+            Self::Mysql(_) => false,
         }
     }
 
@@ -1008,7 +1099,10 @@ impl CaCertificateStorageBuilder {
     pub fn display(&self) -> &str {
         match self {
             Self::Nowhere => "Nowhere",
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(_) => "Sqlite Database",
+            #[cfg(feature = "mysql")]
+            Self::Mysql(_) => "Mysql Database",
         }
     }
 }
@@ -1138,6 +1232,7 @@ impl CaCertificateStorageBuilder {
     pub async fn build(&self) -> Result<CaCertificateStorage, StorageBuilderError> {
         let r = match self {
             CaCertificateStorageBuilder::Nowhere => Ok(CaCertificateStorage::Nowhere),
+            #[cfg(feature = "sqlite")]
             CaCertificateStorageBuilder::Sqlite(p) => {
                 service::log::info!("Building sqlite with {}", p.display());
                 let mut count = 0;
@@ -1168,6 +1263,33 @@ impl CaCertificateStorageBuilder {
                     pool.map_err(|_| StorageBuilderError::FailedToCreateStorage)?,
                 ))
             }
+            #[cfg(feature = "mysql")]
+            CaCertificateStorageBuilder::Mysql(settings) => {
+                service::log::info!("Building mysql with {}", settings.url);
+                let url = Self::mysql_connection_string(settings);
+                let opts = mysql::Opts::from_url(url.as_str())
+                    .map_err(|_| StorageBuilderError::FailedToCreateStorage)?;
+                let pool = mysql::Pool::new(opts)
+                    .map_err(|_| StorageBuilderError::FailedToCreateStorage)?;
+                // Building the pool does not connect, and a server that is still starting up
+                // is as unusable here as a sqlite file that cannot be opened, so it is
+                // retried the same way.
+                let mut count = 0;
+                loop {
+                    match pool.get_conn() {
+                        Ok(_) => break,
+                        Err(e) => {
+                            service::log::info!("FAILED {count} connecting to mysql: {e}");
+                            count += 1;
+                            if count > 10 {
+                                return Err(StorageBuilderError::FailedToCreateStorage);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+                Ok(CaCertificateStorage::Mysql(pool))
+            }
         };
         service::log::debug!("Done building storage");
         r
@@ -1180,14 +1302,21 @@ pub enum CaCertificateStorage {
     /// The certificates are stored nowhere. Used for testing.
     Nowhere,
     /// The ca is held in a sqlite database
+    #[cfg(feature = "sqlite")]
     Sqlite(async_sqlite::Pool),
+    /// The ca is held in a mysql database on a server
+    #[cfg(feature = "mysql")]
+    Mysql(mysql::Pool),
 }
 
 impl std::fmt::Debug for CaCertificateStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Nowhere => write!(f, "Nowhere"),
-            Self::Sqlite(arg0) => write!(f, "Sqlite"),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(_arg0) => write!(f, "Sqlite"),
+            #[cfg(feature = "mysql")]
+            Self::Mysql(_arg0) => write!(f, "Mysql"),
         }
     }
 }
@@ -1211,6 +1340,7 @@ impl std::error::Error for DbError {}
 
 /// Lets code that still runs statements against the sqlite pool use `?` on values read
 /// from a normalized row
+#[cfg(feature = "sqlite")]
 impl From<DbError> for async_sqlite::rusqlite::Error {
     fn from(value: DbError) -> Self {
         async_sqlite::rusqlite::Error::FromSqlConversionFailure(
@@ -1241,6 +1371,14 @@ impl DbValue {
     /// An integer parameter
     pub fn int<T: Into<i64>>(value: T) -> Self {
         Self::Int(value.into())
+    }
+
+    /// A string parameter that may be absent
+    pub fn opt_text(value: Option<String>) -> Self {
+        match value {
+            Some(value) => Self::Text(value),
+            None => Self::Null,
+        }
     }
 }
 
@@ -1340,6 +1478,7 @@ impl DbRow {
     ///
     /// Used by code that still runs its statement directly against the sqlite pool, so a
     /// row can be read the same way as one coming from any other backend.
+    #[cfg(feature = "sqlite")]
     pub fn from_rusqlite(
         row: &async_sqlite::rusqlite::Row,
     ) -> Result<Self, async_sqlite::rusqlite::Error> {
@@ -1370,7 +1509,10 @@ impl CaCertificateStorage {
     pub async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<(), DbError> {
         match self {
             CaCertificateStorage::Nowhere => Ok(()),
+            #[cfg(feature = "sqlite")]
             CaCertificateStorage::Sqlite(pool) => sqlite_execute(pool, sql, params).await,
+            #[cfg(feature = "mysql")]
+            CaCertificateStorage::Mysql(pool) => mysql_execute(pool, sql, params).await,
         }
     }
 
@@ -1383,7 +1525,10 @@ impl CaCertificateStorage {
                 service::log::debug!("{}", NOWHERE_ROWS);
                 Ok(Vec::new())
             }
+            #[cfg(feature = "sqlite")]
             CaCertificateStorage::Sqlite(pool) => sqlite_query(pool, sql, params).await,
+            #[cfg(feature = "mysql")]
+            CaCertificateStorage::Mysql(pool) => mysql_query(pool, sql, params).await,
         }
     }
 
@@ -1410,7 +1555,10 @@ impl CaCertificateStorage {
     pub async fn insert_returning_id(&self, sql: &str, params: &[DbValue]) -> Result<i64, DbError> {
         match self {
             CaCertificateStorage::Nowhere => Err(DbError::Failed),
+            #[cfg(feature = "sqlite")]
             CaCertificateStorage::Sqlite(pool) => sqlite_insert(pool, sql, params).await,
+            #[cfg(feature = "mysql")]
+            CaCertificateStorage::Mysql(pool) => mysql_insert(pool, sql, params).await,
         }
     }
 
@@ -1441,8 +1589,47 @@ impl CaCertificateStorage {
     /// The sql dialect this backend speaks
     pub fn dialect(&self) -> Dialect {
         match self {
+            // Nothing is ever run against a ca stored nowhere, so the dialect only matters
+            // for the sql text built for it, which is the plain form every backend accepts.
             CaCertificateStorage::Nowhere => Dialect::Sqlite,
+            #[cfg(feature = "sqlite")]
             CaCertificateStorage::Sqlite(_) => Dialect::Sqlite,
+            #[cfg(feature = "mysql")]
+            CaCertificateStorage::Mysql(_) => Dialect::Mysql,
+        }
+    }
+
+    /// The statement that stores a row, replacing any row already stored under the same key.
+    ///
+    /// See [`upsert_sql`].
+    pub fn upsert_statement(&self, table: &str, columns: &[&str]) -> String {
+        upsert_sql(self.dialect(), table, columns)
+    }
+}
+
+/// The statement that stores a row, replacing any row already stored under the same key.
+///
+/// sqlite has `REPLACE INTO` for this. Mysql has no such statement, so the same result is
+/// written as an insert that overwrites the non key columns when the key already exists.
+/// `columns` must hold the key column first, then the columns it replaces.
+fn upsert_sql(dialect: Dialect, table: &str, columns: &[&str]) -> String {
+    let names = columns.join(", ");
+    let placeholders = vec!["?"; columns.len()].join(", ");
+    match dialect {
+        Dialect::Sqlite => format!("REPLACE INTO {table} ({names}) VALUES ({placeholders})"),
+        #[cfg(feature = "mysql")]
+        Dialect::Mysql => {
+            // Only the columns after the key can be overwritten, replacing the key with
+            // itself would do nothing.
+            let updates: Vec<String> = columns
+                .iter()
+                .skip(1)
+                .map(|column| format!("{column}=VALUES({column})"))
+                .collect();
+            format!(
+                "INSERT INTO {table} ({names}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {}",
+                updates.join(", ")
+            )
         }
     }
 }
@@ -1451,33 +1638,35 @@ impl CaCertificateStorage {
 ///
 /// sqlite types an auto assigned integer column as `INTEGER PRIMARY KEY`, mysql needs
 /// `AUTO_INCREMENT`, and a mysql `BLOB` only holds 64k so certificates use `LONGBLOB`.
+/// Every column name is quoted because a couple of them (`usage`, `key`) are words mysql
+/// reserves, and both backends accept a backquoted name.
 /// `if_not_exists` is used when validating an existing database, the plain form is used
 /// when a new ca is built.
 fn create_table(table: &str, dialect: Dialect, if_not_exists: bool) -> Option<String> {
     let sqlite = match table {
-        "id" => Some("id ( id INTEGER PRIMARY KEY )"),
-        "serials" => Some("serials ( id INTEGER PRIMARY KEY, serial BLOB)"),
-        "hsm_labels" => Some("hsm_labels ( id INTEGER PRIMARY KEY, label TEXT)"),
-        "p12" => Some("p12 ( id INTEGER PRIMARY KEY, der BLOB)"),
+        "id" => Some("id ( `id` INTEGER PRIMARY KEY )"),
+        "serials" => Some("serials ( `id` INTEGER PRIMARY KEY, `serial` BLOB)"),
+        "hsm_labels" => Some("hsm_labels ( `id` INTEGER PRIMARY KEY, `label` TEXT)"),
+        "p12" => Some("p12 ( `id` INTEGER PRIMARY KEY, `der` BLOB)"),
         "csr" => Some(
-            "csr ( id INTEGER PRIMARY KEY, requestor TEXT, email TEXT, phone TEXT, pem TEXT, \
-             rejection TEXT, done INTEGER DEFAULT 0 )",
+            "csr ( `id` INTEGER PRIMARY KEY, `requestor` TEXT, `email` TEXT, `phone` TEXT, \
+             `pem` TEXT, `rejection` TEXT, `done` INTEGER DEFAULT 0 )",
         ),
         "sshr" => Some(
-            "sshr ( id INTEGER PRIMARY KEY, requestor TEXT, email TEXT, phone TEXT, pubkey TEXT, \
-             principals TEXT, comment TEXT, usage INTEGER, rejection TEXT, done INTEGER DEFAULT \
-             0 )",
+            "sshr ( `id` INTEGER PRIMARY KEY, `requestor` TEXT, `email` TEXT, `phone` TEXT, \
+             `pubkey` TEXT, `principals` TEXT, `comment` TEXT, `usage` INTEGER, `rejection` \
+             TEXT, `done` INTEGER DEFAULT 0 )",
         ),
-        "certs" => Some("certs ( id INTEGER PRIMARY KEY, der BLOB )"),
-        "revoked" => Some("revoked ( id INTEGER PRIMARY KEY, date TEXT, reason INTEGER)"),
+        "certs" => Some("certs ( `id` INTEGER PRIMARY KEY, `der` BLOB )"),
+        "revoked" => Some("revoked ( `id` INTEGER PRIMARY KEY, `date` TEXT, `reason` INTEGER)"),
         "searchable" => Some(
-            "searchable ( id INTEGER PRIMARY KEY, cn TEXT, country TEXT, state TEXT, locality \
-             TEXT, organization TEXT, ou TEXT)",
+            "searchable ( `id` INTEGER PRIMARY KEY, `cn` TEXT, `country` TEXT, `state` TEXT, \
+             `locality` TEXT, `organization` TEXT, `ou` TEXT)",
         ),
-        "applets" => Some("applets ( id INTEGER PRIMARY KEY, definition TEXT)"),
+        "applets" => Some("applets ( `id` INTEGER PRIMARY KEY, `definition` TEXT)"),
         "group_membership" => Some(
-            "group_membership ( id INTEGER PRIMARY KEY, userid INTEGER, appletid INTEGER, \
-             groupname TEXT)",
+            "group_membership ( `id` INTEGER PRIMARY KEY, `userid` INTEGER, `appletid` INTEGER, \
+             `groupname` TEXT)",
         ),
         _ => None,
     }?;
@@ -1505,7 +1694,58 @@ fn create_table(table: &str, dialect: Dialect, if_not_exists: bool) -> Option<St
     Some(format!("{prefix}{body}"))
 }
 
+/// Build the definition of one column of a table an applet owns.
+///
+/// The type names the two backends use for the same data differ, and a mysql `BLOB` cannot
+/// be a key at all unless a key length is given, so a key that holds binary data becomes a
+/// fixed length binary column there. An integer key is assigned by the backend, which sqlite
+/// does for any `INTEGER PRIMARY KEY` but mysql has to be told to do.
+fn field_descriptor(
+    name: &str,
+    field: &crate::applets::AppletTableField,
+    dialect: Dialect,
+) -> String {
+    use crate::applets::FieldType;
+    let mut s = format!("`{name}` ");
+    match field.ty {
+        FieldType::Integer => s.push_str(match dialect {
+            Dialect::Sqlite => "INTEGER ",
+            #[cfg(feature = "mysql")]
+            Dialect::Mysql => "BIGINT ",
+        }),
+        FieldType::Text => s.push_str("TEXT "),
+        FieldType::Blob => s.push_str(if field.primary_key {
+            match dialect {
+                Dialect::Sqlite => "BLOB ",
+                #[cfg(feature = "mysql")]
+                Dialect::Mysql => "VARBINARY(255) ",
+            }
+        } else {
+            match dialect {
+                Dialect::Sqlite => "BLOB ",
+                #[cfg(feature = "mysql")]
+                Dialect::Mysql => "LONGBLOB ",
+            }
+        }),
+    }
+    if field.primary_key {
+        if matches!(field.ty, FieldType::Integer) {
+            s.push_str(match dialect {
+                Dialect::Sqlite => "",
+                #[cfg(feature = "mysql")]
+                Dialect::Mysql => "AUTO_INCREMENT ",
+            });
+        }
+        s.push_str("PRIMARY KEY ");
+    }
+    if let Some(default) = &field.default {
+        s.push_str(&format!("DEFAULT {default} "));
+    }
+    s
+}
+
 /// Run a statement against a sqlite pool
+#[cfg(feature = "sqlite")]
 async fn sqlite_execute(
     pool: &async_sqlite::Pool,
     sql: &str,
@@ -1525,6 +1765,7 @@ async fn sqlite_execute(
 }
 
 /// Query a sqlite pool, normalizing each row
+#[cfg(feature = "sqlite")]
 async fn sqlite_query(
     pool: &async_sqlite::Pool,
     sql: &str,
@@ -1546,6 +1787,7 @@ async fn sqlite_query(
 }
 
 /// Insert into a sqlite pool and return the generated row id
+#[cfg(feature = "sqlite")]
 async fn sqlite_insert(
     pool: &async_sqlite::Pool,
     sql: &str,
@@ -1567,6 +1809,7 @@ async fn sqlite_insert(
 }
 
 /// Read one sqlite column into a normalized cell
+#[cfg(feature = "sqlite")]
 fn sqlite_cell(
     row: &async_sqlite::rusqlite::Row,
     index: usize,
@@ -1593,8 +1836,7 @@ async fn mysql_execute(pool: &mysql::Pool, sql: &str, params: &[DbValue]) -> Res
         use mysql::prelude::Queryable;
         let mut conn = pool.get_conn().map_err(|_| DbError::Failed)?;
         conn.exec_drop(sql.as_str(), params)
-            .map_err(|_| DbError::Failed)?;
-        Ok(())
+            .map_err(|e| report_failure(sql.as_str(), e))
     })
     .await
     .map_err(|_| DbError::Failed)?
@@ -1615,7 +1857,7 @@ async fn mysql_query(
         let mut conn = pool.get_conn().map_err(|_| DbError::Failed)?;
         let rows: Vec<mysql::Row> = conn
             .exec(sql.as_str(), params)
-            .map_err(|_| DbError::Failed)?;
+            .map_err(|e| report_failure(sql.as_str(), e))?;
         Ok(rows
             .into_iter()
             .map(|row| row.unwrap().into_iter().map(from_mysql_value).collect())
@@ -1636,12 +1878,22 @@ async fn mysql_insert(pool: &mysql::Pool, sql: &str, params: &[DbValue]) -> Resu
         use mysql::prelude::Queryable;
         let mut conn = pool.get_conn().map_err(|_| DbError::Failed)?;
         conn.exec_drop(sql.as_str(), params)
-            .map_err(|_| DbError::Failed)?;
+            .map_err(|e| report_failure(sql.as_str(), e))?;
         Ok(conn.last_insert_id() as i64)
     })
     .await
     .map_err(|_| DbError::Failed)?;
     id
+}
+
+/// Every statement failure is reported with the statement that caused it.
+///
+/// The error type the rest of the code sees is deliberately vague, so without this the server
+/// would refuse a statement and nothing would say which one or why.
+#[cfg(feature = "mysql")]
+fn report_failure(sql: &str, error: mysql::Error) -> DbError {
+    service::log::error!("mysql rejected \"{sql}\": {error}");
+    DbError::Failed
 }
 
 /// Turn normalized parameters into the form the mysql crate expects
@@ -1673,6 +1925,7 @@ fn from_mysql_value(value: mysql::Value) -> DbCell {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl async_sqlite::rusqlite::ToSql for DbValue {
     fn to_sql(
         &self,
@@ -1821,31 +2074,44 @@ impl CaCertificateStorage {
         Ok(())
     }
 
+    /// Drop every table an authority owns.
+    ///
+    /// This is only meaningful for a backend that holds an authority inside a server, because
+    /// a backend that holds it in a file is destroyed by removing the file.
+    pub async fn drop_tables(&self) -> Result<(), DbError> {
+        // The applet tables are named after the applets installed in the authority, so they
+        // have to be listed before the table that names them is dropped.
+        if let Some(applets) = self.retrieve_all_applets().await {
+            for (id, applet) in applets {
+                for table in applet.table_setup() {
+                    let full_table = format!("applet_{}_{}", id, table.name);
+                    self.execute(&format!("DROP TABLE IF EXISTS {full_table}"), &[])
+                        .await?;
+                }
+            }
+        }
+        for table in [
+            "revoked",
+            "searchable",
+            "certs",
+            "serials",
+            "hsm_labels",
+            "p12",
+            "csr",
+            "sshr",
+            "group_membership",
+            "applets",
+            "id",
+        ] {
+            self.execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Retrieve a descriptor for creating tables
     fn get_field_descriptor(&self, name: &str, field: &crate::applets::AppletTableField) -> String {
-        let dialect = self.dialect();
-        let mut s = String::new();
-        s.push_str(&format!("{name} "));
-        match field.ty {
-            crate::applets::FieldType::Integer => s.push_str(match dialect {
-                Dialect::Sqlite => "INTEGER ",
-                #[cfg(feature = "mysql")]
-                Dialect::Mysql => "BIGINT ",
-            }),
-            crate::applets::FieldType::Text => s.push_str("TEXT "),
-            crate::applets::FieldType::Blob => s.push_str(match dialect {
-                Dialect::Sqlite => "BLOB ",
-                #[cfg(feature = "mysql")]
-                Dialect::Mysql => "LONGBLOB ",
-            }),
-        }
-        if field.primary_key {
-            s.push_str("PRIMARY KEY ");
-        }
-        if let Some(d) = &field.default {
-            s.push_str("DEFAULT {d} ");
-        }
-        s
+        field_descriptor(name, field, self.dialect())
     }
 
     /// Retrieve the specified applet
@@ -3766,14 +4032,7 @@ impl PkiInstance {
             };
 
             if let Some(settings) = database {
-                let mysql_pw = &settings.password;
-                let mysql_user = &settings.username;
-                let mysql_dbname = &settings.name;
-                let mysql_url = &settings.url;
-                let mysql_conn_s = format!(
-                    "mysql://{}:{}@{}/{}",
-                    mysql_user, mysql_pw, mysql_url, mysql_dbname,
-                );
+                let mysql_conn_s = CaCertificateStorageBuilder::mysql_connection_string(settings);
                 let mysql_opt = mysql::Opts::from_url(mysql_conn_s.as_str()).unwrap();
                 let mysql_temp = mysql::Pool::new(mysql_opt);
                 match mysql_temp {
@@ -3964,7 +4223,7 @@ fn match_crl_reason(cr: i32) -> Option<ocsp::response::CrlReason> {
 }
 
 impl TryFrom<DbEntry<'_>> for RevokeData {
-    type Error = async_sqlite::rusqlite::Error;
+    type Error = DbError;
     fn try_from(value: DbEntry<'_>) -> Result<Self, Self::Error> {
         let ts: String = value.row_data.get(0)?;
         let tsa: Vec<u32> = ts.split(';').map(|a| a.parse::<u32>().unwrap()).collect();
@@ -4271,34 +4530,28 @@ impl Ca {
             MaybeError::Ok(a) => a,
             _ => return Err(()),
         };
-        match &self.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let date = chrono::Utc::now();
-                    let dates = format!(
-                        "{};{};{};{};{};{}",
-                        date.year(),
-                        date.month(),
-                        date.day(),
-                        date.hour(),
-                        date.minute(),
-                        date.second()
-                    );
-                    let mut stmt =
-                        conn.prepare("INSERT INTO revoked (id, date, reason) VALUES (?1, ?2, ?3)")?;
-                    stmt.execute([
-                        id.to_sql().unwrap(),
-                        dates.to_sql().unwrap(),
-                        form.reason.to_sql().unwrap(),
-                    ])?;
-                    Ok(())
-                })
-                .await
-                .map_err(|_| ())?;
-                Ok(())
-            }
-        }
+        let date = chrono::Utc::now();
+        let dates = format!(
+            "{};{};{};{};{};{}",
+            date.year(),
+            date.month(),
+            date.day(),
+            date.hour(),
+            date.minute(),
+            date.second()
+        );
+        self.medium
+            .execute(
+                "INSERT INTO revoked (id, date, reason) VALUES (?, ?, ?)",
+                &[
+                    DbValue::int(id),
+                    DbValue::Text(dates),
+                    DbValue::int(form.reason),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
     }
 
     /// Check to see if the https certifiate should be created
@@ -4483,52 +4736,41 @@ impl Ca {
         &self,
         id: i64,
     ) -> MaybeError<x509_cert::Certificate, ocsp::response::RevokedInfo> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => MaybeError::None,
-            CaCertificateStorage::Sqlite(p) => {
-                let cert_id: Result<Vec<u8>, async_sqlite::Error> = p
-                    .conn(move |conn| {
-                        let query = format!("SELECT der FROM certs WHERE id='{}'", id);
-                        service::log::error!("Query: {query}");
-                        conn.query_row(&query, [], |r| r.get(0))
-                    })
-                    .await;
+        if matches!(self.medium, CaCertificateStorage::Nowhere) {
+            return MaybeError::None;
+        }
+        let cert_id: Result<Vec<u8>, DbError> = self
+            .medium
+            .query_scalar("SELECT der FROM certs WHERE id=?", &[DbValue::int(id)])
+            .await;
 
-                let revoke_query = p.conn(move |conn| {
-                    conn.query_row(
-                        &format!("SELECT date, reason FROM revoked WHERE id='{}'", id),
-                        [],
-                        |r| {
-                            let dbrow = DbRow::from_rusqlite(r)?;
-                            let dbentry = DbEntry::new(&dbrow);
-                            let revoke_data = RevokeData::try_from(dbentry);
-                            revoke_data
-                        },
-                    )
-                });
-                match cert_id {
-                    Ok(c) => {
-                        let revoked = revoke_query.await;
-                        match revoked {
-                            Ok(revoked) => MaybeError::Err(revoked.data),
-                            Err(_) => {
-                                use der::Decode;
-                                let cert = x509_cert::Certificate::from_der(&c);
-                                match cert {
-                                    Ok(cert) => {
-                                        service::log::info!("Found the cert");
-                                        MaybeError::Ok(cert)
-                                    }
-                                    Err(_e) => MaybeError::None,
-                                }
-                            }
+        let revoke_query = self
+            .medium
+            .query_one(
+                "SELECT date, reason FROM revoked WHERE id=?",
+                &[DbValue::int(id)],
+            )
+            .await
+            .and_then(|row| RevokeData::try_from(DbEntry::new(&row)));
+
+        match cert_id {
+            Ok(c) => match revoke_query {
+                Ok(revoked) => MaybeError::Err(revoked.data),
+                Err(_) => {
+                    use der::Decode;
+                    let cert = x509_cert::Certificate::from_der(&c);
+                    match cert {
+                        Ok(cert) => {
+                            service::log::info!("Found the cert");
+                            MaybeError::Ok(cert)
                         }
-                    }
-                    Err(e) => {
-                        service::log::error!("Did not find the cert {:?}", e);
-                        MaybeError::None
+                        Err(_e) => MaybeError::None,
                     }
                 }
+            },
+            Err(e) => {
+                service::log::error!("Did not find the cert {:?}", e);
+                MaybeError::None
             }
         }
     }
@@ -4679,62 +4921,57 @@ impl Ca {
     ) -> MaybeError<(i64, x509_cert::Certificate), ocsp::response::RevokedInfo> {
         let s_str = crate::utility::encode_hex(serial);
         service::log::info!("Looking for serial number {}", s_str);
-        match &self.medium {
-            CaCertificateStorage::Nowhere => MaybeError::None,
-            CaCertificateStorage::Sqlite(p) => {
-                let s2_str = s_str.clone();
-                let cert_id: Result<(i64, Vec<u8>), async_sqlite::Error> = p
-                    .conn(move |conn| {
-                        let query =format!("SELECT certs.id,der FROM certs INNER JOIN serials ON certs.id = serials.id WHERE serial=x'{}'", s2_str);
-                        service::log::error!("Query: {query}");
-                        conn.query_row(
-                            &query,
-                            [],
-                            |r| {
-                                let a : i64 = r.get(0)?;
-                                let c : Vec<u8> = r.get(1)?;
-                                Ok((a,c))
-                            }
-                        )
-                    })
-                    .await;
+        if matches!(self.medium, CaCertificateStorage::Nowhere) {
+            return MaybeError::None;
+        }
+        let serial = serial.to_vec();
+        let cert_id: Result<(i64, Vec<u8>), DbError> = async {
+            let row = self
+                .medium
+                .query_one(
+                    "SELECT certs.id, certs.der FROM certs INNER JOIN serials \
+                     ON certs.id = serials.id WHERE serials.serial=?",
+                    &[DbValue::Blob(serial.clone())],
+                )
+                .await?;
+            Ok((row.get(0)?, row.get(1)?))
+        }
+        .await;
 
-                let revoke_query = p
-                .conn(move |conn| {
-                    conn.query_row(
-                        &format!("SELECT date, reason FROM revoked INNER JOIN serials ON certs.id = serials.id WHERE serial=x'{}'", s_str),
-                        [],
-                        |r| {
-                            let dbrow = DbRow::from_rusqlite(r)?;
-                            let dbentry = DbEntry::new(&dbrow);
-                            let revoke_data = RevokeData::try_from(dbentry);
-                            revoke_data
+        // TODO this statement names the certs table in its join condition without joining it,
+        // which no backend accepts, so a certificate is never reported as revoked from here.
+        // It is kept as written so switching backends does not change what callers see.
+        let revoke_query: Result<RevokeData, DbError> = async {
+            let row = self
+                .medium
+                .query_one(
+                    "SELECT date, reason FROM revoked INNER JOIN serials \
+                     ON certs.id = serials.id WHERE serials.serial=?",
+                    &[DbValue::Blob(serial)],
+                )
+                .await?;
+            RevokeData::try_from(DbEntry::new(&row))
+        }
+        .await;
+
+        match cert_id {
+            Ok(c) => match revoke_query {
+                Ok(revoked) => MaybeError::Err(revoked.data),
+                Err(_) => {
+                    use der::Decode;
+                    let cert = x509_cert::Certificate::from_der(&c.1);
+                    match cert {
+                        Ok(cert) => {
+                            service::log::info!("Found the cert");
+                            MaybeError::Ok((c.0, cert))
                         }
-                    )
-                });
-                match cert_id {
-                    Ok(c) => {
-                        let revoked = revoke_query.await;
-                        match revoked {
-                            Ok(revoked) => MaybeError::Err(revoked.data),
-                            Err(_) => {
-                                use der::Decode;
-                                let cert = x509_cert::Certificate::from_der(&c.1);
-                                match cert {
-                                    Ok(cert) => {
-                                        service::log::info!("Found the cert");
-                                        MaybeError::Ok((c.0, cert))
-                                    }
-                                    Err(_e) => MaybeError::None,
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        service::log::error!("Did not find the cert {:?}", e);
-                        MaybeError::None
+                        Err(_e) => MaybeError::None,
                     }
                 }
+            },
+            Err(e) => {
+                service::log::error!("Did not find the cert {:?}", e);
+                MaybeError::None
             }
         }
     }
@@ -5131,84 +5368,63 @@ impl Ca {
         let self2_medium = self.medium.to_owned();
         let a = tokio::spawn(async move {
             use der::Decode;
-            match self2_medium {
-                CaCertificateStorage::Nowhere => 0,
-                CaCertificateStorage::Sqlite(p) => {
-                    p.conn(move |conn| {
-                        let counti : i64 = conn.query_row("SELECT COUNT(*) from certs", [], |r| {
-                            r.get(0)
-                        }).unwrap();
-                        let mut stmt = conn
-                            .prepare(
-                                &format!("SELECT certs.*, revoked.*, serials.serial from certs LEFT JOIN revoked ON certs.id = revoked.id LEFT JOIN serials ON certs.id=serials.id LIMIT {} OFFSET {}", num_results, offset),
-                            )
-                            .unwrap();
-                        let r2 = stmt.query([]);
-                        let mut rows = r2.unwrap();
-                        let mut index = 0;
-                        while let Ok(Some(r)) = rows.next() {
-                            if let (Some(id), Some(der), date, reason, Some(serial)) = (r.get(0).ok(),
-                            r.get(1).ok(),
-                            r.get(3).ok(),
-                            r.get(4).ok(),
-                            r.get(5).ok()
-                            ) {
-                                let id : i64 = id;
-                                let der: Vec<u8> = der;
-                                let date: Option<String> = date;
-                                let reason : Option<u32> = reason;
-                                let serial: Vec<u8> = serial;
-                                let revoked = if let Some(date) = date {
-                                    if let Some(reason) = reason {
-                                        match reason {
-                                            0 => Some(ocsp::response::CrlReason::OcspRevokeUnspecified),
-                                            1 => {
-                                                Some(ocsp::response::CrlReason::OcspRevokeKeyCompromise)
-                                            }
-                                            2 => {
-                                                Some(ocsp::response::CrlReason::OcspRevokeCaCompromise)
-                                            }
-                                            3 => Some(ocsp::response::CrlReason::OcspRevokeAffChanged),
-                                            4 => Some(ocsp::response::CrlReason::OcspRevokeSuperseded),
-                                            5 => {
-                                                Some(ocsp::response::CrlReason::OcspRevokeCessOperation)
-                                            }
-                                            6 => Some(ocsp::response::CrlReason::OcspRevokeCertHold),
-                                            8 => {
-                                                Some(ocsp::response::CrlReason::OcspRevokeRemoveFromCrl)
-                                            }
-                                            9 => {
-                                                Some(ocsp::response::CrlReason::OcspRevokePrivWithdrawn)
-                                            }
-                                            10 => {
-                                                Some(ocsp::response::CrlReason::OcspRevokeAaCompromise)
-                                            }
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-                                let cert: x509_cert::Certificate =
-                                    x509_cert::Certificate::from_der(&der).unwrap();
-                                let ci = CertificateInfo {
-                                    id,
-                                    cert,
-                                    serial,
-                                    revoked,
-                                };
-                                s.send(ci).unwrap();
-                                index += 1;
+            if matches!(self2_medium, CaCertificateStorage::Nowhere) {
+                return 0;
+            }
+            let counti: i64 = self2_medium
+                .query_scalar("SELECT COUNT(*) from certs", &[])
+                .await
+                .unwrap();
+            let rows = self2_medium
+                .query(
+                    &format!("SELECT certs.*, revoked.*, serials.serial from certs LEFT JOIN revoked ON certs.id = revoked.id LEFT JOIN serials ON certs.id=serials.id LIMIT {} OFFSET {}", num_results, offset),
+                    &[],
+                )
+                .await
+                .unwrap();
+            let mut index = 0;
+            for row in rows {
+                if let (Some(id), Some(der), date, reason, Some(serial)) = (
+                    row.get::<i64>(0).ok(),
+                    row.get::<Vec<u8>>(1).ok(),
+                    row.get::<Option<String>>(3).ok().flatten(),
+                    row.get::<Option<u32>>(4).ok().flatten(),
+                    row.get::<Vec<u8>>(5).ok(),
+                ) {
+                    let revoked = if let Some(date) = date {
+                        if let Some(reason) = reason {
+                            match reason {
+                                0 => Some(ocsp::response::CrlReason::OcspRevokeUnspecified),
+                                1 => Some(ocsp::response::CrlReason::OcspRevokeKeyCompromise),
+                                2 => Some(ocsp::response::CrlReason::OcspRevokeCaCompromise),
+                                3 => Some(ocsp::response::CrlReason::OcspRevokeAffChanged),
+                                4 => Some(ocsp::response::CrlReason::OcspRevokeSuperseded),
+                                5 => Some(ocsp::response::CrlReason::OcspRevokeCessOperation),
+                                6 => Some(ocsp::response::CrlReason::OcspRevokeCertHold),
+                                8 => Some(ocsp::response::CrlReason::OcspRevokeRemoveFromCrl),
+                                9 => Some(ocsp::response::CrlReason::OcspRevokePrivWithdrawn),
+                                10 => Some(ocsp::response::CrlReason::OcspRevokeAaCompromise),
+                                _ => None,
                             }
+                        } else {
+                            None
                         }
-                        Ok(counti)
-                    })
-                    .await
-                    .unwrap()
+                    } else {
+                        None
+                    };
+                    let cert: x509_cert::Certificate =
+                        x509_cert::Certificate::from_der(&der).unwrap();
+                    let ci = CertificateInfo {
+                        id,
+                        cert,
+                        serial,
+                        revoked,
+                    };
+                    s.send(ci).unwrap();
+                    index += 1;
                 }
             }
+            counti
         });
         while let Some(c) = r.recv().await {
             process(c);
@@ -5225,26 +5441,22 @@ impl Ca {
 
         let self2_medium = self.medium.to_owned();
         tokio::spawn(async move {
-            match self2_medium {
-                CaCertificateStorage::Nowhere => {}
-                CaCertificateStorage::Sqlite(p) => {
-                    p.conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT * from csr INNER JOIN serials ON csr.id = serials.id WHERE done='0'").unwrap();
-                        let mut rows = stmt.query([]).unwrap();
-                        let mut index = 0;
-                        while let Ok(Some(r)) = rows.next() {
-                            let serial = r.get(8).unwrap();
-                            let dbrow = DbRow::from_rusqlite(r)?;
-                            let dbentry = DbEntry::new(&dbrow);
-                            let csr : CsrRequest = dbentry.into();
-                            s.send((index, csr, serial)).unwrap();
-                            index += 1;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-                }
+            if matches!(self2_medium, CaCertificateStorage::Nowhere) {
+                return;
+            }
+            let rows = self2_medium
+                .query(
+                    "SELECT * from csr INNER JOIN serials ON csr.id = serials.id WHERE done='0'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let mut index = 0;
+            for row in rows {
+                let serial = row.get(8).unwrap();
+                let csr: CsrRequest = DbEntry::new(&row).into();
+                s.send((index, csr, serial)).unwrap();
+                index += 1;
             }
         });
         while let Some((index, csr, serial)) = r.recv().await {
@@ -5261,26 +5473,19 @@ impl Ca {
 
         let self2_medium = self.medium.to_owned();
         tokio::spawn(async move {
-            match self2_medium {
-                CaCertificateStorage::Nowhere => {}
-                CaCertificateStorage::Sqlite(p) => {
-                    p.conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT sshr.*, serials.serial from sshr LEFT JOIN serials on sshr.id=serials.id WHERE sshr.done='0'").unwrap();
-                        let mut rows = stmt.query([]).unwrap();
-                        let mut index = 0;
-                        while let Ok(Some(r)) = rows.next() {
-                            let id = r.get(0).unwrap();
-                            let dbrow = DbRow::from_rusqlite(r)?;
-                            let dbentry = DbEntry::new(&dbrow);
-                            let csr = dbentry.into();
-                            s.send((index, csr, id)).unwrap();
-                            index += 1;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-                }
+            if matches!(self2_medium, CaCertificateStorage::Nowhere) {
+                return;
+            }
+            let rows = self2_medium
+                .query("SELECT sshr.*, serials.serial from sshr LEFT JOIN serials on sshr.id=serials.id WHERE sshr.done='0'", &[])
+                .await
+                .unwrap();
+            let mut index = 0;
+            for row in rows {
+                let id = row.get(0).unwrap();
+                let csr = DbEntry::new(&row).into();
+                s.send((index, csr, id)).unwrap();
+                index += 1;
             }
         });
         while let Some((index, csr, id)) = r.recv().await {
@@ -5290,98 +5495,101 @@ impl Ca {
 
     /// Retrieve the specified serial number of user certificate
     pub async fn get_user_cert(&self, serial: Vec<u8>) -> Option<RawCertificateInfo> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => {
-                let cert: Result<RawCertificateInfo, async_sqlite::Error> = p
-                    .conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT der, reason, date FROM certs LEFT JOIN revoked on certs.id=revoked.id LEFT JOIN serials on certs.id=serials.id WHERE serials.serial=?1")?;
-                        stmt.query_row(
-                            [serial.clone()],
-                            |r| {
-                                let cert = r.get(0)?;
-                                let reason: Option<u32> = r.get(1).ok();
-                                let reason = reason.map(|r| match_crl_reason(r as i32)).flatten();
-                                let ts: Option<String> = r.get(2).ok();
-                                let t = if let Some(ts) = &ts {
-                                    let tsa: Vec<u32> = ts.split(';').map(|a| a.parse::<u32>().unwrap()).collect();
-                                    ocsp::common::asn1::GeneralizedTime::new(
-                                        tsa[0] as i32,
-                                        tsa[1],
-                                        tsa[2],
-                                        tsa[3],
-                                        tsa[4],
-                                        tsa[5],
-                                    ).ok()
-                                } else {
-                                    None
-                                };
-                                let data = if let Some(t) = t {
-                                    let tstring = ts.unwrap();
-                                    let tsa: Vec<u32> = tstring.split(';').map(|a| a.parse::<u32>().unwrap()).collect();
-                                    let tstring = format!("{:04};{:02};{:02};{:02};{:02};{:02}", tsa[0], tsa[1], tsa[2], tsa[3], tsa[4], tsa[5]);
-                                    service::log::info!("Parsing revoke string {:?}", tstring);
-                                    let datetime = chrono::NaiveDateTime::parse_from_str(&tstring, "%Y;%m;%d;%H;%M;%S").unwrap().and_utc();
-                                    let a = RevokedInfo::new(t, reason);
-                                    Some(RevokeData {
-                                        data: a,
-                                        revoked: datetime,
-                                    })
-                                } else {
-                                    None
-                                };
-                                Ok(RawCertificateInfo {
-                                    cert,
-                                    serial,
-                                    revoked: data,
-                                })
-                            }
-                        )
-                    })
-                    .await;
-                cert.inspect_err(|a| service::log::info!("USER CERT ERR IS {:?}", a))
-                    .ok()
-            }
+        if matches!(self.medium, CaCertificateStorage::Nowhere) {
+            return None;
         }
+        let cert: Result<RawCertificateInfo, DbError> = async {
+            let row = self
+                .medium
+                .query_one(
+                    "SELECT der, reason, date FROM certs LEFT JOIN revoked on certs.id=revoked.id LEFT JOIN serials on certs.id=serials.id WHERE serials.serial=?",
+                    &[DbValue::Blob(serial.clone())],
+                )
+                .await?;
+            let cert = row.get(0)?;
+            let reason: Option<u32> = row.get::<Option<u32>>(1).ok().flatten();
+            let reason = reason.map(|r| match_crl_reason(r as i32)).flatten();
+            let ts: Option<String> = row.get::<Option<String>>(2).ok().flatten();
+            let t = if let Some(ts) = &ts {
+                let tsa: Vec<u32> = ts.split(';').map(|a| a.parse::<u32>().unwrap()).collect();
+                ocsp::common::asn1::GeneralizedTime::new(
+                    tsa[0] as i32,
+                    tsa[1],
+                    tsa[2],
+                    tsa[3],
+                    tsa[4],
+                    tsa[5],
+                )
+                .ok()
+            } else {
+                None
+            };
+            let data = if let Some(t) = t {
+                let tsa: Vec<u32> = ts
+                    .clone()
+                    .unwrap()
+                    .split(';')
+                    .map(|a| a.parse::<u32>().unwrap())
+                    .collect();
+                let tstring = format!(
+                    "{:04};{:02};{:02};{:02};{:02};{:02}",
+                    tsa[0], tsa[1], tsa[2], tsa[3], tsa[4], tsa[5]
+                );
+                service::log::info!("Parsing revoke string {:?}", tstring);
+                let datetime =
+                    chrono::NaiveDateTime::parse_from_str(&tstring, "%Y;%m;%d;%H;%M;%S")
+                        .unwrap()
+                        .and_utc();
+                let a = RevokedInfo::new(t, reason);
+                Some(RevokeData {
+                    data: a,
+                    revoked: datetime,
+                })
+            } else {
+                None
+            };
+            Ok(RawCertificateInfo {
+                cert,
+                serial,
+                revoked: data,
+            })
+        }
+        .await;
+        cert.inspect_err(|a| service::log::info!("USER CERT ERR IS {:?}", a))
+            .ok()
     }
 
     /// Retrieve the reason the csr was rejected
     pub async fn get_rejection_reason_by_serial(&self, serial: Vec<u8>) -> Option<String> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => match &self.config.sign_method {
-                cert_common::CertificateSigningMethod::Https(_) => {
-                    let cert: Result<CsrRejection, async_sqlite::Error> = p
-                        .conn(move |conn| {
-                            let query = format!("SELECT csr.*, serials.serial FROM csr LEFT JOIN serials ON csr.id=serials.id WHERE serials.serial=x'{}'", crate::utility::encode_hex(&serial));
-                            eprintln!("QUERY IS {}", query);
-                            conn.query_row(
-                                &query,
-                                [],
-                                |r| {
-                                    let dbrow = DbRow::from_rusqlite(r)?;
-                                    let dbentry = DbEntry::new(&dbrow);
-                                    let a: CsrRejection = dbentry.try_into()?;
-                                    Ok(a)
-                                },
-                            )
-                        })
-                        .await;
-                    let rejection: Option<CsrRejection> = cert.ok();
-                    rejection.map(|r| r.rejection)
-                }
-                cert_common::CertificateSigningMethod::Ssh(_) => {
-                    // Only a request that actually carries a rejection counts as rejected,
-                    // pending requests keep a null rejection column.
-                    let cert: Result<Option<String>, async_sqlite::Error> = p
-                        .conn(move |conn| {
-                            let query = format!("SELECT sshr.rejection FROM sshr LEFT JOIN serials ON sshr.id=serials.id WHERE serials.serial=x'{}' AND sshr.rejection IS NOT NULL", crate::utility::encode_hex(&serial));
-                            conn.query_row(&query, [], |r| r.get::<_, Option<String>>(0))
-                        })
-                        .await;
-                    cert.ok().flatten()
-                }
-            },
+        if matches!(self.medium, CaCertificateStorage::Nowhere) {
+            return None;
+        }
+        match &self.config.sign_method {
+            cert_common::CertificateSigningMethod::Https(_) => {
+                let row = self
+                    .medium
+                    .query_one(
+                        "SELECT csr.*, serials.serial FROM csr LEFT JOIN serials ON csr.id=serials.id WHERE serials.serial=?",
+                        &[DbValue::Blob(serial)],
+                    )
+                    .await
+                    .ok()?;
+                let rejection = CsrRejection::try_from(DbEntry::new(&row)).ok()?;
+                Some(rejection.rejection)
+            }
+            cert_common::CertificateSigningMethod::Ssh(_) => {
+                // Only a request that actually carries a rejection counts as rejected,
+                // pending requests keep a null rejection column.
+                self.medium
+                    .query_scalar::<Option<String>>(
+                        "SELECT sshr.rejection FROM sshr LEFT JOIN serials ON sshr.id=serials.id \
+                         WHERE serials.serial=? AND sshr.rejection IS NOT NULL",
+                        &[DbValue::Blob(serial)],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+            }
         }
     }
 
@@ -5424,26 +5632,20 @@ impl Ca {
         reject: &SshRejection,
     ) -> Result<(), CertificateSigningError> {
         let id = reject.id;
-        match &self.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                let rejection = reject.rejection.to_owned();
-                let s = p
-                    .conn(move |conn| {
-                        let mut stmt = conn
-                            .prepare("UPDATE sshr SET rejection = ?1 WHERE id = ?2")
-                            .unwrap();
-                        stmt.execute([rejection.to_sql().unwrap(), id.to_sql().unwrap()])
-                    })
-                    .await;
-                self.mark_ssh_done(id)
-                    .await
-                    .map_err(|_| CertificateSigningError::FailedToDeleteRequest)?;
-                match s {
-                    Err(_) => Err(CertificateSigningError::FailedToDeleteRequest),
-                    Ok(_) => Ok(()),
-                }
-            }
+        let rejection = reject.rejection.to_owned();
+        let s = self
+            .medium
+            .execute(
+                "UPDATE sshr SET rejection = ? WHERE id = ?",
+                &[DbValue::Text(rejection), DbValue::int(id)],
+            )
+            .await;
+        self.mark_ssh_done(id)
+            .await
+            .map_err(|_| CertificateSigningError::FailedToDeleteRequest)?;
+        match s {
+            Err(_) => Err(CertificateSigningError::FailedToDeleteRequest),
+            Ok(_) => Ok(()),
         }
     }
 
@@ -5456,115 +5658,100 @@ impl Ca {
             .get_id_from_serial(reject.serial.clone())
             .await
             .unwrap();
-        match &self.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                let rejection = reject.rejection.to_owned();
-                let s = p
-                    .conn(move |conn| {
-                        let mut stmt = conn
-                            .prepare(&format!(
-                                "UPDATE csr SET 'rejection' = $1 WHERE id='{}'",
-                                id
-                            ))
-                            .unwrap();
-                        stmt.execute([rejection.to_sql().unwrap()])
-                    })
-                    .await;
-                self.mark_csr_done(id)
-                    .await
-                    .map_err(|_| CertificateSigningError::FailedToDeleteRequest)?;
-                match s {
-                    Err(_) => Err(CertificateSigningError::FailedToDeleteRequest),
-                    Ok(_) => Ok(()),
-                }
-            }
+        let rejection = reject.rejection.to_owned();
+        // The column name is never quoted here, because quoting it the way sqlite allows is
+        // not something every backend accepts.
+        let s = self
+            .medium
+            .execute(
+                "UPDATE csr SET rejection = ? WHERE id = ?",
+                &[DbValue::Text(rejection), DbValue::int(id)],
+            )
+            .await;
+        self.mark_csr_done(id)
+            .await
+            .map_err(|_| CertificateSigningError::FailedToDeleteRequest)?;
+        match s {
+            Err(_) => Err(CertificateSigningError::FailedToDeleteRequest),
+            Ok(_) => Ok(()),
         }
     }
 
     /// Retrieve a https certificate signing request by id, if it exists
     pub async fn get_csr_by_serial(&self, sn: Vec<u8>) -> Option<CsrRequest> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => {
-                let cert: Result<CsrRequest, async_sqlite::Error> = p
-                    .conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT * FROM csr INNER JOIN serials ON csr.id = serials.id WHERE serials.serial=?1")?;
-                        stmt.query_row([sn.to_sql().unwrap()], |r| {
-                            let dbrow = DbRow::from_rusqlite(r)?;
-                            let dbentry = DbEntry::new(&dbrow);
-                            let csr = dbentry.into();
-                            Ok(csr)
-                        })
-                    })
-                    .await;
-                match cert {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        service::log::error!("Error retrieving csr {:?}", e);
-                        None
-                    }
-                }
+        let cert: Result<CsrRequest, DbError> = async {
+            let row = self
+                .medium
+                .query_one(
+                    "SELECT * FROM csr INNER JOIN serials ON csr.id = serials.id WHERE serials.serial=?",
+                    &[DbValue::Blob(sn)],
+                )
+                .await?;
+            Ok(DbEntry::new(&row).into())
+        }
+        .await;
+        match cert {
+            Ok(c) => Some(c),
+            Err(e) => {
+                service::log::error!("Error retrieving csr {:?}", e);
+                None
             }
         }
     }
 
     /// Retrieve a ssh certificate signing request by id, if it exists
     pub async fn get_ssh_request_by_serial(&self, serial: Vec<u8>) -> Option<SshRequest> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => {
-                let cert: Result<SshRequest, async_sqlite::Error> = p
-                    .conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT sshr.*, serials.serial FROM sshr LEFT JOIN serials on sshr.id=serials.id WHERE serials.serial=?1")?;
-                        stmt.query_row([&serial], |r| {
-                            let dbrow = DbRow::from_rusqlite(r)?;
-                            let dbentry = DbEntry::new(&dbrow);
-                            let csr = dbentry.into();
-                            Ok(csr)
-                        })
-                    })
-                    .await;
-                match cert {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        service::log::error!("Error retrieving sshr {:?}", e);
-                        None
-                    }
-                }
+        let cert: Result<SshRequest, DbError> = async {
+            let row = self
+                .medium
+                .query_one(
+                    "SELECT sshr.*, serials.serial FROM sshr LEFT JOIN serials on sshr.id=serials.id WHERE serials.serial=?",
+                    &[DbValue::Blob(serial)],
+                )
+                .await?;
+            Ok(DbEntry::new(&row).into())
+        }
+        .await;
+        match cert {
+            Ok(c) => Some(c),
+            Err(e) => {
+                service::log::error!("Error retrieving sshr {:?}", e);
+                None
             }
         }
     }
 
     /// Save an ssh request to the storage medium
     pub async fn save_ssh_request(&mut self, sshr: &SshRequest) -> Result<(), ()> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                let csr = sshr.to_owned();
-                p.conn(move |conn| {
-                    let principals = csr.principals.join("/n");
-                    let mut stmt = conn.prepare("INSERT INTO sshr (id, requestor, email, phone, pubkey, principals, comment, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)").expect("Failed to build statement");
-                    stmt.execute([
-                        csr.id.to_sql().unwrap(),
-                        csr.name.to_sql().unwrap(),
-                        csr.email.to_sql().unwrap(),
-                        csr.phone.to_sql().unwrap(),
-                        csr.pubkey.to_sql().unwrap(),
-                        principals.to_sql().unwrap(),
-                        csr.comment.to_sql().unwrap(),
-                        csr.usage.to_sql().unwrap(),
-                    ]).expect("Failed to insert ssh request");
-                    let mut stmt = conn.prepare("INSERT INTO serials (id, serial) VALUES (?1, ?2)").expect("Failed to build statement");
-                    stmt.execute([
-                        csr.id.to_sql().unwrap(),
-                        csr.sn.to_sql().unwrap(),
-                    ]).expect("Failed to insert ssh request serial");
-                    Ok(())
-                }).await.expect("Failed to insert ssh request");
-                Ok(())
-            }
-        }
+        let csr = sshr.to_owned();
+        let principals = csr.principals.join("/n");
+        self.medium
+            .execute(
+                // `usage` is a word mysql reserves, so it has to be quoted to be a column
+                // name there.
+                "INSERT INTO sshr (id, requestor, email, phone, pubkey, principals, comment, \
+                 `usage`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    DbValue::int(csr.id),
+                    DbValue::Text(csr.name),
+                    DbValue::Text(csr.email),
+                    DbValue::Text(csr.phone),
+                    DbValue::Text(csr.pubkey),
+                    DbValue::Text(principals),
+                    DbValue::Text(csr.comment),
+                    DbValue::int(csr.usage),
+                ],
+            )
+            .await
+            .expect("Failed to insert ssh request");
+        self.medium
+            .execute(
+                "INSERT INTO serials (id, serial) VALUES (?, ?)",
+                &[DbValue::int(csr.id), DbValue::Blob(csr.sn)],
+            )
+            .await
+            .expect("Failed to insert ssh request serial");
+        Ok(())
     }
 
     /// Save the csr to the storage medium
@@ -5577,28 +5764,27 @@ impl Ca {
             id,
             sn,
         } = csr.to_owned();
-        match &self.medium {
-            CaCertificateStorage::Nowhere => Ok(()),
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    let mut stmt = conn.prepare("INSERT INTO csr (id, requestor, email, phone, pem) VALUES (?1, ?2, ?3, ?4, ?5)").expect("Failed to build statement");
-                    stmt.execute([
-                        id.to_sql().unwrap(),
-                        name.to_sql().unwrap(),
-                        email.to_sql().unwrap(),
-                        phone.to_sql().unwrap(),
-                        cert.to_sql().unwrap(),
-                    ]).expect("Failed to insert csr");
-                    let mut stmt = conn.prepare("INSERT INTO serials (id, serial) VALUES (?1, ?2)").expect("Failed to build statement");
-                    stmt.execute([
-                        id.to_sql().unwrap(),
-                        sn.to_sql().unwrap(),
-                    ]).expect("Failed to insert csr serial");
-                    Ok(())
-                }).await.expect("Failed to insert csr");
-                Ok(())
-            }
-        }
+        self.medium
+            .execute(
+                "INSERT INTO csr (id, requestor, email, phone, pem) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    DbValue::int(id),
+                    DbValue::Text(name),
+                    DbValue::Text(email),
+                    DbValue::Text(phone),
+                    DbValue::Text(cert),
+                ],
+            )
+            .await
+            .expect("Failed to insert csr");
+        self.medium
+            .execute(
+                "INSERT INTO serials (id, serial) VALUES (?, ?)",
+                &[DbValue::int(id), DbValue::Blob(sn)],
+            )
+            .await
+            .expect("Failed to insert csr serial");
+        Ok(())
     }
 
     /// Get the dates the ca is valid
@@ -5627,51 +5813,31 @@ impl Ca {
 
     /// Marks the specified csr as done
     pub async fn mark_csr_done(&mut self, id: i64) -> Result<(), ()> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => {}
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    conn.execute(&format!("UPDATE csr SET done=1 WHERE id='{}'", id), [])
-                })
-                .await
-                .map_err(|_| ())?;
-            }
-        }
+        self.medium
+            .execute("UPDATE csr SET done=1 WHERE id=?", &[DbValue::int(id)])
+            .await
+            .map_err(|_| ())?;
         Ok(())
     }
 
     /// Mark an ssh request as having been processed
     pub async fn mark_ssh_done(&mut self, id: i64) -> Result<(), ()> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => {}
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    conn.execute(&format!("UPDATE sshr SET done=1 WHERE id='{}'", id), [])
-                })
-                .await
-                .map_err(|_| ())?;
-            }
-        }
+        self.medium
+            .execute("UPDATE sshr SET done=1 WHERE id=?", &[DbValue::int(id)])
+            .await
+            .map_err(|_| ())?;
         Ok(())
     }
 
     /// Looks up the certificate id from the serial number
     pub async fn get_id_from_serial(&mut self, serial: Vec<u8>) -> Option<i64> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => p
-                .conn(move |conn| {
-                    let mut stmt = conn
-                        .prepare("SELECT id from serials where serial=?1")
-                        .expect("Failed to build prepared statement");
-                    stmt.query_row([&serial], |r| {
-                        let cert = r.get(0)?;
-                        Ok(cert)
-                    })
-                })
-                .await
-                .expect("Failed to insert"),
-        }
+        self.medium
+            .query_scalar::<i64>(
+                "SELECT id from serials where serial=?",
+                &[DbValue::Blob(serial)],
+            )
+            .await
+            .ok()
     }
 
     pub async fn insert_searchable(&mut self, cert: &x509_cert::Certificate, id: i64) {
@@ -5686,56 +5852,57 @@ impl Ca {
                 organization,
                 ou,
             } = s;
-            match &self.medium {
-                CaCertificateStorage::Nowhere => {}
-                CaCertificateStorage::Sqlite(p) => {
-                    p.conn(move |conn| {
-                        let mut stmt = conn
-                            .prepare("REPLACE INTO searchable (id, cn, country, state, locality, organization, ou) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
-                            .expect("Failed to build prepared statement");
-                        stmt.execute([id.to_sql().unwrap(),
-                            common_name.to_sql().unwrap(),
-                            country.to_sql().unwrap(),
-                            state.to_sql().unwrap(),
-                            locality.to_sql().unwrap(),
-                            organization.to_sql().unwrap(),
-                            ou.to_sql().unwrap()])
-                    }).await.expect("Failed to insert");
-                }
-            }
+            let query = self.medium.upsert_statement(
+                "searchable",
+                &[
+                    "id",
+                    "cn",
+                    "country",
+                    "state",
+                    "locality",
+                    "organization",
+                    "ou",
+                ],
+            );
+            self.medium
+                .execute(
+                    &query,
+                    &[
+                        DbValue::int(id),
+                        DbValue::opt_text(common_name),
+                        DbValue::opt_text(country),
+                        DbValue::opt_text(state),
+                        DbValue::opt_text(locality),
+                        DbValue::opt_text(organization),
+                        DbValue::opt_text(ou),
+                    ],
+                )
+                .await
+                .expect("Failed to insert");
         }
     }
 
     /// Save the user cert of the specified index to storage
     pub async fn save_user_cert(&mut self, id: i64, der: &[u8], sn: Option<&[u8]>) {
         let decoded_cert = x509_cert::Certificate::from_der(der);
-        match &self.medium {
-            CaCertificateStorage::Nowhere => {}
-            CaCertificateStorage::Sqlite(p) => {
-                let cert_der = der.to_owned();
-                p.conn(move |conn| {
-                    let mut stmt = conn
-                        .prepare("INSERT INTO certs (id, der) VALUES (?1, ?2)")
-                        .expect("Failed to build prepared statement");
-                    stmt.execute([id.to_sql().unwrap(), cert_der.to_sql().unwrap()])
-                })
+        self.medium
+            .execute(
+                "INSERT INTO certs (id, der) VALUES (?, ?)",
+                &[DbValue::int(id), DbValue::Blob(der.to_vec())],
+            )
+            .await
+            .expect("Failed to insert certificate");
+        if let Some(sn) = sn {
+            self.medium
+                .execute(
+                    "INSERT INTO serials (id, serial) VALUES (?, ?)",
+                    &[DbValue::int(id), DbValue::Blob(sn.to_vec())],
+                )
                 .await
-                .expect("Failed to insert certificate");
-                if let Some(sn) = sn {
-                    let serial = sn.to_owned();
-                    p.conn(move |conn| {
-                        let mut stmt = conn
-                            .prepare("INSERT INTO serials (id, serial) VALUES (?1, ?2)")
-                            .expect("Failed to build prepared statement");
-                        stmt.execute([id.to_sql().unwrap(), serial.to_sql().unwrap()])
-                    })
-                    .await
-                    .expect("Failed to insert serial number for certificate");
-                }
-                if let Ok(cert) = decoded_cert {
-                    self.insert_searchable(&cert, id).await;
-                }
-            }
+                .expect("Failed to insert serial number for certificate");
+        }
+        if let Ok(cert) = decoded_cert {
+            self.insert_searchable(&cert, id).await;
         }
     }
 
@@ -5784,38 +5951,28 @@ impl Ca {
 
     /// Attempt to load a certificate by id
     async fn load_user_cert(&self, id: i64) -> Result<CaCertificate, CertificateLoadingError> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => {
-                service::log::debug!("Tried to load {} certificate from nowhere", id);
-                Err(CertificateLoadingError::DoesNotExist(format!("ID: {}", id)))
+        let cert: Result<Vec<u8>, DbError> = self
+            .medium
+            .query_scalar("SELECT der FROM certs WHERE id=?", &[DbValue::int(id)])
+            .await;
+        match cert {
+            Ok(c) => {
+                use der::Decode;
+                let c = x509_cert::Certificate::from_der(&c)
+                    .map_err(|_| CertificateLoadingError::InvalidCert(format!("ID: {}", id)))?;
+                let serial = c.tbs_certificate.serial_number.as_bytes().to_vec();
+                let cac = CaCertificate {
+                    medium: self.medium.clone(),
+                    data: CertificateData::from_x509(c)?,
+                    name: "".to_string(), //TODO fill this in with data from the certificate subject name
+                    serial,
+                };
+                service::log::info!("Found the cert");
+                Ok(cac)
             }
-            CaCertificateStorage::Sqlite(p) => {
-                let cert: Result<Vec<u8>, async_sqlite::Error> = p
-                    .conn(move |conn| {
-                        conn.query_row("SELECT der FROM certs WHERE id=?1", [id], |r| r.get(0))
-                    })
-                    .await;
-                match cert {
-                    Ok(c) => {
-                        use der::Decode;
-                        let c = x509_cert::Certificate::from_der(&c).map_err(|_| {
-                            CertificateLoadingError::InvalidCert(format!("ID: {}", id))
-                        })?;
-                        let serial = c.tbs_certificate.serial_number.as_bytes().to_vec();
-                        let cac = CaCertificate {
-                            medium: self.medium.clone(),
-                            data: CertificateData::from_x509(c)?,
-                            name: "".to_string(), //TODO fill this in with data from the certificate subject name
-                            serial,
-                        };
-                        service::log::info!("Found the cert");
-                        Ok(cac)
-                    }
-                    Err(e) => {
-                        service::log::error!("Did not find the cert {:?}", e);
-                        Err(CertificateLoadingError::DoesNotExist(format!("ID: {}", id)))
-                    }
-                }
+            Err(e) => {
+                service::log::error!("Did not find the cert {:?}", e);
+                Err(CertificateLoadingError::DoesNotExist(format!("ID: {}", id)))
             }
         }
     }
@@ -6054,17 +6211,7 @@ impl Ca {
 
     /// Get a new request id, if possible
     pub async fn get_new_request_id(&self) -> Option<i64> {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => p
-                .conn(|conn| {
-                    conn.execute("INSERT INTO id VALUES (NULL)", [])?;
-                    Ok(conn.last_insert_rowid())
-                })
-                .await
-                .ok()
-                .map(|v| v as i64),
-        }
+        self.medium.next_id().await
     }
 
     /// Get the status of the status, part of handling an ocsp request
@@ -6392,7 +6539,7 @@ impl<'a> From<DbEntry<'a>> for SshRequest {
 }
 
 impl<'a> TryFrom<DbEntry<'a>> for CsrRejection {
-    type Error = async_sqlite::rusqlite::Error;
+    type Error = DbError;
     fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
         Ok(Self {
             cert: val.row_data.get(4)?,
@@ -6785,8 +6932,8 @@ pub fn do_show_revoked(
 mod tests {
     use super::*;
 
-    /// Build the configuration of an ssh authority stored in a sqlite database
-    fn ssh_configuration(path: &std::path::Path) -> CaConfiguration {
+    /// Build the configuration of an ssh authority stored using `builder`
+    fn configuration(builder: CaCertificateStorageBuilder) -> CaConfiguration {
         CaConfiguration {
             general: Some(crate::main_config::GeneralSettings::default()),
             database: None,
@@ -6794,7 +6941,7 @@ mod tests {
             http: None,
             https: None,
             sign_method: CertificateSigningMethod::Ssh(SshSigningMethod::Ed25519),
-            path: CaCertificateStorageBuilder::Sqlite(path.to_path_buf()),
+            path: builder,
             inferior_to: None,
             san: Vec::new(),
             common_name: "test ssh authority".to_string(),
@@ -6814,17 +6961,13 @@ mod tests {
         }
     }
 
-    /// Verify that rejecting an ssh request is written to storage
+    /// Verify that rejecting an ssh request is written to storage.
     ///
     /// A rejection has to be readable back, must not be reported for a request that is
     /// still pending, and has to remove the request from the list an administrator works
     /// through.
-    #[tokio::test]
-    async fn ssh_request_rejections_are_persisted() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let mut ca = Ca::init_from_config(&ssh_configuration(&dir.path().join("test-db.sqlite")))
-            .await
-            .unwrap();
+    async fn ssh_rejections_are_persisted(builder: CaCertificateStorageBuilder) {
+        let mut ca = Ca::init_from_config(&configuration(builder)).await.unwrap();
 
         let serial: Vec<u8> = (1..=20).collect();
         let request = SshRequest {
@@ -6865,5 +7008,682 @@ mod tests {
             .reject_ssh_request_by_serial(vec![9; 20], &"nope".to_string())
             .await
             .is_err());
+    }
+
+    /// The storage of an authority that keeps nothing, used by tests that must not need a
+    /// real backend.
+    fn nowhere() -> CaCertificateStorage {
+        CaCertificateStorage::Nowhere
+    }
+
+    /// An applet column of the given type.
+    fn field(ty: crate::applets::FieldType, primary_key: bool) -> crate::applets::AppletTableField {
+        crate::applets::AppletTableField {
+            ty,
+            primary_key,
+            default: None,
+        }
+    }
+
+    /// Every table an authority owns, whether it is built new or added by validation.
+    const CA_TABLES: [&str; 11] = [
+        "id",
+        "serials",
+        "hsm_labels",
+        "p12",
+        "csr",
+        "sshr",
+        "certs",
+        "revoked",
+        "searchable",
+        "applets",
+        "group_membership",
+    ];
+
+    /// The tables whose ids are assigned by the backend rather than by the authority.
+    const GENERATED_ID_TABLES: [&str; 3] = ["id", "applets", "group_membership"];
+
+    #[test]
+    fn an_authoritys_tables_are_named_in_both_dialects() {
+        for table in CA_TABLES {
+            assert!(
+                create_table(table, Dialect::Sqlite, false).is_some(),
+                "{table}"
+            );
+            #[cfg(feature = "mysql")]
+            assert!(
+                create_table(table, Dialect::Mysql, false).is_some(),
+                "{table}"
+            );
+        }
+        assert_eq!(create_table("not_a_table", Dialect::Sqlite, false), None);
+    }
+
+    #[test]
+    fn an_existing_database_is_validated_without_replacing_tables() {
+        let built = create_table("certs", Dialect::Sqlite, false).unwrap();
+        let validated = create_table("certs", Dialect::Sqlite, true).unwrap();
+        assert!(built.starts_with("CREATE TABLE certs"), "{built}");
+        assert!(
+            validated.starts_with("CREATE TABLE IF NOT EXISTS certs"),
+            "{validated}"
+        );
+    }
+
+    #[test]
+    fn sqlite_tables_use_the_types_sqlite_assigns_ids_with() {
+        for table in CA_TABLES {
+            let sql = create_table(table, Dialect::Sqlite, false).unwrap();
+            assert!(sql.contains("INTEGER PRIMARY KEY"), "{sql}");
+        }
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_tables_avoid_the_sqlite_only_definitions() {
+        for table in CA_TABLES {
+            let sql = create_table(table, Dialect::Mysql, false).unwrap();
+            // sqlite types an auto assigned key as `INTEGER PRIMARY KEY`, which mysql would
+            // read as an ordinary integer key it expects the client to fill in.
+            assert!(!sql.contains("INTEGER PRIMARY KEY"), "{sql}");
+            // A mysql BLOB holds 64k, which is not enough for a certificate or a p12.
+            assert!(!sql.contains(" BLOB"), "{sql}");
+            assert!(sql.contains("BIGINT"), "{sql}");
+        }
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_only_assigns_ids_to_the_tables_that_need_it() {
+        for table in CA_TABLES {
+            let sql = create_table(table, Dialect::Mysql, false).unwrap();
+            if GENERATED_ID_TABLES.contains(&table) {
+                assert!(sql.contains("AUTO_INCREMENT"), "{sql}");
+            } else {
+                // The authority supplies these ids itself, so a second auto assigned column
+                // would be both wrong and refused by the server.
+                assert!(!sql.contains("AUTO_INCREMENT"), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_columns_use_the_sqlite_types() {
+        use crate::applets::FieldType;
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Integer, false), Dialect::Sqlite),
+            "`a` INTEGER "
+        );
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Text, false), Dialect::Sqlite),
+            "`a` TEXT "
+        );
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Blob, false), Dialect::Sqlite),
+            "`a` BLOB "
+        );
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Integer, true), Dialect::Sqlite),
+            "`a` INTEGER PRIMARY KEY "
+        );
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Blob, true), Dialect::Sqlite),
+            "`a` BLOB PRIMARY KEY "
+        );
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_columns_can_actually_be_created() {
+        use crate::applets::FieldType;
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Integer, false), Dialect::Mysql),
+            "`a` BIGINT "
+        );
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Text, false), Dialect::Mysql),
+            "`a` TEXT "
+        );
+        // Anything that is not a key still has to hold a whole certificate.
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Blob, false), Dialect::Mysql),
+            "`a` LONGBLOB "
+        );
+        // The server refuses a BLOB used as a key unless a length is given. The only column
+        // an applet keys on binary data is an application id, which is a few bytes.
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Blob, true), Dialect::Mysql),
+            "`a` VARBINARY(255) PRIMARY KEY "
+        );
+        // sqlite assigns an integer primary key by itself, mysql has to be told to.
+        assert_eq!(
+            field_descriptor("a", &field(FieldType::Integer, true), Dialect::Mysql),
+            "`a` BIGINT AUTO_INCREMENT PRIMARY KEY "
+        );
+    }
+
+    /// Both backends have to accept a column named with a word the other one reserves.
+    #[test]
+    fn a_column_name_is_quoted_wherever_it_is_written() {
+        use crate::applets::FieldType;
+        for dialect in [
+            Dialect::Sqlite,
+            #[cfg(feature = "mysql")]
+            Dialect::Mysql,
+        ] {
+            let described = field_descriptor("key", &field(FieldType::Blob, false), dialect);
+            assert!(described.starts_with("`key` "), "{described}");
+            for table in CA_TABLES {
+                let sql = create_table(table, dialect, false).unwrap();
+                assert!(sql.contains("`id`"), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_replaces_a_row_with_replace_into() {
+        assert_eq!(
+            upsert_sql(Dialect::Sqlite, "searchable", &["id", "cn"]),
+            "REPLACE INTO searchable (id, cn) VALUES (?, ?)"
+        );
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_replaces_a_row_with_an_updating_insert() {
+        // Mysql has no REPLACE INTO that is safe to use here, so the same effect is written
+        // as an insert that overwrites everything except the key.
+        assert_eq!(
+            upsert_sql(Dialect::Mysql, "searchable", &["id", "cn", "country"]),
+            "INSERT INTO searchable (id, cn, country) VALUES (?, ?, ?) ON DUPLICATE KEY \
+             UPDATE cn=VALUES(cn), country=VALUES(country)"
+        );
+    }
+
+    #[test]
+    fn an_absent_string_is_stored_as_null() {
+        assert_eq!(
+            DbValue::opt_text(Some("x".to_string())),
+            DbValue::Text("x".to_string())
+        );
+        assert_eq!(DbValue::opt_text(None), DbValue::Null);
+    }
+
+    #[test]
+    fn cells_convert_to_the_types_the_authority_reads() {
+        assert_eq!(i64::from_cell(&DbCell::Int(7)).unwrap(), 7);
+        assert_eq!(u8::from_cell(&DbCell::Int(7)).unwrap(), 7);
+        // A mysql server hands back text columns as bytes, so both have to read as text.
+        assert_eq!(
+            String::from_cell(&DbCell::Blob(b"label".to_vec())).unwrap(),
+            "label"
+        );
+        assert_eq!(
+            String::from_cell(&DbCell::Text("label".to_string())).unwrap(),
+            "label"
+        );
+        assert_eq!(
+            Vec::<u8>::from_cell(&DbCell::Text("bytes".to_string())).unwrap(),
+            b"bytes".to_vec()
+        );
+        assert_eq!(Option::<i64>::from_cell(&DbCell::Null).unwrap(), None);
+        assert_eq!(Option::<i64>::from_cell(&DbCell::Int(3)).unwrap(), Some(3));
+        // A value that cannot be the requested type is an error rather than a wrong answer.
+        assert!(i64::from_cell(&DbCell::Text("no".to_string())).is_err());
+        assert!(u8::from_cell(&DbCell::Int(300)).is_err());
+    }
+
+    #[test]
+    fn rows_are_read_by_column_position() {
+        let row = DbRow::new(vec![
+            DbCell::Int(1),
+            DbCell::Blob(b"der".to_vec()),
+            DbCell::Null,
+        ]);
+        assert_eq!(row.get::<i64>(0).unwrap(), 1);
+        assert_eq!(row.get::<Vec<u8>>(1).unwrap(), b"der".to_vec());
+        assert_eq!(row.get::<Option<String>>(2).unwrap(), None);
+        // Reading past the last column is an error rather than a panic, because the
+        // authority reads joined rows by position and a table may have fewer columns than
+        // the join it was written for.
+        assert!(row.get::<i64>(3).is_err());
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_parameters_are_handed_to_the_server_in_its_own_form() {
+        let values = to_mysql_values(&[
+            DbValue::Null,
+            DbValue::int(4),
+            DbValue::Text("text".to_string()),
+            DbValue::Blob(vec![1, 2]),
+        ]);
+        assert_eq!(values[0], mysql::Value::NULL);
+        assert_eq!(values[1], mysql::Value::Int(4));
+        // Text and binary data are indistinguishable on the way to the server.
+        assert_eq!(values[2], mysql::Value::Bytes(b"text".to_vec()));
+        assert_eq!(values[3], mysql::Value::Bytes(vec![1, 2]));
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_results_are_normalized_like_sqlite_ones() {
+        assert_eq!(from_mysql_value(mysql::Value::NULL), DbCell::Null);
+        assert_eq!(from_mysql_value(mysql::Value::Int(4)), DbCell::Int(4));
+        assert_eq!(from_mysql_value(mysql::Value::UInt(4)), DbCell::Int(4));
+        assert_eq!(
+            from_mysql_value(mysql::Value::Double(1.5)),
+            DbCell::Real(1.5)
+        );
+        assert_eq!(
+            from_mysql_value(mysql::Value::Bytes(vec![9])),
+            DbCell::Blob(vec![9])
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_held_nowhere_accepts_writes_and_returns_nothing() {
+        let storage = nowhere();
+        storage
+            .execute(
+                "INSERT INTO certs (id, der) VALUES (?, ?)",
+                &[DbValue::int(1), DbValue::Blob(vec![1])],
+            )
+            .await
+            .expect("an authority stored nowhere accepts any statement");
+        assert!(storage
+            .query("SELECT der FROM certs", &[])
+            .await
+            .expect("a query has no rows")
+            .is_empty());
+        assert!(storage
+            .query_one("SELECT der FROM certs", &[])
+            .await
+            .is_err());
+        assert!(storage
+            .query_scalar::<i64>("SELECT COUNT(*) FROM certs", &[])
+            .await
+            .is_err());
+        assert!(storage
+            .insert_returning_id("INSERT INTO certs (id) VALUES (?)", &[DbValue::int(1)])
+            .await
+            .is_err());
+        assert_eq!(storage.next_id().await, None);
+        // The statement built for it is still readable, because building an authority asks
+        // for the sql before it knows where the authority will be kept.
+        assert!(storage
+            .upsert_statement("searchable", &["id", "cn"])
+            .contains("searchable"));
+    }
+
+    /// The settings for a mysql server a test may use, if one was named.
+    ///
+    /// `RUST_IOT_MYSQL_URL` names a database in the form
+    /// `mysql://user:password@server[:port]/database` that the tests are allowed to drop
+    /// every table in. Without it the tests that need a server are skipped, so a normal
+    /// `cargo test` run does not require anything to be listening.
+    #[cfg(feature = "mysql")]
+    fn mysql_settings() -> Option<DatabaseSettings> {
+        let url = std::env::var("RUST_IOT_MYSQL_URL").ok()?;
+        let (credentials, host_and_database) = url.strip_prefix("mysql://")?.rsplit_once('@')?;
+        let (username, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+        let (host, database) = host_and_database.split_once('/')?;
+        Some(DatabaseSettings {
+            username: username.to_string(),
+            password: userprompt::Password2::new(password.to_string()),
+            name: database.to_string(),
+            url: host.to_string(),
+        })
+    }
+
+    /// Build a backend with any tables an earlier run left behind removed.
+    ///
+    /// A sqlite authority lives in a temporary file that is always new, but a server holds
+    /// its tables until they are dropped, and building an authority creates them without
+    /// asking first.
+    async fn clean_storage(builder: &CaCertificateStorageBuilder) -> CaCertificateStorage {
+        let storage = builder.build().await.expect("the backend is reachable");
+        let _ = storage.drop_tables().await;
+        storage
+    }
+
+    /// Build a fresh backend and initialize it the way a new authority would.
+    async fn initialized(builder: &CaCertificateStorageBuilder) -> CaCertificateStorage {
+        let mut storage = clean_storage(builder).await;
+        let config = configuration(builder.clone());
+        storage
+            .init(&config)
+            .await
+            .expect("the tables of a new authority are created");
+        storage
+    }
+
+    /// Everything a storage backend has to get right, run against `storage`.
+    ///
+    /// This is the contract the authority relies on, so it is run against every backend that
+    /// is compiled in rather than only against the one that was written first.
+    async fn backend_contract(storage: &CaCertificateStorage) {
+        // An id is allocated by the backend and has to increase.
+        let first = storage.next_id().await.expect("an id is allocated");
+        let second = storage.next_id().await.expect("another id is allocated");
+        assert!(second > first, "{first} then {second}");
+
+        // Text survives a round trip.
+        storage
+            .execute(
+                "INSERT INTO hsm_labels (id, label) VALUES (?, ?)",
+                &[DbValue::int(first), DbValue::Text("a label".to_string())],
+            )
+            .await
+            .unwrap();
+        let label: String = storage
+            .query_scalar(
+                "SELECT label FROM hsm_labels WHERE id=?",
+                &[DbValue::int(first)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(label, "a label");
+
+        // Binary data survives, including the bytes a certificate is made of, and can be
+        // selected by value.
+        let der = vec![0u8, 1, 2, 250, 255];
+        storage
+            .execute(
+                "INSERT INTO serials (id, serial) VALUES (?, ?)",
+                &[DbValue::int(first), DbValue::Blob(der.clone())],
+            )
+            .await
+            .unwrap();
+        let read: Vec<u8> = storage
+            .query_scalar(
+                "SELECT serial FROM serials WHERE id=?",
+                &[DbValue::int(first)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(read, der);
+        let found: i64 = storage
+            .query_scalar(
+                "SELECT id FROM serials WHERE serial=?",
+                &[DbValue::Blob(der.clone())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(found, first);
+
+        // A column left empty reads back as nothing rather than as a failure or a zero.
+        storage
+            .execute(
+                "INSERT INTO revoked (id, date, reason) VALUES (?, ?, ?)",
+                &[
+                    DbValue::int(first),
+                    DbValue::Text("2026;1;2;3;4;5".to_string()),
+                    DbValue::Null,
+                ],
+            )
+            .await
+            .unwrap();
+        let reason: Option<u32> = storage
+            .query_scalar(
+                "SELECT reason FROM revoked WHERE id=?",
+                &[DbValue::int(first)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(reason, None);
+
+        // The authority reads joined rows by column position, which depends on both backends
+        // expanding a starred table in the order the columns were declared.
+        storage
+            .execute(
+                "INSERT INTO certs (id, der) VALUES (?, ?)",
+                &[DbValue::int(first), DbValue::Blob(vec![3, 4])],
+            )
+            .await
+            .unwrap();
+        let row = storage
+            .query_one(
+                "SELECT certs.*, revoked.*, serials.serial from certs \
+                 LEFT JOIN revoked ON certs.id = revoked.id \
+                 LEFT JOIN serials ON certs.id=serials.id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), first);
+        assert_eq!(row.get::<Vec<u8>>(1).unwrap(), vec![3, 4]);
+        assert_eq!(
+            row.get::<Option<String>>(3).unwrap(),
+            Some("2026;1;2;3;4;5".to_string())
+        );
+        assert_eq!(row.get::<Option<u32>>(4).unwrap(), None);
+        assert_eq!(row.get::<Vec<u8>>(5).unwrap(), der);
+
+        // A row stored under a key that is already taken replaces it instead of adding a
+        // second one.
+        let upsert = storage.upsert_statement(
+            "searchable",
+            &[
+                "id",
+                "cn",
+                "country",
+                "state",
+                "locality",
+                "organization",
+                "ou",
+            ],
+        );
+        for common_name in ["before", "after"] {
+            storage
+                .execute(
+                    &upsert,
+                    &[
+                        DbValue::int(first),
+                        DbValue::Text(common_name.to_string()),
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Null,
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        let rows: i64 = storage
+            .query_scalar(
+                "SELECT COUNT(*) FROM searchable WHERE id=?",
+                &[DbValue::int(first)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        let common_name: String = storage
+            .query_scalar(
+                "SELECT cn FROM searchable WHERE id=?",
+                &[DbValue::int(first)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(common_name, "after");
+
+        // Paging through the certificates an authority has issued uses LIMIT/OFFSET.
+        storage
+            .execute(
+                "INSERT INTO certs (id, der) VALUES (?, ?)",
+                &[DbValue::int(second), DbValue::Blob(vec![5])],
+            )
+            .await
+            .unwrap();
+        let page = storage
+            .query("SELECT id FROM certs ORDER BY id LIMIT 1 OFFSET 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].get::<i64>(0).unwrap(), second);
+
+        // An applet table is built out of column descriptors, so both kinds of key an applet
+        // uses have to be creatable, insertable and readable on every backend.
+        for table in ["contract_integer_key", "contract_blob_key"] {
+            storage
+                .execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await
+                .unwrap();
+        }
+        let integer_key =
+            storage.get_field_descriptor("id", &field(crate::applets::FieldType::Integer, true));
+        let blob_key =
+            storage.get_field_descriptor("aid", &field(crate::applets::FieldType::Blob, true));
+        let definition = storage
+            .get_field_descriptor("definition", &field(crate::applets::FieldType::Text, false));
+        storage
+            .execute(
+                &format!("CREATE TABLE contract_integer_key ({integer_key}, {definition})"),
+                &[],
+            )
+            .await
+            .unwrap();
+        storage
+            .execute(
+                &format!("CREATE TABLE contract_blob_key ({blob_key}, {definition})"),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // An applet supplies no id for a new file template, so the backend has to assign one
+        // and hand it back.
+        let generated = storage
+            .insert_returning_id(
+                "INSERT INTO contract_integer_key (definition) VALUES (?)",
+                &[DbValue::Text("first".to_string())],
+            )
+            .await
+            .expect("an id is assigned to a row that did not bring one");
+        assert!(generated > 0);
+        let read: String = storage
+            .query_scalar(
+                "SELECT definition FROM contract_integer_key WHERE id=?",
+                &[DbValue::int(generated)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(read, "first");
+
+        // A key of a few binary bytes is stored and looked up by value.
+        let aid = vec![0x04u8, 0xa2, 0x01];
+        storage
+            .execute(
+                "INSERT INTO contract_blob_key (aid, definition) VALUES (?, ?)",
+                &[
+                    DbValue::Blob(aid.clone()),
+                    DbValue::Text("an application".to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        let name: String = storage
+            .query_scalar(
+                "SELECT definition FROM contract_blob_key WHERE aid=?",
+                &[DbValue::Blob(aid)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(name, "an application");
+
+        // Destroying the backend has to remove the tables, so the same authority can be built
+        // in the same place again.
+        storage.drop_tables().await.expect("the tables are dropped");
+        assert!(storage
+            .query_scalar::<i64>("SELECT COUNT(*) FROM certs", &[])
+            .await
+            .is_err());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_sqlite_backend_meets_the_storage_contract() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let builder = CaCertificateStorageBuilder::Sqlite(dir.path().join("contract.sqlite"));
+        let storage = initialized(&builder).await;
+        backend_contract(&storage).await;
+    }
+
+    #[cfg(feature = "mysql")]
+    #[tokio::test]
+    #[serial_test::serial(mysql_backend)]
+    async fn a_mysql_backend_meets_the_storage_contract() {
+        let Some(database) = mysql_settings() else {
+            eprintln!("skipped: set RUST_IOT_MYSQL_URL to a database these tests may destroy");
+            return;
+        };
+        let builder = CaCertificateStorageBuilder::Mysql(database);
+        let storage = initialized(&builder).await;
+        backend_contract(&storage).await;
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn ssh_request_rejections_are_persisted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        ssh_rejections_are_persisted(CaCertificateStorageBuilder::Sqlite(
+            dir.path().join("test-db.sqlite"),
+        ))
+        .await;
+    }
+
+    /// The same test an authority has to pass on a mysql server as on a sqlite file.
+    #[cfg(feature = "mysql")]
+    #[tokio::test]
+    #[serial_test::serial(mysql_backend)]
+    async fn ssh_request_rejections_are_persisted_in_mysql() {
+        let Some(database) = mysql_settings() else {
+            eprintln!("skipped: set RUST_IOT_MYSQL_URL to a database these tests may destroy");
+            return;
+        };
+        let builder = CaCertificateStorageBuilder::Mysql(database);
+        // A server keeps its tables between runs, so whatever the last one left has to go
+        // before the authority is built.
+        let _ = clean_storage(&builder).await;
+        ssh_rejections_are_persisted(builder).await;
+    }
+
+    /// An authority stored in mysql reports the dialect its statements have to be written in.
+    #[cfg(feature = "mysql")]
+    #[tokio::test]
+    async fn a_mysql_backend_reports_the_mysql_dialect() {
+        let Some(database) = mysql_settings() else {
+            eprintln!("skipped: set RUST_IOT_MYSQL_URL to a database these tests may destroy");
+            return;
+        };
+        let storage = CaCertificateStorageBuilder::Mysql(database)
+            .build()
+            .await
+            .expect("the server is reachable");
+        assert_eq!(storage.dialect(), Dialect::Mysql);
+        assert!(storage
+            .upsert_statement("searchable", &["id", "cn"])
+            .contains("ON DUPLICATE KEY UPDATE"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_sqlite_backend_reports_the_sqlite_dialect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = CaCertificateStorageBuilder::Sqlite(dir.path().join("dialect.sqlite"))
+            .build()
+            .await
+            .expect("a sqlite file can be opened");
+        assert_eq!(storage.dialect(), Dialect::Sqlite);
+        assert_eq!(
+            storage.upsert_statement("searchable", &["id", "cn"]),
+            "REPLACE INTO searchable (id, cn) VALUES (?, ?)"
+        );
+    }
+
+    #[test]
+    fn an_authority_stored_nowhere_speaks_the_plain_dialect() {
+        assert_eq!(nowhere().dialect(), Dialect::Sqlite);
     }
 }

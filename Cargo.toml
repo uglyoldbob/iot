@@ -14,7 +14,7 @@ assets = [["content/css/*", "etc/rust-iot/content/css/", "600" ],
         ]
 
 [dependencies]
-async-sqlite = "0.5.2"
+async-sqlite = { version = "0.5.2", optional = true }
 base64 = "0.22.1"
 bincode = "1.3.3"
 cgi = { version = "0.8.0", git = "https://github.com/uglyoldbob/rust-cgi.git", features = ["async"] }
@@ -182,12 +182,13 @@ russh-keys = "0.49.2"
 serial_test = "3.0"
 
 [features]
-default = ["smartcard", "mysql"]
+default = ["smartcard", "mysql", "sqlite"]
 tpm2 = [ "dep:tss-esapi" ]
 smartcard = [ "dep:pcsc", "dep:card" ]
-# The mysql storage backend. The sqlite backend is always compiled in because it is the
-# only backend that a certificate authority (and the applets) can store data in.
+# The mysql storage backend.
 mysql = [ "dep:mysql" ]
+# The sqlite storage backend.
+sqlite = [ "dep:async-sqlite" ]
 
 [[bin]]
 name = "rust-iot"

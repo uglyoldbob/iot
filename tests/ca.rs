@@ -1,5 +1,8 @@
 #![warn(missing_docs)]
 #![allow(unused)]
+// Every authority these tests builds is stored in a sqlite file, so the suite only applies
+// to a build that compiles that backend in.
+#![cfg(feature = "sqlite")]
 
 //! Comprehensive Certificate Authority (CA) and SSH key generation testing suite
 //!
@@ -998,8 +1001,9 @@ async fn run_web_checks(
             .await
             .expect("No content");
         assert!(predicate::str::contains("Privacy Statement").eval(&t));
-        assert!(predicate::str::contains("Information this certificate authority collects")
-            .eval(&t));
+        assert!(
+            predicate::str::contains("Information this certificate authority collects").eval(&t)
+        );
         assert!(predicate::str::contains("Operator specific information").eval(&t));
         assert_eq!(false, predicate::str::contains("missing").eval(&t));
     }
