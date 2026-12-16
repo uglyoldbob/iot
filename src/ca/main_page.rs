@@ -397,6 +397,12 @@ async fn handle_ca_main_admin_page(
                                     .span(|s|
                                         s.class("nav-icon").text("⬇️"))
                                     .text("Download Certificates"))
+                                .anchor(|a|
+                                    a.href(super::privacy_url(s, ca.config.get_pki_name()))
+                                    .class("nav-item")
+                                    .span(|s|
+                                        s.class("nav-icon").text("🔏"))
+                                    .text("Privacy Statement"))
                         });
                         if !applets.is_empty() {
                             nav.division(|nav_section| {
@@ -801,6 +807,12 @@ async fn handle_ca_main_user_page(
                                     .span(|s|
                                         s.class("nav-icon").text("⬇️"))
                                     .text("Download Certificates"))
+                                .anchor(|a|
+                                    a.href(super::privacy_url(s, ca.config.get_pki_name()))
+                                    .class("nav-item")
+                                    .span(|s|
+                                        s.class("nav-icon").text("🔏"))
+                                    .text("Privacy Statement"))
                         });
                         nav
                     })

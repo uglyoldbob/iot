@@ -68,16 +68,54 @@ Helpful openssl commands see [openssl](openssl.md)
 - [x] Implement HSM for certificate operations with pkcs11 api
 - [x] Add smart card simulation using jCardSim for testing and development
 - [x] Add comprehensive certificate writing and testing for virtual smartcards
-- [ ] Implement code where todo statements exist.
-- [ ] Allow ca to be intermediate or root.
-- [ ] Add links to a privacy page on each content page.
-- [ ] Make site look better
-- [ ] Make site mobile friendly
-- [ ] Verify tpm code works as intended.
-- [ ] Create indexing program for large proxied setups
-- [ ] Feature gate the sqlite backend
-- [ ] Add more database backends, feature gated
-- [ ] Add certificate viewer for users.
-- [ ] Add a method for adding more ca entities after construction has occurred.
-- [ ] Add ssh certificate operations
-- [ ] Implement paging operations for certificate lists
+- [ ] Implement the remote certificate authority support. Every `todo!()` left in the
+      `PkiInstance::Pki` arms and the `LocalOrRemoteCa::Remote` arms is the same piece of
+      work: talk to a ca running on another server instead of panicking. The old
+      "implement code where todo statements exist" item is really this item, plus the
+      desfire applet templates in `src/applets/desfire/templates.rs`.
+- [ ] Allow ca to be intermediate or root. The https path is implemented (the
+      `inferior_to` setting makes the superior sign the intermediate root certificate).
+      Still needed: a way to set `inferior_to` during construction, and intermediate
+      generation for ssh authorities.
+- [x] Add links to a privacy page on each content page. The page is generated from the
+      `general.privacy` configuration (`organization`, `contact`, `retention`,
+      `lawful_basis`, `complaint`) so the operator details come from the instance, and the
+      sections that describe what the program itself records are always present. It is served
+      at `ca/privacy.rs`, at `/pki/privacy.rs`, and as the `privacy` cgi action, and is linked
+      from the pki landing page, both dashboard sidebars and the certificate request form.
+- [ ] Make site look better. The dashboard, the main page and the request pages have been
+      rebuilt; this is now a page by page judgement call rather than a single task.
+- [x] Make site mobile friendly. `content/css/ca-mobile.css` is loaded under 640px. The
+      proxied url `/pki/{name}/css/ca-mobile.css` used to be mapped to the desktop
+      stylesheet, which is fixed.
+- [ ] Verify tpm code works as intended. The runners have no tpm2 hardware, and while ci
+      builds with `--all-features`, it runs `cargo test` with the default features, so the
+      hardware bodies in `tests/tpm2.rs` are compiled out and never run. `tpm2_path()` is
+      hardcoded to `/dev/tpmrm0`, so covering this in ci means making the tcti configurable
+      and driving a software tpm (the workflow already installs `libtpms` and
+      `libtss2-tcti-libtpms`), otherwise it has to be verified by hand on a real machine.
+      `src/construct.rs` also has a `todo!()` for the extended configuration that sits in
+      front of the tpm sealing code.
+- [ ] Create indexing program for large proxied setups. Probably obsolete: the `/pki`
+      landing page already lists every authority, and the `proxy` prefix handling builds
+      the correct urls for a reverse proxy. Worth confirming against a real large setup
+      before building anything.
+- [x] Feature gate the mysql backend.
+- [ ] Feature gate the sqlite backend. Not done on purpose: the filesystem backend was
+      removed, so sqlite is the only backend a certificate authority or an applet can
+      actually store data in, and turning it off leaves nothing usable. It also requires
+      gating the whole applet subsystem, because `enum_dispatch` matches on `&self` and a
+      reference to a zero variant enum is still inhabited.
+- [x] Add more database backends, feature gated. Mysql is the second backend.
+- [x] Add certificate viewer for users. `ca/view_cert.rs` renders a certificate and its
+      status, for both https and ssh authorities. The remote ca arms are still `todo!()`.
+- [ ] Add a method for adding more ca entities after construction has occurred. The
+      `PkiConfigurationEnum::AddedCa` variant is threaded through the routing, the
+      configuration and the destroy path, but nothing creates one yet. What is missing is a
+      construction mode that loads an existing configuration, prompts for one new
+      authority, initialises its storage and writes the configuration back.
+- [x] Add ssh certificate operations. Keys are generated in wasm, requests are stored and
+      listed, an authority signs them, and rejections are persisted to the ssh request table
+      and shown to the requester. Previously signing was unimplemented, so an ssh authority
+      could not issue anything.
+- [x] Implement paging operations for certificate lists.

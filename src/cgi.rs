@@ -115,6 +115,19 @@ async fn run_command(
             let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
             cgi::html_response(200, response)
         }
+        Some("privacy") => {
+            let resp = ca::ca_privacy(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
         Some("admin") => {
             let resp = ca::ca_get_admin(p).await;
             let b = resp

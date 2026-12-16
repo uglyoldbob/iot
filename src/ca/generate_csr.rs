@@ -128,6 +128,11 @@ async fn handle_ca_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
                                 f.division(|d4| {
                                     d4.class("section-header");
                                     d4.heading_3(|h| h.class("section-title").text("Personal Information"));
+                                    d4.anchor(|a| {
+                                        a.href(super::privacy_url(s, pki));
+                                        a.text("How the information you provide here is used");
+                                        a
+                                    });
                                     d4
                                 });
                                 f.division(|d4| {

@@ -15,6 +15,8 @@ mod main_page;
 pub use main_page::*;
 mod generate_csr;
 pub use generate_csr::*;
+mod privacy;
+pub use privacy::*;
 
 use cert_common::{oid::*, CertificateSigningMethod, HttpsSigningMethod};
 
@@ -81,6 +83,7 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     .map(|a| a.to_string())
                     .collect();
                 let newid = ca.get_new_request_id().await;
+                let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
                 if let Some(newid) = newid {
                     let sshr = SshRequest {
                         pubkey: pub_string.to_string(),
@@ -91,11 +94,12 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                         email: form.get_first("email").unwrap().to_string(),
                         phone: form.get_first("phone").unwrap().to_string(),
                         id: newid,
+                        sn: newserial.clone(),
                     };
                     let _ = ca.save_ssh_request(&sshr).await;
                 }
                 valid_csr = true;
-                serial = todo!("Generate serial for ssh here?");
+                serial = Some(crate::utility::encode_hex(&newserial));
             }
         }
     }
@@ -254,6 +258,12 @@ async fn pki_main_page(s: WebPageContext) -> WebResponse {
                 })
                 .line_break(|lb| lb);
             }
+            b.anchor(|ab| {
+                ab.text("Privacy Statement");
+                ab.href(format!("{}pki/privacy.rs", s.proxy));
+                ab
+            })
+            .line_break(|lb| lb);
             b
         });
         let html = html.build();
@@ -815,8 +825,19 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
         let serial: Result<Vec<u8>, std::num::ParseIntError> =
             crate::utility::decode_hex(serialhex.as_str());
         if let Ok(serial) = serial {
-            let reject = s.get.get("rejection").unwrap();
-            csr_check = ca.reject_csr_by_serial(serial, reject).await;
+            let reject = s
+                .get
+                .get("rejection")
+                .cloned()
+                .unwrap_or_else(|| "No reason given".to_string());
+            csr_check = match &ca.config.sign_method {
+                CertificateSigningMethod::Https(_) => {
+                    ca.reject_csr_by_serial(serial, &reject).await
+                }
+                CertificateSigningMethod::Ssh(_) => {
+                    ca.reject_ssh_request_by_serial(serial, &reject).await
+                }
+            };
         }
     }
 
@@ -979,7 +1000,38 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                             }
                         }
                     }
-                    CertificateSigningMethod::Ssh(_) => todo!(),
+                    CertificateSigningMethod::Ssh(_) => {
+                        if let Some(sshr) = ca.get_ssh_request_by_serial(serial.clone()).await {
+                            let signed = ca.root_ca_cert().ok().and_then(|ca_cert| {
+                                ca_cert.sign_ssh_request(
+                                    &sshr,
+                                    &serial,
+                                    time::Duration::days(ca.config.days as i64),
+                                )
+                            });
+                            match signed {
+                                Some(cert) => {
+                                    service::log::info!("Ready to save the signed ssh certificate");
+                                    // Ssh certificates are stored in openssh format, not der
+                                    let contents = cert.contents();
+                                    if let Ok(contents) = contents {
+                                        if let Some(id) =
+                                            ca.get_id_from_serial(serial.clone()).await
+                                        {
+                                            if ca.mark_ssh_done(id).await.is_ok() {
+                                                ca.save_user_cert(id, &contents, None).await;
+                                                csr_check = Ok(contents);
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    service::log::error!("Error signing ssh request");
+                                    csr_check = Err(CertificateSigningError::UnableToSign);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1405,8 +1457,9 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
     let mut html = html::root::Html::builder();
     html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
         .body(|b| {
-            if let Some(id) = s.get.get("id") {
+            if s.get.contains_key("serial") {
                 if let Some(csrr) = csrr {
+                    let serials = crate::utility::encode_hex(&csrr.sn);
                     b.anchor(|ab| {
                         ab.text("Back to all requests");
                         match s.delivery {
@@ -1439,7 +1492,7 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         crate::main_config::PageDelivery::Cgi => {
                             b.anchor(|ab| {
                                 ab.text("Sign this request");
-                                ab.href(format!("?action=request_sign&id={id}"));
+                                ab.href(format!("?action=request_sign&serial={serials}"));
                                 ab
                             })
                             .line_break(|a| a);
@@ -1447,7 +1500,10 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         crate::main_config::PageDelivery::DedicatedServer => {
                             b.anchor(|ab| {
                                 ab.text("Sign this request");
-                                ab.href(format!("{}{}ca/request_sign.rs?id={}", s.proxy, pki, id));
+                                ab.href(format!(
+                                    "{}{}ca/request_sign.rs?serial={}",
+                                    s.proxy, pki, serials
+                                ));
                                 ab
                             })
                             .line_break(|a| a);
@@ -1464,7 +1520,12 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         };
                         f.text("Reject reason")
                             .line_break(|a| a)
-                            .input(|i| i.type_("hidden").id("id").name("id").value(id.to_string()))
+                            .input(|i| {
+                                i.type_("hidden")
+                                    .id("serial")
+                                    .name("serial")
+                                    .value(serials.clone())
+                            })
                             .input(|i| i.type_("text").id("rejection").name("rejection"))
                             .line_break(|a| a);
                         f.input(|i| i.type_("submit").value("Reject this request"))
@@ -1475,18 +1536,22 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
             } else if admin {
                 b.text("List all pending requests");
                 b.line_break(|a| a);
-                for (index_shown, (csrr, id)) in csr_list.into_iter().enumerate() {
+                for (index_shown, (csrr, _id)) in csr_list.into_iter().enumerate() {
                     if index_shown > 0 {
                         b.thematic_break(|a| a);
                     }
+                    let serials = crate::utility::encode_hex(&csrr.sn);
                     b.anchor(|ab| {
                         ab.text("View this request");
                         match s.delivery {
                             crate::main_config::PageDelivery::Cgi => {
-                                ab.href(format!("?action=list_pending_requests&id={}", id));
+                                ab.href(format!(
+                                    "?action=list_pending_requests&serial={}",
+                                    serials
+                                ));
                             }
                             crate::main_config::PageDelivery::DedicatedServer => {
-                                ab.href(format!("list.rs?id={}", id));
+                                ab.href(format!("list.rs?serial={}", serials));
                             }
                         };
                         ab
@@ -1988,9 +2053,9 @@ async fn handle_ca_view_user_ssh_cert(ca: &mut Ca, s: &WebPageContext) -> WebRes
             if cert.is_none() {
                 csr = ca.get_ssh_request_by_serial(serial.clone()).await;
             }
-            if csr.is_none() {
-                rejection = Some(ca.get_rejection_reason_by_serial(serial.clone()).await);
-            }
+            // A rejected request keeps its row, so the rejection has to be looked up even
+            // when the request is still present.
+            rejection = Some(ca.get_rejection_reason_by_serial(serial.clone()).await);
             myserial = serial;
         }
     }
@@ -2043,32 +2108,22 @@ async fn handle_ca_view_user_ssh_cert(ca: &mut Ca, s: &WebPageContext) -> WebRes
                 div
             });
             b.line_break(|lb| lb);
+        } else if let Some(Some(reason)) = rejection {
+            if reason.is_empty() {
+                b.text("Your request is rejected: No reason given")
+                    .line_break(|a| a);
+            } else {
+                b.text(format!("Your request is rejected: {}", reason))
+                    .line_break(|a| a);
+            }
+            b.text(format!("{}", time::OffsetDateTime::now_utc()))
+                .line_break(|a| a);
         } else if csr.is_some() {
             b.text(format!(
                 "Your request is pending at {}",
                 time::OffsetDateTime::now_utc()
             ))
             .line_break(|a| a);
-        } else if let Some(reason) = rejection {
-            match reason {
-                Some(reason) => {
-                    if reason.is_empty() {
-                        b.text("Your request is rejected: No reason given")
-                            .line_break(|a| a);
-                    } else {
-                        b.text(format!("Your request is rejected: {}", reason))
-                            .line_break(|a| a);
-                    }
-                    b.text(format!("{}", time::OffsetDateTime::now_utc()))
-                        .line_break(|a| a);
-                }
-                None => {
-                    b.text("Your request is rejected: No reason given")
-                        .line_break(|a| a);
-                    b.text(format!("{}", time::OffsetDateTime::now_utc()))
-                        .line_break(|a| a);
-                }
-            }
         }
         b.anchor(|ab| {
             ab.text("Back to main page");
@@ -2821,12 +2876,28 @@ pub async fn ca_refresh_certificate_search(s: WebPageContext) -> WebResponse {
 /// * h - The `html::metadata::builders::HeadBuilder` to modify
 /// * s - The context for the webpage
 /// * Returns - The modified `html::metadata::builders::HeadBuilder`
-fn generic_head<'a>(
+/// The url of the privacy statement page
+///
+/// The page is generated from the configuration, so it is a regular page of the service
+/// rather than static content.
+pub fn privacy_url(s: &WebPageContext, pki: &str) -> String {
+    match s.delivery {
+        crate::main_config::PageDelivery::Cgi => "?action=privacy".to_string(),
+        crate::main_config::PageDelivery::DedicatedServer => {
+            s.get_absolute_url(pki, "ca/privacy.rs")
+        }
+    }
+}
+
+/// Add the metadata shared by every generated page
+///
+/// `pki` is the value of [CaConfiguration::get_pki_name], empty for a page that belongs to
+/// the pki itself rather than to one of the certificate authorities it hosts.
+pub fn page_head<'a>(
     h: &'a mut html::metadata::builders::HeadBuilder,
     s: &WebPageContext,
-    ca: &Ca,
+    pki: &str,
 ) -> &'a mut html::metadata::builders::HeadBuilder {
-    let pki = ca.config.get_pki_name();
     h.meta(|m| m.charset("UTF-8"));
     match s.delivery {
         crate::main_config::PageDelivery::Cgi => {
@@ -2853,6 +2924,15 @@ fn generic_head<'a>(
     h
 }
 
+fn generic_head<'a>(
+    h: &'a mut html::metadata::builders::HeadBuilder,
+    s: &WebPageContext,
+    ca: &Ca,
+) -> &'a mut html::metadata::builders::HeadBuilder {
+    let pki = ca.config.get_pki_name();
+    page_head(h, s, pki)
+}
+
 /// Register static file remaps into the specified hashmap
 pub fn ca_register_files(
     pki: &PkiInstance,
@@ -2869,7 +2949,7 @@ pub fn ca_register_files(
                     );
                     static_map.insert(
                         format!("/pki/{}/css/ca-mobile.css", name),
-                        "/css/ca.css".to_string(),
+                        "/css/ca-mobile.css".to_string(),
                     );
                     static_map.insert(
                         format!("/pki/{}/js/certgen_bg.wasm", name),
@@ -2934,6 +3014,7 @@ pub fn ca_register(pki: &PkiInstance, router: &mut WebRouter<WebPageContext>) {
             &format!("{}/ca/revoke_cert.rs", name),
             ca_revoke_certificate,
         );
+        router.register(&format!("{}/ca/privacy.rs", name), ca_privacy);
         match &ca.config.sign_method {
             CertificateSigningMethod::Https(_) => {
                 router.register(
@@ -2953,6 +3034,7 @@ pub fn ca_register(pki: &PkiInstance, router: &mut WebRouter<WebPageContext>) {
         PkiInstance::Pki(pki) => {
             router.register("/pki", pki_main_page);
             router.register("/pki/", pki_main_page2);
+            router.register("/pki/privacy.rs", pki_privacy);
             for (name, ca) in &pki.all_ca {
                 if let LocalOrRemoteCa::Local(ca) = ca {
                     register(router, &format!("/pki/{}", name), ca);

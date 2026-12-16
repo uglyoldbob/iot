@@ -94,7 +94,7 @@ pub struct HttpContext {
     /// This maps domain names to proxy names
     pub proxy: HashMap<String, String>,
     /// The optional mysql connection
-    pub pool: Option<mysql::Pool>,
+    pub pool: Option<crate::utility::MySqlPool>,
     /// The application settings
     pub settings: Arc<crate::MainConfiguration>,
     /// The pki object
@@ -314,7 +314,10 @@ async fn handle<'a>(
         }
     }
 
+    #[cfg(feature = "mysql")]
     let mysql = context.pool.as_ref().map(|f| f.get_conn().ok()).flatten();
+    #[cfg(not(feature = "mysql"))]
+    let mysql = None;
     service::log::debug!("URI IS \"{}\" \"{}\"", rparts.method, rparts.uri);
     let domain = hdrs
         .get("host")

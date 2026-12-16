@@ -22,6 +22,38 @@ pub fn default_config_path() -> std::path::PathBuf {
     std::path::PathBuf::from("./")
 }
 
+/// The operator supplied contents of the privacy statement page
+///
+/// The page always describes what this software collects, these items are the details
+/// that only the operator of an installation can answer. Empty items are left out of the
+/// rendered page.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    userprompt::Prompting,
+    userprompt::EguiPrompting,
+    serde::Deserialize,
+    serde::Serialize,
+)]
+pub struct PrivacySettings {
+    #[PromptComment = "The organization operating this certificate authority"]
+    /// The organization operating this certificate authority
+    pub organization: String,
+    #[PromptComment = "How to contact the operator about stored data"]
+    /// How a user can ask about, correct, or revoke the data stored for them
+    pub contact: String,
+    #[PromptComment = "How long requests and certificates are retained"]
+    /// How long requests and certificates are retained
+    pub retention: String,
+    #[PromptComment = "The lawful basis for processing the collected data"]
+    /// The lawful basis for processing the collected data
+    pub lawful_basis: String,
+    #[PromptComment = "Where a user can lodge a complaint"]
+    /// Where a user can lodge a complaint about how their data is handled
+    pub complaint: String,
+}
+
 /// The main configuration for the application
 #[derive(
     Clone,
@@ -38,6 +70,12 @@ pub struct GeneralSettings {
     #[PromptComment = "The path for the static content of the website"]
     /// The path to get to the static content of the site
     pub static_content: String,
+    #[PromptComment = "The optional operator details shown on the privacy statement page"]
+    /// The operator details shown on the privacy statement page.
+    ///
+    /// The page is served whether or not this is configured, it only describes what the
+    /// software collects when it is not.
+    pub privacy: Option<PrivacySettings>,
 }
 
 impl Default for GeneralSettings {
@@ -52,6 +90,7 @@ impl GeneralSettings {
         Self {
             cookie: "".into(),
             static_content: "./content".into(),
+            privacy: None,
         }
     }
 }

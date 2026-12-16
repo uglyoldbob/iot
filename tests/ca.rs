@@ -173,6 +173,150 @@ fn https_signing() {
     assert!(y.is_err());
 }
 
+/// Build an ssh certificate authority root certificate for testing
+fn build_ssh_root(
+    method: cert_common::SshSigningMethod,
+) -> (ca::SshCertificate, ssh_key::PrivateKey) {
+    let key = method.generate_keypair(4096).expect("keygen failed");
+    let valid_after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
+        &mut rand::thread_rng(),
+        key.public_key(),
+        valid_after,
+        valid_after + 3600,
+    )
+    .unwrap();
+    builder.serial(0).unwrap();
+    builder.key_id("root").unwrap();
+    builder
+        .cert_type(ssh_key::certificate::CertType::Host)
+        .unwrap();
+    builder.valid_principal("ca").unwrap();
+    builder.comment("test ca").unwrap();
+    let cert = builder.sign(&key).unwrap();
+    (
+        ca::SshCertificate::new(method, Some(key.key_data().to_owned()), cert),
+        key,
+    )
+}
+
+/// Build an ssh signing request for testing
+fn build_ssh_request(pubkey: &str, principals: Vec<String>, sn: Vec<u8>) -> ca::SshRequest {
+    ca::SshRequest {
+        pubkey: pubkey.to_string(),
+        usage: ssh_key::certificate::CertType::User.into(),
+        principals,
+        comment: "alice laptop".to_string(),
+        name: "Alice".to_string(),
+        email: "alice@example.com".to_string(),
+        phone: "555-0100".to_string(),
+        id: 7,
+        sn,
+    }
+}
+
+/// Validate that an ssh certificate authority can sign a user request
+///
+/// This covers the part of the ssh signing flow that was previously unimplemented:
+/// the ca must produce an openssh certificate signed by its own key, carrying the
+/// requested principals, usage and serial, and the stored form must be parseable
+/// back into a certificate.
+#[test]
+fn ssh_sign_request() {
+    let (root, ca_key) = build_ssh_root(cert_common::SshSigningMethod::Ed25519);
+    let user = cert_common::SshSigningMethod::Ed25519
+        .generate_keypair(4096)
+        .unwrap();
+    let sn: Vec<u8> = (1..=20).collect();
+    let request = build_ssh_request(
+        &user.public_key().to_openssh().unwrap(),
+        vec!["alice".to_string()],
+        sn.clone(),
+    );
+
+    let signed = root
+        .sign_ssh_request(&request, &sn, time::Duration::days(30))
+        .expect("signing failed");
+    // Ssh certificates are stored in openssh format rather than der
+    let contents = signed.contents().expect("unable to store certificate");
+    let openssh = String::from_utf8(contents).expect("certificate is not text");
+    let cert = ssh_key::Certificate::from_openssh(&openssh)
+        .expect("the stored certificate is not a valid openssh certificate");
+
+    cert.verify_signature()
+        .expect("the signature does not match the ca key");
+    assert_eq!(cert.cert_type(), ssh_key::certificate::CertType::User);
+    assert_eq!(cert.valid_principals(), vec!["alice".to_string()]);
+    assert_eq!(cert.key_id(), "alice laptop");
+    assert_eq!(cert.comment(), "Alice");
+    assert_eq!(
+        cert.serial(),
+        u64::from_be_bytes(sn[..8].try_into().unwrap())
+    );
+
+    let fingerprint = cert.signature_key().fingerprint(ssh_key::HashAlg::Sha256);
+    assert_eq!(
+        fingerprint,
+        ca_key.public_key().fingerprint(ssh_key::HashAlg::Sha256)
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    cert.validate_at(now, [&fingerprint])
+        .expect("the certificate is not valid for the ca key right now");
+}
+
+/// Validate the edge cases of ssh certificate signing
+///
+/// An empty principal list has to be handled explicitly, otherwise ssh-key refuses to
+/// sign in order to avoid producing a golden ticket certificate.
+#[test]
+fn ssh_sign_request_edge_cases() {
+    let (root, _ca_key) = build_ssh_root(cert_common::SshSigningMethod::Ed25519);
+    let user = cert_common::SshSigningMethod::Ed25519
+        .generate_keypair(4096)
+        .unwrap();
+    let sn: Vec<u8> = (1..=20).collect();
+
+    // No principals requested results in a certificate that is valid for all principals
+    let request = build_ssh_request(
+        &user.public_key().to_openssh().unwrap(),
+        Vec::new(),
+        sn.clone(),
+    );
+    let signed = root
+        .sign_ssh_request(&request, &sn, time::Duration::days(30))
+        .expect("signing failed");
+    let openssh = String::from_utf8(signed.contents().unwrap()).unwrap();
+    let cert = ssh_key::Certificate::from_openssh(&openssh).unwrap();
+    cert.verify_signature().unwrap();
+    assert!(cert.valid_principals().is_empty());
+
+    // A public key that cannot be parsed must be reported instead of panicking
+    let request = build_ssh_request(
+        "not an openssh public key",
+        vec!["alice".to_string()],
+        sn.clone(),
+    );
+    assert!(root
+        .sign_ssh_request(&request, &sn, time::Duration::days(30))
+        .is_err());
+
+    // A short serial must still produce a valid certificate
+    let request = build_ssh_request(
+        &user.public_key().to_openssh().unwrap(),
+        vec!["alice".to_string()],
+        vec![1, 2],
+    );
+    assert!(root
+        .sign_ssh_request(&request, &[1, 2], time::Duration::days(30))
+        .is_ok());
+}
+
 /// Comprehensive SSH key generation test with real SSH server authentication
 ///
 /// This test validates that `SshSigningMethod::generate_keypair` produces functional SSH keys by:
@@ -835,6 +979,31 @@ async fn run_web_checks(
         assert_eq!(false, predicate::str::contains("missing").eval(&t));
     }
 
+    // The privacy statement is generated, and reports the missing operator details while
+    // none are configured
+    for (prot, port) in [("http", 3000), ("https", 3001)] {
+        let t = reqwest::Client::builder()
+            .add_root_certificate(cert.clone())
+            .identity(id.clone())
+            .build()
+            .unwrap()
+            .get(format!(
+                "{}://127.0.0.1:{}/{}ca/privacy.rs",
+                prot, port, name
+            ))
+            .send()
+            .await
+            .expect("Failed to query")
+            .text()
+            .await
+            .expect("No content");
+        assert!(predicate::str::contains("Privacy Statement").eval(&t));
+        assert!(predicate::str::contains("Information this certificate authority collects")
+            .eval(&t));
+        assert!(predicate::str::contains("Operator specific information").eval(&t));
+        assert_eq!(false, predicate::str::contains("missing").eval(&t));
+    }
+
     for (prot, port) in [("http", 3000), ("https", 3001)] {
         let t = reqwest::Client::builder()
             .add_root_certificate(cert.clone())
@@ -1205,6 +1374,7 @@ fn build_answers(
         general: GeneralSettings {
             cookie: "thecookie".to_string(),
             static_content: "./s".to_string(),
+            privacy: None,
         },
         security_module: main_config::SecurityModuleConfiguration::Software("./ssm".into()),
         public_names: vec![ComplexName::from_str("127.0.0.1").unwrap()],

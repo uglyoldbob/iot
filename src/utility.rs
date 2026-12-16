@@ -384,6 +384,20 @@ impl std::io::Read for PostContent {
     }
 }
 
+/// The connection type for the mysql backend, when it is compiled in
+#[cfg(feature = "mysql")]
+pub type MySqlConnection = mysql::PooledConn;
+/// The connection type for the mysql backend, when it is not compiled in
+#[cfg(not(feature = "mysql"))]
+pub type MySqlConnection = ();
+
+/// The pool type for the mysql backend, when it is compiled in
+#[cfg(feature = "mysql")]
+pub type MySqlPool = mysql::Pool;
+/// The pool type for the mysql backend, when it is not compiled in
+#[cfg(not(feature = "mysql"))]
+pub type MySqlPool = ();
+
 /// Represents the context necessary to render a webpage
 pub struct WebPageContext {
     /// What kind of method was used to deliver the page?
@@ -403,7 +417,7 @@ pub struct WebPageContext {
     /// The login cookie
     pub logincookie: Option<String>,
     /// The optional mysql server connection
-    pub pool: Option<mysql::PooledConn>,
+    pub pool: Option<MySqlConnection>,
     /// The list of user certificates presented by the user
     pub user_certs: UserCerts,
     /// The application settings

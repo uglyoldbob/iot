@@ -1943,11 +1943,13 @@ impl CertificateDataTrait for SshCertificate {
         self.cert.to_openssh().ok()
     }
 
+    /// SSH certificates are not signed from an x509 certificate signing request, so the
+    /// request parameters are used directly. See [`SshCertificate::sign_ssh_request`].
     fn sign_csr(
         &self,
-        csr: CaCertificateToBeSigned,
+        _csr: CaCertificateToBeSigned,
     ) -> Result<CaCertificate, CertificateSigningError> {
-        todo!()
+        Err(CertificateSigningError::UnableToSign)
     }
 
     fn get_attributes(&self) -> Vec<cert_common::pkcs12::BagAttribute> {
@@ -2006,6 +2008,87 @@ impl SshCertificate {
             keypair,
             cert,
         }
+    }
+
+    /// Attempt to get the ssh private key for this certificate
+    pub fn signer(&self) -> Option<ssh_key::PrivateKey> {
+        ssh_key::PrivateKey::new(self.keypair.as_ref()?.to_owned(), "").ok()
+    }
+
+    /// Sign an ssh certificate request with the key of this certificate.
+    ///
+    /// The serial number is only stored in the certificate itself, the serial used to track
+    /// the request and the resulting certificate in the storage medium is unchanged.
+    pub fn sign_ssh_request(
+        &self,
+        request: &SshRequest,
+        serial: &[u8],
+        duration: time::Duration,
+    ) -> Result<CaCertificate, CertificateSigningError> {
+        let signer = self.signer().ok_or(CertificateSigningError::UnableToSign)?;
+        let public = ssh_key::PublicKey::from_openssh(&request.pubkey)
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+        let cert_type = ssh_key::certificate::CertType::try_from(request.usage)
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+
+        let valid_after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| CertificateSigningError::UnableToSign)?
+            .as_secs();
+        let valid_before = valid_after + duration.whole_seconds() as u64;
+
+        let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
+            &mut rand::thread_rng(),
+            public,
+            valid_after,
+            valid_before,
+        )
+        .map_err(|_| CertificateSigningError::UnableToSign)?;
+        // Ssh serial numbers are 64 bit, so use the leading bytes of the request serial.
+        let mut sn = [0u8; 8];
+        let len = core::cmp::min(serial.len(), 8);
+        sn[..len].copy_from_slice(&serial[..len]);
+        builder
+            .serial(u64::from_be_bytes(sn))
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+        builder
+            .key_id(request.comment.clone())
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+        builder
+            .cert_type(cert_type)
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+        if request.principals.is_empty() {
+            // Without any principals the certificate would be a golden ticket, so ssh-key
+            // requires this to be requested explicitly.
+            builder
+                .all_principals_valid()
+                .map_err(|_| CertificateSigningError::UnableToSign)?;
+        } else {
+            for principal in &request.principals {
+                builder
+                    .valid_principal(principal.clone())
+                    .map_err(|_| CertificateSigningError::UnableToSign)?;
+            }
+        }
+        builder
+            .comment(request.name.clone())
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+
+        let cert = builder
+            .sign(&signer)
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+
+        // Only the public certificate is kept, the requester holds their own private key.
+        let data = SshCertificate::new(self.algorithm, None, cert);
+        let sn = data
+            .get_snb(serial.to_vec())
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
+        Ok(CaCertificate {
+            medium: CaCertificateStorage::Nowhere,
+            data: CertificateData::Ssh(data),
+            name: request.name.clone(),
+            serial: sn,
+        })
     }
 }
 
@@ -2223,6 +2306,19 @@ impl CaCertificate {
         the_csr.params.serial_number = Some(sn);
 
         self.data.sign_csr(csr).ok()
+    }
+
+    /// Sign an ssh certificate request with this certificate, if it is able to
+    pub fn sign_ssh_request(
+        &self,
+        request: &SshRequest,
+        serial: &[u8],
+        duration: time::Duration,
+    ) -> Option<CaCertificate> {
+        match &self.data {
+            CertificateData::Ssh(cert) => cert.sign_ssh_request(request, serial, duration).ok(),
+            CertificateData::Https(_) => None,
+        }
     }
 
     /// Sign some data with the certificate, if possible
@@ -3254,33 +3350,42 @@ impl PkiInstance {
     }
 
     /// Connects to the mysql server, if applicable
-    pub fn connect_to_mysql(&self) -> Option<mysql::Pool> {
-        let mut mysql_pool = None;
-
-        let database = match self {
-            PkiInstance::Pki(pki) => &pki.database,
-            PkiInstance::Ca(ca) => &ca.database,
-        };
-
-        if let Some(settings) = database {
-            let mysql_pw = &settings.password;
-            let mysql_user = &settings.username;
-            let mysql_dbname = &settings.name;
-            let mysql_url = &settings.url;
-            let mysql_conn_s = format!(
-                "mysql://{}:{}@{}/{}",
-                mysql_user, mysql_pw, mysql_url, mysql_dbname,
-            );
-            let mysql_opt = mysql::Opts::from_url(mysql_conn_s.as_str()).unwrap();
-            let mysql_temp = mysql::Pool::new(mysql_opt);
-            match mysql_temp {
-                Ok(ref _bla) => service::log::info!("I have a bla"),
-                Err(ref e) => service::log::error!("Error connecting to mysql: {}", e),
-            }
-            mysql_pool = mysql_temp.ok();
-            let _mysql_conn_s = mysql_pool.as_mut().map(|s| s.get_conn().unwrap());
+    ///
+    /// Always returns `None` when the `mysql` backend is not compiled in.
+    pub fn connect_to_mysql(&self) -> Option<crate::utility::MySqlPool> {
+        #[cfg(not(feature = "mysql"))]
+        {
+            None
         }
-        mysql_pool
+        #[cfg(feature = "mysql")]
+        {
+            let mut mysql_pool = None;
+
+            let database = match self {
+                PkiInstance::Pki(pki) => &pki.database,
+                PkiInstance::Ca(ca) => &ca.database,
+            };
+
+            if let Some(settings) = database {
+                let mysql_pw = &settings.password;
+                let mysql_user = &settings.username;
+                let mysql_dbname = &settings.name;
+                let mysql_url = &settings.url;
+                let mysql_conn_s = format!(
+                    "mysql://{}:{}@{}/{}",
+                    mysql_user, mysql_pw, mysql_url, mysql_dbname,
+                );
+                let mysql_opt = mysql::Opts::from_url(mysql_conn_s.as_str()).unwrap();
+                let mysql_temp = mysql::Pool::new(mysql_opt);
+                match mysql_temp {
+                    Ok(ref _bla) => service::log::info!("I have a bla"),
+                    Err(ref e) => service::log::error!("Error connecting to mysql: {}", e),
+                }
+                mysql_pool = mysql_temp.ok();
+                let _mysql_conn_s = mysql_pool.as_mut().map(|s| s.get_conn().unwrap());
+            }
+            mysql_pool
+        }
     }
 
     /// Checks an verifies that if an https server is required, that the certificate is also present
@@ -4838,7 +4943,7 @@ impl Ca {
                 CaCertificateStorage::Nowhere => {}
                 CaCertificateStorage::Sqlite(p) => {
                     p.conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT * from sshr WHERE done='0'").unwrap();
+                        let mut stmt = conn.prepare("SELECT sshr.*, serials.serial from sshr LEFT JOIN serials on sshr.id=serials.id WHERE sshr.done='0'").unwrap();
                         let mut rows = stmt.query([]).unwrap();
                         let mut index = 0;
                         while let Ok(Some(r)) = rows.next() {
@@ -4942,18 +5047,15 @@ impl Ca {
                     rejection.map(|r| r.rejection)
                 }
                 cert_common::CertificateSigningMethod::Ssh(_) => {
-                    let cert: Result<SshRejection, async_sqlite::Error> = p
+                    // Only a request that actually carries a rejection counts as rejected,
+                    // pending requests keep a null rejection column.
+                    let cert: Result<Option<String>, async_sqlite::Error> = p
                         .conn(move |conn| {
-                            let mut stmt = conn.prepare("SELECT * FROM sshr WHERE id=?1")?;
-                            stmt.query_row([&serial], |r| {
-                                let dbentry = DbEntry::new(r);
-                                let csr = dbentry.into();
-                                Ok(csr)
-                            })
+                            let query = format!("SELECT sshr.rejection FROM sshr LEFT JOIN serials ON sshr.id=serials.id WHERE serials.serial=x'{}' AND sshr.rejection IS NOT NULL", crate::utility::encode_hex(&serial));
+                            conn.query_row(&query, [], |r| r.get::<_, Option<String>>(0))
                         })
                         .await;
-                    let rejection: Option<SshRejection> = cert.ok();
-                    rejection.map(|r| r.rejection)
+                    cert.ok().flatten()
                 }
             },
         }
@@ -4973,6 +5075,52 @@ impl Ca {
         let reject = CsrRejection::from_csr_with_reason(csr, reason);
         self.store_rejection(&reject).await?;
         Ok(())
+    }
+
+    /// Reject an existing ssh certificate request by serial.
+    ///
+    /// Ssh requests are stored in their own table, so they are rejected separately from
+    /// the x509 certificate signing requests.
+    pub async fn reject_ssh_request_by_serial(
+        &mut self,
+        serial: Vec<u8>,
+        reason: &String,
+    ) -> Result<(), CertificateSigningError> {
+        let request = self.get_ssh_request_by_serial(serial).await;
+        if request.is_none() {
+            return Err(CertificateSigningError::CsrDoesNotExist);
+        }
+        let reject = SshRejection::from_csr_with_reason(request.unwrap(), reason);
+        self.store_ssh_rejection(&reject).await
+    }
+
+    /// Store a rejection of an ssh request
+    async fn store_ssh_rejection(
+        &mut self,
+        reject: &SshRejection,
+    ) -> Result<(), CertificateSigningError> {
+        let id = reject.id;
+        match &self.medium {
+            CaCertificateStorage::Nowhere => Ok(()),
+            CaCertificateStorage::Sqlite(p) => {
+                let rejection = reject.rejection.to_owned();
+                let s = p
+                    .conn(move |conn| {
+                        let mut stmt = conn
+                            .prepare("UPDATE sshr SET rejection = ?1 WHERE id = ?2")
+                            .unwrap();
+                        stmt.execute([rejection.to_sql().unwrap(), id.to_sql().unwrap()])
+                    })
+                    .await;
+                self.mark_ssh_done(id)
+                    .await
+                    .map_err(|_| CertificateSigningError::FailedToDeleteRequest)?;
+                match s {
+                    Err(_) => Err(CertificateSigningError::FailedToDeleteRequest),
+                    Ok(_) => Ok(()),
+                }
+            }
+        }
     }
 
     /// Store a rejection struct
@@ -5043,7 +5191,7 @@ impl Ca {
             CaCertificateStorage::Sqlite(p) => {
                 let cert: Result<SshRequest, async_sqlite::Error> = p
                     .conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT sshr.* FROM sshr LEFT JOIN serials on sshr.id=serials.id WHERE serial=?1")?;
+                        let mut stmt = conn.prepare("SELECT sshr.*, serials.serial FROM sshr LEFT JOIN serials on sshr.id=serials.id WHERE serials.serial=?1")?;
                         stmt.query_row([&serial], |r| {
                             let dbentry = DbEntry::new(r);
                             let csr = dbentry.into();
@@ -5081,6 +5229,11 @@ impl Ca {
                         csr.comment.to_sql().unwrap(),
                         csr.usage.to_sql().unwrap(),
                     ]).expect("Failed to insert ssh request");
+                    let mut stmt = conn.prepare("INSERT INTO serials (id, serial) VALUES (?1, ?2)").expect("Failed to build statement");
+                    stmt.execute([
+                        csr.id.to_sql().unwrap(),
+                        csr.sn.to_sql().unwrap(),
+                    ]).expect("Failed to insert ssh request serial");
                     Ok(())
                 }).await.expect("Failed to insert ssh request");
                 Ok(())
@@ -5153,6 +5306,21 @@ impl Ca {
             CaCertificateStorage::Sqlite(p) => {
                 p.conn(move |conn| {
                     conn.execute(&format!("UPDATE csr SET done=1 WHERE id='{}'", id), [])
+                })
+                .await
+                .map_err(|_| ())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Mark an ssh request as having been processed
+    pub async fn mark_ssh_done(&mut self, id: i64) -> Result<(), ()> {
+        match &self.medium {
+            CaCertificateStorage::Nowhere => {}
+            CaCertificateStorage::Sqlite(p) => {
+                p.conn(move |conn| {
+                    conn.execute(&format!("UPDATE sshr SET done=1 WHERE id='{}'", id), [])
                 })
                 .await
                 .map_err(|_| ())?;
@@ -5642,6 +5810,7 @@ impl Ca {
 }
 
 /// Errors that can occur when signing a csr
+#[derive(Debug)]
 #[allow(dead_code)]
 pub enum CertificateSigningError {
     /// The requested csr does not exist
@@ -5829,7 +5998,6 @@ pub struct SshRejection {
 }
 
 impl SshRejection {
-    #[allow(dead_code)]
     /// Build a new Self, with the csr and the reason.
     pub fn from_csr_with_reason(csr: SshRequest, reason: &String) -> Self {
         Self {
@@ -5890,6 +6058,9 @@ impl<'a> From<DbEntry<'a>> for SshRequest {
             principals: p.lines().map(|a| a.to_string()).collect(),
             comment: val.row_data.get(6).unwrap(),
             usage: val.row_data.get(7).unwrap(),
+            // The serial is the column appended by the join on the serials table. Requests
+            // saved before serials were tracked for ssh have no join row, so default to empty.
+            sn: val.row_data.get(10).unwrap_or_default(),
         }
     }
 }
@@ -6014,6 +6185,8 @@ pub struct SshRequest {
     pub phone: String,
     /// The id of the request
     pub id: i64,
+    /// The serial number of the certificate request
+    pub sn: Vec<u8>,
 }
 
 /// Contains a user signing request for a certificate
@@ -6279,5 +6452,93 @@ pub fn do_show_revoked(
                 b.text("REVOKED: AA Compromised").line_break(|a| a);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build the configuration of an ssh authority stored in a sqlite database
+    fn ssh_configuration(path: &std::path::Path) -> CaConfiguration {
+        CaConfiguration {
+            general: Some(crate::main_config::GeneralSettings::default()),
+            database: None,
+            public_names: Vec::new(),
+            http: None,
+            https: None,
+            sign_method: CertificateSigningMethod::Ssh(SshSigningMethod::Ed25519),
+            path: CaCertificateStorageBuilder::Sqlite(path.to_path_buf()),
+            inferior_to: None,
+            san: Vec::new(),
+            common_name: "test ssh authority".to_string(),
+            days: 30,
+            chain_length: 0,
+            admin_access_password: "password".to_string(),
+            admin_cert: CertificateType::Soft("password".to_string()),
+            ocsp_signature: false,
+            https_port: None,
+            http_port: None,
+            proxy: None,
+            pki_name: None,
+            debug_level: None,
+            #[cfg(feature = "tpm2")]
+            tpm2_required: false,
+            security_config: None,
+        }
+    }
+
+    /// Verify that rejecting an ssh request is written to storage
+    ///
+    /// A rejection has to be readable back, must not be reported for a request that is
+    /// still pending, and has to remove the request from the list an administrator works
+    /// through.
+    #[tokio::test]
+    async fn ssh_request_rejections_are_persisted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut ca =
+            Ca::init_from_config(&ssh_configuration(&dir.path().join("test-db.sqlite")))
+                .await
+                .unwrap();
+
+        let serial: Vec<u8> = (1..=20).collect();
+        let request = SshRequest {
+            pubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP0000000000000000000000000000000000000000 test"
+                .to_string(),
+            usage: ssh_key::certificate::CertType::User.into(),
+            principals: vec!["alice".to_string()],
+            comment: "alice laptop".to_string(),
+            name: "Alice".to_string(),
+            email: "alice@example.com".to_string(),
+            phone: "555-0100".to_string(),
+            id: ca.get_new_request_id().await.unwrap(),
+            sn: serial.clone(),
+        };
+        ca.save_ssh_request(&request).await.unwrap();
+
+        // a request that is still pending is not rejected
+        assert_eq!(
+            ca.get_rejection_reason_by_serial(serial.clone()).await,
+            None
+        );
+
+        ca.reject_ssh_request_by_serial(serial.clone(), &"key compromised".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            ca.get_rejection_reason_by_serial(serial.clone()).await,
+            Some("key compromised".to_string())
+        );
+
+        // a rejected request no longer waits for an administrator
+        let mut pending = 0;
+        ca.ssh_processing(|_index, _csr, _id| pending += 1).await;
+        assert_eq!(pending, 0);
+
+        // a request that does not exist is reported instead of silently accepted
+        assert!(ca
+            .reject_ssh_request_by_serial(vec![9; 20], &"nope".to_string())
+            .await
+            .is_err());
     }
 }
