@@ -242,9 +242,10 @@ fn effective_public_names<'a>(ca: &'a Ca, pki_names: &'a [ComplexName]) -> &'a [
 fn android_app_anchor(
     names: &[ComplexName],
     s: &WebPageContext,
+    pki_name: &str,
     nav_section: &mut html::text_content::builders::DivisionBuilder,
 ) {
-    //Without a public name there is no where to point the deep link at
+    //Without a public name the service is published nowhere the app could reach back to
     let Some(name) = names.first() else {
         return;
     };
@@ -252,8 +253,10 @@ fn android_app_anchor(
         crate::main_config::PageDelivery::Cgi => {
             format!("{}{}/rust-iot.cgi", name.domain, name.subdomain)
         }
+        //The location of the request is used instead of the public name because the
+        //route lives in the sub-directory of the ca, which only a ca of a pki has
         crate::main_config::PageDelivery::DedicatedServer => {
-            format!("{}{}/register_android.rs", name.domain, name.subdomain)
+            s.get_absolute_location(pki_name, "ca/register_android.rs")
         }
     };
     nav_section.anchor(|a| {
@@ -371,7 +374,12 @@ async fn handle_ca_main_admin_page(
                                 a.text("Create a new CSR");
                                 a
                             });
-                            android_app_anchor(effective_public_names(ca, pki_names), s, nav_section);
+                            android_app_anchor(
+                                effective_public_names(ca, pki_names),
+                                s,
+                                ca.config.get_pki_name(),
+                                nav_section,
+                            );
                             nav_section
                         });
                         nav.division(|nav_section| {
@@ -880,7 +888,12 @@ async fn handle_ca_main_user_page(
                                     d3.style("color: #4a5568; font-size: 14px; line-height: 1.6; margin-bottom: 16px;");
                                     d3.text("Opens the registration page in the android app so the app can be registered with the Certificate Authority.");
                                     d3.line_break(|a|a);
-                                    android_app_anchor(effective_public_names(ca, pki_names), s, d3);
+                                    android_app_anchor(
+                                        effective_public_names(ca, pki_names),
+                                        s,
+                                        ca.config.get_pki_name(),
+                                        d3,
+                                    );
                                     d3
                                 });
                                 d2

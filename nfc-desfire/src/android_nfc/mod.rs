@@ -252,7 +252,7 @@ pub fn handle_register(app: &mut super::DemoApp, ui: &mut eframe::egui::Ui) -> b
                 if let Some(serial) = &settings.cert_serial {
                     if ui.button("Check status").clicked() {
                         let url = format!(
-                            "https://{}&action=register_android&check=1&type=pem&serial={}",
+                            "https://{}?action=register_android&check=1&type=pem&serial={}",
                             action2,
                             encode_hex(serial)
                         );

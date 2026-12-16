@@ -181,6 +181,19 @@ pub async fn ca_submit_request(s: WebPageContext) -> WebResponse {
     }
 }
 
+/// Handle the registration of the android app
+///
+/// The app posts its certificate signing request to this url, then polls the same url
+/// with the serial number until the request is approved. The cgi binary provides the
+/// same flow through the register_android action, see src/cgi.rs
+async fn ca_register_android(s: WebPageContext) -> WebResponse {
+    if s.get.contains_key("check") {
+        ca_get_user_cert(s).await
+    } else {
+        ca_submit_request(s).await
+    }
+}
+
 /// The main landing page for a pki object
 async fn pki_main_page(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
@@ -2906,6 +2919,10 @@ pub fn ca_register(pki: &PkiInstance, router: &mut WebRouter<WebPageContext>) {
         router.register(&format!("{}/ca/view_all_certs.rs", name), ca_view_all_certs);
         router.register(&format!("{}/ca/get_cert.rs", name), ca_get_user_cert);
         router.register(&format!("{}/ca/ocsp", name), ca_ocsp_responder);
+        router.register(
+            &format!("{}/ca/register_android.rs", name),
+            ca_register_android,
+        );
         router.register(&format!("{}/ca/request_sign.rs", name), ca_sign_request);
         router.register(&format!("{}/ca/request_reject.rs", name), ca_reject_request);
         router.register(&format!("{}/ca/get_admin.rs", name), ca_get_admin);

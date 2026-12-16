@@ -110,35 +110,42 @@ pub struct ExtraContext {
 }
 
 impl WebPageContext {
+    /// The sub-directory a ca is published in, relative to the service that hosts it
+    ///
+    /// Only a pki has more than one ca, so only a pki nests a ca under its own
+    /// sub-directory. `sd` is the value of [crate::ca::CaConfiguration::get_pki_name]
+    pub fn ca_sub_directory<'a>(&self, sd: &'a str) -> &'a str {
+        match &self.pki_type {
+            crate::ca::SimplifiedPkiConfigurationEnum::Pki => sd,
+            crate::ca::SimplifiedPkiConfigurationEnum::AddedCa => "",
+            crate::ca::SimplifiedPkiConfigurationEnum::Ca => "",
+        }
+    }
+
+    /// Build the host and path of an absolute url, without the scheme
+    ///
+    /// The android deep link is one of the places that needs the location but cannot
+    /// carry a scheme
+    pub fn get_absolute_location(&self, sd: &str, url: &str) -> String {
+        format!(
+            "{}/{}{}{}",
+            self.domain,
+            self.proxy,
+            self.ca_sub_directory(sd),
+            url
+        )
+    }
+
     /// Build an absolute url
     pub fn get_absolute_url(&self, sd: &str, url: &str) -> String {
         match self.delivery {
             PageDelivery::Cgi => {
                 format!("{}", url)
             }
-            PageDelivery::DedicatedServer => match &self.pki_type {
-                crate::ca::SimplifiedPkiConfigurationEnum::AddedCa => {
-                    if self.https {
-                        format!("https://{}/{}{}", self.domain, self.proxy, url)
-                    } else {
-                        format!("http://{}/{}{}", self.domain, self.proxy, url)
-                    }
-                }
-                crate::ca::SimplifiedPkiConfigurationEnum::Pki => {
-                    if self.https {
-                        format!("https://{}/{}{}{}", self.domain, self.proxy, sd, url)
-                    } else {
-                        format!("http://{}/{}{}{}", self.domain, self.proxy, sd, url)
-                    }
-                }
-                crate::ca::SimplifiedPkiConfigurationEnum::Ca => {
-                    if self.https {
-                        format!("https://{}/{}{}", self.domain, self.proxy, url)
-                    } else {
-                        format!("http://{}/{}{}", self.domain, self.proxy, url)
-                    }
-                }
-            },
+            PageDelivery::DedicatedServer => {
+                let scheme = if self.https { "https" } else { "http" };
+                format!("{}://{}", scheme, self.get_absolute_location(sd, url))
+            }
         }
     }
 }

@@ -1116,6 +1116,29 @@ async fn run_web_checks(
         .expect("No content");
     println!("User login to main page is {}", t);
 
+    //The android app registers against the deep link shown on the page, so that link
+    //must point at a route that is actually served for this ca
+    let deep_link = t
+        .split("intent://")
+        .nth(1)
+        .and_then(|l| l.split("#Intent").next())
+        .expect("No android deep link on the main page")
+        .to_string();
+    let status = reqwest::Client::builder()
+        .add_root_certificate(cert.clone())
+        .identity(user_ident.clone())
+        .build()
+        .unwrap()
+        .get(format!("https://{}", deep_link))
+        .send()
+        .await
+        .expect("Failed to query")
+        .status();
+    assert!(
+        status.is_success(),
+        "The android deep link {deep_link} returned {status}"
+    );
+
     let subject = {
         use der::Encode;
         openssl::x509::X509::from_der(user_cert.to_der().unwrap().as_ref()).unwrap()
