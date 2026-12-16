@@ -1192,6 +1192,502 @@ impl std::fmt::Debug for CaCertificateStorage {
     }
 }
 
+/// Errors while talking to the storage backend
+#[derive(Debug)]
+pub enum DbError {
+    /// The statement could not be run or the results could not be read
+    Failed,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DbError::Failed => write!(f, "the statement failed or the value was unreadable"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+/// Lets code that still runs statements against the sqlite pool use `?` on values read
+/// from a normalized row
+impl From<DbError> for async_sqlite::rusqlite::Error {
+    fn from(value: DbError) -> Self {
+        async_sqlite::rusqlite::Error::FromSqlConversionFailure(
+            0,
+            async_sqlite::rusqlite::types::Type::Text,
+            Box::new(value),
+        )
+    }
+}
+
+/// A value handed to the storage backend as a statement parameter.
+///
+/// The sql text is written once with plain `?` placeholders and the values are passed in
+/// placeholder order, so the same statement works on every backend.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DbValue {
+    /// A sql null
+    Null,
+    /// A 64 bit integer
+    Int(i64),
+    /// A string
+    Text(String),
+    /// Raw bytes
+    Blob(Vec<u8>),
+}
+
+impl DbValue {
+    /// An integer parameter
+    pub fn int<T: Into<i64>>(value: T) -> Self {
+        Self::Int(value.into())
+    }
+}
+
+/// A value as it came back out of the storage backend.
+///
+/// Backends disagree about which of `Text` and `Blob` a column comes back as, so reading
+/// one as the other is allowed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DbCell {
+    /// A sql null
+    Null,
+    /// A 64 bit integer
+    Int(i64),
+    /// A floating point number
+    Real(f64),
+    /// A string
+    Text(String),
+    /// Raw bytes
+    Blob(Vec<u8>),
+}
+
+/// Read a value out of a [`DbCell`]
+pub trait FromDbCell: Sized {
+    /// Convert a single cell into Self
+    fn from_cell(cell: &DbCell) -> Result<Self, DbError>;
+}
+
+impl FromDbCell for i64 {
+    fn from_cell(cell: &DbCell) -> Result<Self, DbError> {
+        match cell {
+            DbCell::Int(v) => Ok(*v),
+            _ => Err(DbError::Failed),
+        }
+    }
+}
+
+macro_rules! from_db_cell_int {
+    ($($ty:ty),*) => {
+        $(
+            impl FromDbCell for $ty {
+                fn from_cell(cell: &DbCell) -> Result<Self, DbError> {
+                    match cell {
+                        DbCell::Int(v) => <$ty>::try_from(*v).map_err(|_| DbError::Failed),
+                        _ => Err(DbError::Failed),
+                    }
+                }
+            }
+        )*
+    };
+}
+
+from_db_cell_int!(i32, u32, u16, i16, u8);
+
+impl FromDbCell for String {
+    fn from_cell(cell: &DbCell) -> Result<Self, DbError> {
+        match cell {
+            DbCell::Text(v) => Ok(v.clone()),
+            DbCell::Blob(v) => String::from_utf8(v.clone()).map_err(|_| DbError::Failed),
+            DbCell::Int(v) => Ok(v.to_string()),
+            _ => Err(DbError::Failed),
+        }
+    }
+}
+
+impl FromDbCell for Vec<u8> {
+    fn from_cell(cell: &DbCell) -> Result<Self, DbError> {
+        match cell {
+            DbCell::Blob(v) => Ok(v.clone()),
+            DbCell::Text(v) => Ok(v.as_bytes().to_vec()),
+            _ => Err(DbError::Failed),
+        }
+    }
+}
+
+impl<T: FromDbCell> FromDbCell for Option<T> {
+    fn from_cell(cell: &DbCell) -> Result<Self, DbError> {
+        match cell {
+            DbCell::Null => Ok(None),
+            other => T::from_cell(other).map(Some),
+        }
+    }
+}
+
+/// One row of results with the columns in the order they were selected
+#[derive(Clone, Debug)]
+pub struct DbRow {
+    cells: Vec<DbCell>,
+}
+
+impl DbRow {
+    /// Build a row from its cells
+    pub fn new(cells: Vec<DbCell>) -> Self {
+        Self { cells }
+    }
+
+    /// Normalize a row handed back by sqlite.
+    ///
+    /// Used by code that still runs its statement directly against the sqlite pool, so a
+    /// row can be read the same way as one coming from any other backend.
+    pub fn from_rusqlite(
+        row: &async_sqlite::rusqlite::Row,
+    ) -> Result<Self, async_sqlite::rusqlite::Error> {
+        // The count lives on the statement, which is what the row borrows from
+        let columns = row.as_ref().column_count();
+        let mut cells = Vec::with_capacity(columns);
+        for index in 0..columns {
+            cells.push(sqlite_cell(row, index)?);
+        }
+        Ok(Self { cells })
+    }
+
+    /// Read the column at `index`
+    pub fn get<T: FromDbCell>(&self, index: usize) -> Result<T, DbError> {
+        let cell = self.cells.get(index).ok_or(DbError::Failed)?;
+        T::from_cell(cell)
+    }
+}
+
+/// Statements that have no meaning without a backend
+const NOWHERE_ROWS: &str = "No storage backend, nothing to query";
+
+impl CaCertificateStorage {
+    /// Run a statement that returns nothing.
+    ///
+    /// A ca stored nowhere accepts every statement and does nothing, which is what the
+    /// callers that only use this for testing expect.
+    pub async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<(), DbError> {
+        match self {
+            CaCertificateStorage::Nowhere => Ok(()),
+            CaCertificateStorage::Sqlite(pool) => sqlite_execute(pool, sql, params).await,
+        }
+    }
+
+    /// Run a statement and return every row it produced.
+    ///
+    /// A ca stored nowhere has no rows at all.
+    pub async fn query(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbError> {
+        match self {
+            CaCertificateStorage::Nowhere => {
+                service::log::debug!("{}", NOWHERE_ROWS);
+                Ok(Vec::new())
+            }
+            CaCertificateStorage::Sqlite(pool) => sqlite_query(pool, sql, params).await,
+        }
+    }
+
+    /// Run a statement and return the first row, if there is one
+    pub async fn query_one(&self, sql: &str, params: &[DbValue]) -> Result<DbRow, DbError> {
+        self.query(sql, params)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(DbError::Failed)
+    }
+
+    /// Run a statement that must produce exactly one column of one row
+    pub async fn query_scalar<T: FromDbCell>(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<T, DbError> {
+        let row = self.query_one(sql, params).await?;
+        row.get(0)
+    }
+
+    /// Insert a row and return the id the backend generated for it
+    pub async fn insert_returning_id(&self, sql: &str, params: &[DbValue]) -> Result<i64, DbError> {
+        match self {
+            CaCertificateStorage::Nowhere => Err(DbError::Failed),
+            CaCertificateStorage::Sqlite(pool) => sqlite_insert(pool, sql, params).await,
+        }
+    }
+
+    /// Allocate a new request id from the backend
+    pub async fn next_id(&self) -> Option<i64> {
+        match self {
+            // There is no place to remember an id
+            CaCertificateStorage::Nowhere => None,
+            other => other
+                .insert_returning_id("INSERT INTO id VALUES (NULL)", &[])
+                .await
+                .ok(),
+        }
+    }
+}
+
+/// The dialect specific text of a statement
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dialect {
+    /// A mysql server
+    #[cfg(feature = "mysql")]
+    Mysql,
+    /// A sqlite database
+    Sqlite,
+}
+
+impl CaCertificateStorage {
+    /// The sql dialect this backend speaks
+    pub fn dialect(&self) -> Dialect {
+        match self {
+            CaCertificateStorage::Nowhere => Dialect::Sqlite,
+            CaCertificateStorage::Sqlite(_) => Dialect::Sqlite,
+        }
+    }
+}
+
+/// Build the statement that creates one of the tables every ca needs.
+///
+/// sqlite types an auto assigned integer column as `INTEGER PRIMARY KEY`, mysql needs
+/// `AUTO_INCREMENT`, and a mysql `BLOB` only holds 64k so certificates use `LONGBLOB`.
+/// `if_not_exists` is used when validating an existing database, the plain form is used
+/// when a new ca is built.
+fn create_table(table: &str, dialect: Dialect, if_not_exists: bool) -> Option<String> {
+    let sqlite = match table {
+        "id" => Some("id ( id INTEGER PRIMARY KEY )"),
+        "serials" => Some("serials ( id INTEGER PRIMARY KEY, serial BLOB)"),
+        "hsm_labels" => Some("hsm_labels ( id INTEGER PRIMARY KEY, label TEXT)"),
+        "p12" => Some("p12 ( id INTEGER PRIMARY KEY, der BLOB)"),
+        "csr" => Some(
+            "csr ( id INTEGER PRIMARY KEY, requestor TEXT, email TEXT, phone TEXT, pem TEXT, \
+             rejection TEXT, done INTEGER DEFAULT 0 )",
+        ),
+        "sshr" => Some(
+            "sshr ( id INTEGER PRIMARY KEY, requestor TEXT, email TEXT, phone TEXT, pubkey TEXT, \
+             principals TEXT, comment TEXT, usage INTEGER, rejection TEXT, done INTEGER DEFAULT \
+             0 )",
+        ),
+        "certs" => Some("certs ( id INTEGER PRIMARY KEY, der BLOB )"),
+        "revoked" => Some("revoked ( id INTEGER PRIMARY KEY, date TEXT, reason INTEGER)"),
+        "searchable" => Some(
+            "searchable ( id INTEGER PRIMARY KEY, cn TEXT, country TEXT, state TEXT, locality \
+             TEXT, organization TEXT, ou TEXT)",
+        ),
+        "applets" => Some("applets ( id INTEGER PRIMARY KEY, definition TEXT)"),
+        "group_membership" => Some(
+            "group_membership ( id INTEGER PRIMARY KEY, userid INTEGER, appletid INTEGER, \
+             groupname TEXT)",
+        ),
+        _ => None,
+    }?;
+
+    // The columns that get their id assigned by the backend rather than by the ca
+    let generated = ["id", "applets", "group_membership"].contains(&table);
+    let mysql = if generated {
+        sqlite.replace("INTEGER PRIMARY KEY", "BIGINT AUTO_INCREMENT PRIMARY KEY")
+    } else {
+        sqlite.replace("INTEGER PRIMARY KEY", "BIGINT PRIMARY KEY")
+    };
+    // Certificates and keys are larger than the 64k a mysql BLOB holds
+    let mysql = mysql.replace(" BLOB", " LONGBLOB");
+
+    let body = match dialect {
+        Dialect::Sqlite => sqlite,
+        #[cfg(feature = "mysql")]
+        Dialect::Mysql => mysql.as_str(),
+    };
+    let prefix = if if_not_exists {
+        "CREATE TABLE IF NOT EXISTS "
+    } else {
+        "CREATE TABLE "
+    };
+    Some(format!("{prefix}{body}"))
+}
+
+/// Run a statement against a sqlite pool
+async fn sqlite_execute(
+    pool: &async_sqlite::Pool,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<(), DbError> {
+    let sql = sql.to_string();
+    let params = params.to_vec();
+    pool.conn(move |conn| {
+        conn.execute(
+            sql.as_str(),
+            async_sqlite::rusqlite::params_from_iter(params.iter()),
+        )
+    })
+    .await
+    .map_err(|_| DbError::Failed)?;
+    Ok(())
+}
+
+/// Query a sqlite pool, normalizing each row
+async fn sqlite_query(
+    pool: &async_sqlite::Pool,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<Vec<DbRow>, DbError> {
+    let sql = sql.to_string();
+    let params = params.to_vec();
+    pool.conn(move |conn| {
+        let mut stmt = conn.prepare(sql.as_str())?;
+        let mut rows = stmt.query(async_sqlite::rusqlite::params_from_iter(params.iter()))?;
+        let mut out: Vec<DbRow> = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(DbRow::from_rusqlite(row)?);
+        }
+        Ok::<_, async_sqlite::rusqlite::Error>(out)
+    })
+    .await
+    .map_err(|_| DbError::Failed)
+}
+
+/// Insert into a sqlite pool and return the generated row id
+async fn sqlite_insert(
+    pool: &async_sqlite::Pool,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<i64, DbError> {
+    let sql = sql.to_string();
+    let params = params.to_vec();
+    let id = pool
+        .conn(move |conn| {
+            conn.execute(
+                sql.as_str(),
+                async_sqlite::rusqlite::params_from_iter(params.iter()),
+            )?;
+            Ok::<_, async_sqlite::rusqlite::Error>(conn.last_insert_rowid())
+        })
+        .await
+        .map_err(|_| DbError::Failed)?;
+    Ok(id)
+}
+
+/// Read one sqlite column into a normalized cell
+fn sqlite_cell(
+    row: &async_sqlite::rusqlite::Row,
+    index: usize,
+) -> Result<DbCell, async_sqlite::rusqlite::Error> {
+    use async_sqlite::rusqlite::types::Type;
+    let value = row.get_ref(index)?;
+    let cell = match value.data_type() {
+        Type::Null => DbCell::Null,
+        Type::Integer => DbCell::Int(row.get::<usize, i64>(index)?),
+        Type::Real => DbCell::Real(row.get::<usize, f64>(index)?),
+        Type::Text => DbCell::Text(row.get::<usize, String>(index)?),
+        Type::Blob => DbCell::Blob(row.get::<usize, Vec<u8>>(index)?),
+    };
+    Ok(cell)
+}
+
+/// The mysql crate is synchronous, so every statement runs on the blocking pool
+#[cfg(feature = "mysql")]
+async fn mysql_execute(pool: &mysql::Pool, sql: &str, params: &[DbValue]) -> Result<(), DbError> {
+    let pool = pool.clone();
+    let sql = sql.to_string();
+    let params = to_mysql_values(params);
+    tokio::task::spawn_blocking(move || -> Result<(), DbError> {
+        use mysql::prelude::Queryable;
+        let mut conn = pool.get_conn().map_err(|_| DbError::Failed)?;
+        conn.exec_drop(sql.as_str(), params)
+            .map_err(|_| DbError::Failed)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| DbError::Failed)?
+}
+
+/// Query a mysql pool, normalizing each row
+#[cfg(feature = "mysql")]
+async fn mysql_query(
+    pool: &mysql::Pool,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<Vec<DbRow>, DbError> {
+    let pool = pool.clone();
+    let sql = sql.to_string();
+    let params = to_mysql_values(params);
+    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<DbCell>>, DbError> {
+        use mysql::prelude::Queryable;
+        let mut conn = pool.get_conn().map_err(|_| DbError::Failed)?;
+        let rows: Vec<mysql::Row> = conn
+            .exec(sql.as_str(), params)
+            .map_err(|_| DbError::Failed)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.unwrap().into_iter().map(from_mysql_value).collect())
+            .collect())
+    })
+    .await
+    .map_err(|_| DbError::Failed)??;
+    Ok(rows.into_iter().map(DbRow::new).collect())
+}
+
+/// Insert into a mysql pool and return the generated row id
+#[cfg(feature = "mysql")]
+async fn mysql_insert(pool: &mysql::Pool, sql: &str, params: &[DbValue]) -> Result<i64, DbError> {
+    let pool = pool.clone();
+    let sql = sql.to_string();
+    let params = to_mysql_values(params);
+    let id = tokio::task::spawn_blocking(move || -> Result<i64, DbError> {
+        use mysql::prelude::Queryable;
+        let mut conn = pool.get_conn().map_err(|_| DbError::Failed)?;
+        conn.exec_drop(sql.as_str(), params)
+            .map_err(|_| DbError::Failed)?;
+        Ok(conn.last_insert_id() as i64)
+    })
+    .await
+    .map_err(|_| DbError::Failed)?;
+    id
+}
+
+/// Turn normalized parameters into the form the mysql crate expects
+#[cfg(feature = "mysql")]
+fn to_mysql_values(params: &[DbValue]) -> Vec<mysql::Value> {
+    params
+        .iter()
+        .map(|param| match param {
+            DbValue::Null => mysql::Value::NULL,
+            DbValue::Int(v) => mysql::Value::Int(*v),
+            DbValue::Text(v) => mysql::Value::Bytes(v.as_bytes().to_vec()),
+            DbValue::Blob(v) => mysql::Value::Bytes(v.clone()),
+        })
+        .collect()
+}
+
+/// Turn a mysql value into a normalized cell
+#[cfg(feature = "mysql")]
+fn from_mysql_value(value: mysql::Value) -> DbCell {
+    match value {
+        mysql::Value::NULL => DbCell::Null,
+        mysql::Value::Int(v) => DbCell::Int(v),
+        mysql::Value::UInt(v) => DbCell::Int(i64::try_from(v).unwrap_or(i64::MAX)),
+        mysql::Value::Float(v) => DbCell::Real(v as f64),
+        mysql::Value::Double(v) => DbCell::Real(v),
+        // mysql hands back both text and binary columns as bytes
+        mysql::Value::Bytes(v) => DbCell::Blob(v),
+        _ => DbCell::Text(String::new()),
+    }
+}
+
+impl async_sqlite::rusqlite::ToSql for DbValue {
+    fn to_sql(
+        &self,
+    ) -> Result<async_sqlite::rusqlite::types::ToSqlOutput<'_>, async_sqlite::rusqlite::Error> {
+        use async_sqlite::rusqlite::types::{Null, ToSqlOutput};
+        let out = match self {
+            DbValue::Null => ToSqlOutput::from(Null),
+            DbValue::Int(v) => ToSqlOutput::from(*v),
+            DbValue::Text(v) => ToSqlOutput::from(v.as_str()),
+            DbValue::Blob(v) => ToSqlOutput::from(v.as_slice()),
+        };
+        Ok(out)
+    }
+}
+
 /// Represents a certificate that has not been signed yet.
 pub struct CaCertificateToBeSigned {
     /// The algorithm used for the certificate
@@ -1301,25 +1797,9 @@ impl CaCertificateStorage {
     /// This prevents the need to build a new ca for database additions.
     pub async fn validate(&mut self) -> Result<(), ()> {
         service::log::info!("Validating database tables");
-        match self {
-            CaCertificateStorage::Nowhere => {}
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    conn.execute("CREATE TABLE IF NOT EXISTS revoked ( id INTEGER PRIMARY KEY, date TEXT, reason INTEGER)", [])
-                })
-                .await.map_err(|_|())?;
-                p.conn(move |conn| {
-                    conn.execute("CREATE TABLE IF NOT EXISTS searchable ( id INTEGER PRIMARY KEY, cn TEXT, country TEXT, state TEXT, locality TEXT, organization TEXT, ou TEXT)", [])
-                })
-                .await.map_err(|_|())?;
-                p.conn(move |conn| {
-                    conn.execute("CREATE TABLE IF NOT EXISTS applets ( id INTEGER PRIMARY KEY, definition TEXT)", [])
-                })
-                .await.map_err(|_|())?;
-                p.conn(move |conn| {
-                    conn.execute("CREATE TABLE IF NOT EXISTS group_membership ( id INTEGER PRIMARY KEY, userid INTEGER, appletid INTEGER, groupname TEXT)", [])
-                })
-                .await.map_err(|_|())?;
+        for table in ["revoked", "searchable", "applets", "group_membership"] {
+            if let Some(sql) = create_table(table, self.dialect(), true) {
+                self.execute(&sql, &[]).await.map_err(|_| ())?;
             }
         }
         use crate::applets::AppletTrait;
@@ -1333,16 +1813,8 @@ impl CaCertificateStorage {
                         .map(|a| self.get_field_descriptor(&a.0, &a.1))
                         .collect();
                     let fields = fs.join(", ");
-                    match self {
-                        CaCertificateStorage::Nowhere => {}
-                        CaCertificateStorage::Sqlite(p) => {
-                            let query =
-                                format!("CREATE TABLE IF NOT EXISTS {full_table} ({fields})");
-                            p.conn(move |conn| conn.execute(&query, []))
-                                .await
-                                .map_err(|_| ())?;
-                        }
-                    }
+                    let query = format!("CREATE TABLE IF NOT EXISTS {full_table} ({fields})");
+                    self.execute(&query, &[]).await.map_err(|_| ())?;
                 }
             }
         }
@@ -1351,82 +1823,67 @@ impl CaCertificateStorage {
 
     /// Retrieve a descriptor for creating tables
     fn get_field_descriptor(&self, name: &str, field: &crate::applets::AppletTableField) -> String {
-        match self {
-            CaCertificateStorage::Nowhere => String::new(),
-            CaCertificateStorage::Sqlite(_p) => {
-                let mut s = String::new();
-                s.push_str(&format!("{name} "));
-                match field.ty {
-                    crate::applets::FieldType::Integer => s.push_str("INTEGER "),
-                    crate::applets::FieldType::Text => s.push_str("TEXT "),
-                    crate::applets::FieldType::Blob => s.push_str("BLOB "),
-                }
-                if field.primary_key {
-                    s.push_str("PRIMARY KEY ");
-                }
-                if let Some(d) = &field.default {
-                    s.push_str("DEFAULT {d} ");
-                }
-                s
-            }
+        let dialect = self.dialect();
+        let mut s = String::new();
+        s.push_str(&format!("{name} "));
+        match field.ty {
+            crate::applets::FieldType::Integer => s.push_str(match dialect {
+                Dialect::Sqlite => "INTEGER ",
+                #[cfg(feature = "mysql")]
+                Dialect::Mysql => "BIGINT ",
+            }),
+            crate::applets::FieldType::Text => s.push_str("TEXT "),
+            crate::applets::FieldType::Blob => s.push_str(match dialect {
+                Dialect::Sqlite => "BLOB ",
+                #[cfg(feature = "mysql")]
+                Dialect::Mysql => "LONGBLOB ",
+            }),
         }
+        if field.primary_key {
+            s.push_str("PRIMARY KEY ");
+        }
+        if let Some(d) = &field.default {
+            s.push_str("DEFAULT {d} ");
+        }
+        s
     }
 
     /// Retrieve the specified applet
     pub async fn retrieve_applet(&self, id: i64) -> Option<crate::applets::AppletInstance> {
-        match self {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => {
-                let definition: Option<String> = p
-                    .conn(move |conn| {
-                        conn.query_row(
-                            &format!("SELECT definition FROM applets WHERE id='{id}'"),
-                            [],
-                            |r| Ok(r.get(0).unwrap()),
-                        )
-                    })
-                    .await
-                    .ok()?;
-                let def = definition?;
-                let a: crate::applets::AppletInstance = toml::from_str(&def).ok()?;
-                Some(a)
-            }
+        if matches!(self, CaCertificateStorage::Nowhere) {
+            return None;
         }
+        let def = self
+            .query_scalar::<String>(
+                "SELECT definition FROM applets WHERE id=?",
+                &[DbValue::int(id)],
+            )
+            .await
+            .ok()?;
+        let a: crate::applets::AppletInstance = toml::from_str(&def).ok()?;
+        Some(a)
     }
 
     /// Retrieve all applets
     pub async fn retrieve_all_applets(
         &self,
     ) -> Option<HashMap<u32, crate::applets::AppletInstance>> {
-        match self {
-            CaCertificateStorage::Nowhere => None,
-            CaCertificateStorage::Sqlite(p) => {
-                let definition: Vec<(u32, String)> = p
-                    .conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT id, definition FROM applets")?;
-                        let rows = stmt.query_map([], |row| {
-                            let t: (u32, String) = (row.get(0)?, row.get(1)?);
-                            Ok(t)
-                        })?;
-                        let mut data = Vec::new();
-                        for r in rows {
-                            if let Ok(r) = r {
-                                data.push(r);
-                            }
-                        }
-                        Ok(data)
-                    })
-                    .await
-                    .ok()?;
-                let mut hm = HashMap::new();
-                for d in definition.iter() {
-                    if let Ok(a) = toml::from_str(&d.1) {
-                        hm.insert(d.0, a);
-                    }
-                }
-                Some(hm)
+        if matches!(self, CaCertificateStorage::Nowhere) {
+            return None;
+        }
+        let rows = self
+            .query("SELECT id, definition FROM applets", &[])
+            .await
+            .ok()?;
+        let mut hm = HashMap::new();
+        for row in rows {
+            let id: u32 = row.get(0).ok()?;
+            let definition: String = row.get(1).ok()?;
+            if let Ok(a) = toml::from_str(&definition) {
+                hm.insert(id, a);
             }
         }
+        Some(hm)
     }
 
     /// Insert a new applet into the database
@@ -1435,55 +1892,34 @@ impl CaCertificateStorage {
         applet: crate::applets::AppletInstance,
     ) -> Result<usize, ()> {
         let applet_def = toml::to_string(&applet).map_err(|_| ())?;
-        match self {
-            CaCertificateStorage::Nowhere => Err(()),
-            CaCertificateStorage::Sqlite(p) => p
-                .conn(move |conn| {
-                    let mut stmt = conn
-                        .prepare("INSERT INTO applets (definition) VALUES (?1)")
-                        .expect("Failed to build prepared statement");
-                    stmt.execute([applet_def.to_sql().unwrap()])
-                })
-                .await
-                .map_err(|_| ()),
-        }
+        self.insert_returning_id(
+            "INSERT INTO applets (definition) VALUES (?)",
+            &[DbValue::Text(applet_def)],
+        )
+        .await
+        // The callers only check that the insert worked, but the count was always one row
+        .map(|_| 1)
+        .map_err(|_| ())
     }
 
     /// Initialize the storage medium
     pub async fn init(&mut self, settings: &crate::ca::CaConfiguration) -> Result<(), ()> {
         let sign_method = settings.sign_method;
         let admin_cert = settings.admin_cert.clone();
-        match self {
-            CaCertificateStorage::Nowhere => {}
-            CaCertificateStorage::Sqlite(p) => {
-                p.conn(move |conn| {
-                    conn.execute("CREATE TABLE id ( id INTEGER PRIMARY KEY )", [])?;
-                    conn.execute("CREATE TABLE serials ( id INTEGER PRIMARY KEY, serial BLOB)", [])?;
-                    conn.execute("CREATE TABLE hsm_labels ( id INTEGER PRIMARY KEY, label TEXT)", [])?;
-                    if let CertificateType::Soft(_) = admin_cert {
-                        conn.execute("CREATE TABLE p12 ( id INTEGER PRIMARY KEY, der BLOB)", [])?;
-                    }
-                    match sign_method {
-                        CertificateSigningMethod::Https(_) => {
-                            conn.execute(
-                                "CREATE TABLE csr ( id INTEGER PRIMARY KEY, requestor TEXT, email TEXT, phone TEXT, pem TEXT, rejection TEXT, done INTEGER DEFAULT 0 )",
-                                [],
-                            )?;
-                        }
-                        CertificateSigningMethod::Ssh(_) => {
-                            conn.execute(
-                                "CREATE TABLE sshr ( id INTEGER PRIMARY KEY, requestor TEXT, email TEXT, phone TEXT, pubkey TEXT, principals TEXT, comment TEXT, usage INTEGER, rejection TEXT, done INTEGER DEFAULT 0 )",
-                                [],
-                            )?;
-                        }
-                    }
-                    conn.execute(
-                        "CREATE TABLE certs ( id INTEGER PRIMARY KEY, der BLOB )",
-                        [],
-                    )
-                })
-                .await.map_err(|_|())?;
-            }
+        let mut tables = vec!["id", "serials", "hsm_labels"];
+        if let CertificateType::Soft(_) = admin_cert {
+            tables.push("p12");
+        }
+        tables.push(match sign_method {
+            CertificateSigningMethod::Https(_) => "csr",
+            CertificateSigningMethod::Ssh(_) => "sshr",
+        });
+        tables.push("certs");
+        for table in tables {
+            let sql = create_table(table, self.dialect(), false)
+                .ok_or(())
+                .expect("the table is defined");
+            self.execute(&sql, &[]).await.map_err(|_| ())?;
         }
         self.validate().await?;
         Ok(())
@@ -1526,36 +1962,22 @@ impl CaCertificateStorage {
         )
         .await;
         if let Some(label) = hsm_label {
-            match self {
-                CaCertificateStorage::Nowhere => {}
-                CaCertificateStorage::Sqlite(p) => {
-                    service::log::info!("Inserting hsm data for {}", id);
-                    p.conn(move |conn| {
-                        let mut stmt = conn
-                            .prepare("INSERT INTO hsm_labels (id, label) VALUES (?1, ?2)")
-                            .expect("Failed to build prepared statement");
-                        stmt.execute([id.to_sql().unwrap(), label.to_sql().unwrap()])
-                    })
-                    .await
-                    .map_err(|_| CertificateSaveError::FailedToSave)?;
-                }
-            }
+            service::log::info!("Inserting hsm data for {}", id);
+            self.execute(
+                "INSERT INTO hsm_labels (id, label) VALUES (?, ?)",
+                &[DbValue::int(id), DbValue::Text(label)],
+            )
+            .await
+            .map_err(|_| CertificateSaveError::FailedToSave)?;
         }
         if let Some(p12) = cert.try_p12(password) {
             service::log::info!("Inserting p12 data {:02X?} for {}", p12, id);
-            match self {
-                CaCertificateStorage::Nowhere => {}
-                CaCertificateStorage::Sqlite(p) => {
-                    p.conn(move |conn| {
-                        let mut stmt = conn
-                            .prepare("INSERT INTO p12 (id, der) VALUES (?1, ?2)")
-                            .expect("Failed to build prepared statement");
-                        stmt.execute([id.to_sql().unwrap(), p12.to_sql().unwrap()])
-                    })
-                    .await
-                    .map_err(|_| CertificateSaveError::FailedToSave)?;
-                }
-            }
+            self.execute(
+                "INSERT INTO p12 (id, der) VALUES (?, ?)",
+                &[DbValue::int(id), DbValue::Blob(p12)],
+            )
+            .await
+            .map_err(|_| CertificateSaveError::FailedToSave)?;
         }
         Ok(())
     }
@@ -1566,85 +1988,73 @@ impl CaCertificateStorage {
         hsm: Arc<crate::hsm2::SecurityModule>,
         name: &str,
     ) -> Result<CaCertificate, CertificateLoadingError> {
-        match self {
-            CaCertificateStorage::Nowhere => {
-                service::log::debug!("Tried to load {} certificate from nowhere", name);
-                Err(CertificateLoadingError::DoesNotExist(name.to_string()))
-            }
-            CaCertificateStorage::Sqlite(p) => {
-                let name = name.to_owned();
-                let name2 = name.to_owned();
-                let serial: Vec<u8> = p
-                    .conn(move |conn| {
-                        conn.query_row(
-                            &format!("SELECT serial FROM hsm_labels LEFT JOIN serials ON hsm_labels.id=serials.id WHERE label='{}'", name2),
-                            [],
-                            |r| Ok(r.get(0).unwrap()),
-                        )
-                    })
-                    .await
-                    .map_err(|_| {
-                        service::log::debug!("Cannot load cert {}", name);
-                        CertificateLoadingError::DoesNotExist(name.to_string())
-                    })?;
-                let serial2 = serial.clone();
-                let cert: Vec<u8> = p
-                    .conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT der FROM certs LEFT JOIN serials on certs.id=serials.id WHERE serials.serial=?1")?;
-                        stmt.query_row([serial.clone()],
-                            |r| Ok(r.get(0).unwrap()),
-                        )
-                    })
-                    .await
-                    .map_err(|_| {
-                        service::log::debug!("Cannot load cert {}", name);
-                        CertificateLoadingError::DoesNotExist(name.to_string())
-                    })?;
-                let (alg, kp) = {
-                    let hsm_cert = crate::hsm2::KeyPair::load_with_label(hsm, &name);
-                    let kp = hsm_cert
-                        .as_ref()
-                        .ok_or(CertificateLoadingError::NoAlgorithm(name.to_string()));
-                    if let Ok(kp) = kp {
-                        let alg = kp
-                            .https_algorithm()
-                            .ok_or(CertificateLoadingError::NoAlgorithm(name.to_string()))?;
-                        let hsm_cert = hsm_cert.map(Keypair::Hsm);
-                        (alg, hsm_cert)
+        {
+            let name = name.to_owned();
+            let serial: Vec<u8> = self
+                .query_scalar(
+                    "SELECT serial FROM hsm_labels LEFT JOIN serials ON hsm_labels.id=serials.id WHERE label=?",
+                    &[DbValue::Text(name.clone())],
+                )
+                .await
+                .map_err(|_| {
+                    service::log::debug!("Cannot load cert {}", name);
+                    CertificateLoadingError::DoesNotExist(name.to_string())
+                })?;
+            let serial2 = serial.clone();
+            let cert: Vec<u8> = self
+                .query_scalar(
+                    "SELECT der FROM certs LEFT JOIN serials on certs.id=serials.id WHERE serials.serial=?",
+                    &[DbValue::Blob(serial.clone())],
+                )
+                .await
+                .map_err(|_| {
+                    service::log::debug!("Cannot load cert {}", name);
+                    CertificateLoadingError::DoesNotExist(name.to_string())
+                })?;
+            let (alg, kp) = {
+                let hsm_cert = crate::hsm2::KeyPair::load_with_label(hsm, &name);
+                let kp = hsm_cert
+                    .as_ref()
+                    .ok_or(CertificateLoadingError::NoAlgorithm(name.to_string()));
+                if let Ok(kp) = kp {
+                    let alg = kp
+                        .https_algorithm()
+                        .ok_or(CertificateLoadingError::NoAlgorithm(name.to_string()))?;
+                    let hsm_cert = hsm_cert.map(Keypair::Hsm);
+                    (alg, hsm_cert)
+                } else {
+                    use der::Decode;
+                    let cert: Result<x509_cert::certificate::CertificateInner, der::Error> =
+                        x509_cert::Certificate::from_der(&cert);
+                    let cert = cert.unwrap();
+                    let alg = cert.signature_algorithm;
+                    let cid = const_oid::ObjectIdentifier::from_bytes(alg.oid.as_bytes())
+                        .map_err(|e| CertificateLoadingError::NoAlgorithm(e.to_string()))?;
+                    let alg_b = cert_common::oid::Oid::from_const(cid);
+                    let alg = if alg_b == *cert_common::oid::OID_PKCS1_SHA256_RSA_ENCRYPTION {
+                        HttpsSigningMethod::RsaSha256
+                    } else if alg_b == *cert_common::oid::OID_ECDSA_P384_SHA384_SIGNING {
+                        HttpsSigningMethod::EcdsaSha384
                     } else {
-                        use der::Decode;
-                        let cert: Result<x509_cert::certificate::CertificateInner, der::Error> =
-                            x509_cert::Certificate::from_der(&cert);
-                        let cert = cert.unwrap();
-                        let alg = cert.signature_algorithm;
-                        let cid = const_oid::ObjectIdentifier::from_bytes(alg.oid.as_bytes())
-                            .map_err(|e| CertificateLoadingError::NoAlgorithm(e.to_string()))?;
-                        let alg_b = cert_common::oid::Oid::from_const(cid);
-                        let alg = if alg_b == *cert_common::oid::OID_PKCS1_SHA256_RSA_ENCRYPTION {
-                            HttpsSigningMethod::RsaSha256
-                        } else if alg_b == *cert_common::oid::OID_ECDSA_P384_SHA384_SIGNING {
-                            HttpsSigningMethod::EcdsaSha384
-                        } else {
-                            panic!("Unknown signing algorithm : {:?}", alg_b);
-                        };
-                        (alg, None)
-                    }
-                };
-                //TODO dynamically pick the correct certificate type here
-                let hcert = HttpsCertificate {
-                    algorithm: alg,
-                    cert,
-                    keypair: kp,
-                    attributes: Vec::new(),
-                };
-                let cert = CaCertificate {
-                    medium: self.clone(),
-                    data: CertificateData::Https(hcert),
-                    name: name.to_owned(),
-                    serial: serial2,
-                };
-                Ok(cert)
-            }
+                        panic!("Unknown signing algorithm : {:?}", alg_b);
+                    };
+                    (alg, None)
+                }
+            };
+            //TODO dynamically pick the correct certificate type here
+            let hcert = HttpsCertificate {
+                algorithm: alg,
+                cert,
+                keypair: kp,
+                attributes: Vec::new(),
+            };
+            let cert = CaCertificate {
+                medium: self.clone(),
+                data: CertificateData::Https(hcert),
+                name: name.to_owned(),
+                serial: serial2,
+            };
+            Ok(cert)
         }
     }
 
@@ -1654,41 +2064,30 @@ impl CaCertificateStorage {
         label: &str,
     ) -> Result<ProtectedPkcs12, CertificateLoadingError> {
         service::log::debug!("Attempting to load {} from storage p12", label);
-        match self {
-            CaCertificateStorage::Nowhere => {
-                service::log::debug!("Tried to load {} p12 certificate from nowhere", label);
-                Err(CertificateLoadingError::DoesNotExist(label.to_string()))
-            }
-            CaCertificateStorage::Sqlite(p) => {
-                let label = label.to_owned();
-                let label2 = label.to_owned();
-                let id: i64 = p
-                    .conn(move |conn| {
-                        conn.query_row(
-                            &format!("SELECT id FROM hsm_labels WHERE label='{}'", label),
-                            [],
-                            |r| Ok(r.get(0).unwrap()),
-                        )
-                    })
-                    .await
-                    .map_err(|e| {
-                        service::log::debug!("Cannot load cert {} - {:?}", label2, e);
-                        CertificateLoadingError::DoesNotExist(label2.clone())
-                    })?;
-                let cert: Result<Vec<u8>, async_sqlite::Error> = p
-                    .conn(move |conn| {
-                        conn.query_row("SELECT der FROM p12 WHERE id=?1", [id], |r| r.get(0))
-                    })
-                    .await;
-                let p12 = cert_common::pkcs12::ProtectedPkcs12 {
-                    contents: cert.map_err(|_e| {
-                        service::log::debug!("Failed to parse open pkcs12 of {}", label2);
-                        CertificateLoadingError::DoesNotExist(label2)
-                    })?,
-                    id,
-                };
-                Ok(p12)
-            }
+        {
+            let label = label.to_owned();
+            let label2 = label.to_owned();
+            let id: i64 = self
+                .query_scalar(
+                    "SELECT id FROM hsm_labels WHERE label=?",
+                    &[DbValue::Text(label.clone())],
+                )
+                .await
+                .map_err(|e| {
+                    service::log::debug!("Cannot load cert {} - {:?}", label2, e);
+                    CertificateLoadingError::DoesNotExist(label2.clone())
+                })?;
+            let cert: Result<Vec<u8>, DbError> = self
+                .query_scalar("SELECT der FROM p12 WHERE id=?", &[DbValue::int(id)])
+                .await;
+            let p12 = cert_common::pkcs12::ProtectedPkcs12 {
+                contents: cert.map_err(|_e| {
+                    service::log::debug!("Failed to parse open pkcs12 of {}", label2);
+                    CertificateLoadingError::DoesNotExist(label2)
+                })?,
+                id,
+            };
+            Ok(p12)
         }
     }
 }
@@ -4100,7 +4499,8 @@ impl Ca {
                         &format!("SELECT date, reason FROM revoked WHERE id='{}'", id),
                         [],
                         |r| {
-                            let dbentry = DbEntry::new(r);
+                            let dbrow = DbRow::from_rusqlite(r)?;
+                            let dbentry = DbEntry::new(&dbrow);
                             let revoke_data = RevokeData::try_from(dbentry);
                             revoke_data
                         },
@@ -4141,53 +4541,42 @@ impl Ca {
         groupname: String,
     ) {
         if let MaybeError::Ok((userid, _cert)) = self.get_cert_id_with_serial(serial).await {
-            match &self.medium {
-                CaCertificateStorage::Nowhere => {}
-                CaCertificateStorage::Sqlite(p) => {
-                    p.conn(move |conn| {
-                        let mut stmt = conn.prepare("DELETE FROM group_membership WHERE userid=?1 AND appletid=?2 AND groupname=?3").expect("Failed to build statement");
-                        stmt.execute([
-                            userid.to_sql().unwrap(),
-                            appletid.to_sql().unwrap(),
-                            groupname.to_sql().unwrap(),
-                        ]).expect("Failed to remove group membership");
-                        Ok(())
-                    }).await.expect("Failed to remove group membership");
-                }
-            }
+            self.medium
+                .execute(
+                    "DELETE FROM group_membership WHERE userid=? AND appletid=? AND groupname=?",
+                    &[
+                        DbValue::int(userid),
+                        DbValue::int(appletid),
+                        DbValue::Text(groupname),
+                    ],
+                )
+                .await
+                .expect("Failed to remove group membership");
         }
+    }
+
+    /// Run a statement that counts rows.
+    ///
+    /// A ca stored nowhere has nothing to count.
+    async fn count(&self, sql: &str) -> i64 {
+        if matches!(self.medium, CaCertificateStorage::Nowhere) {
+            return 0;
+        }
+        self.medium
+            .query_scalar::<i64>(sql, &[])
+            .await
+            .expect("Failed")
     }
 
     /// Get the number of non-revoked certificates
     pub async fn count_nonrevoked_certs(&self) -> i64 {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => 0,
-            CaCertificateStorage::Sqlite(p) => {
-                let val = p.conn(move |conn| {
-                        conn.query_row("SELECT COUNT(*) from certs LEFT JOIN revoked on certs.id=revoked.id WHERE revoked.reason IS NULL", 
-                        [],
-                        |r| r.get(0)
-                    )
-                    }).await.expect("Failed");
-                val
-            }
-        }
+        self.count("SELECT COUNT(*) from certs LEFT JOIN revoked on certs.id=revoked.id WHERE revoked.reason IS NULL")
+            .await
     }
 
     /// Get the number of pending csr
     pub async fn count_pending_csr(&self) -> i64 {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => 0,
-            CaCertificateStorage::Sqlite(p) => {
-                let val = p
-                    .conn(move |conn| {
-                        conn.query_row("SELECT COUNT(*) from csr WHERE done <> 1", [], |r| r.get(0))
-                    })
-                    .await
-                    .expect("Failed");
-                val
-            }
-        }
+        self.count("SELECT COUNT(*) from csr WHERE done <> 1").await
     }
 
     /// Returns the count of active and expiring soon certificates
@@ -4239,72 +4628,24 @@ impl Ca {
 
     /// Get the number of rejected csr
     pub async fn count_rejected_csr(&self) -> i64 {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => 0,
-            CaCertificateStorage::Sqlite(p) => {
-                let val = p
-                    .conn(move |conn| {
-                        conn.query_row(
-                            "SELECT COUNT(*) from csr WHERE done = 1 AND rejection IS NOT NULL",
-                            [],
-                            |r| r.get(0),
-                        )
-                    })
-                    .await
-                    .expect("Failed");
-                val
-            }
-        }
+        self.count("SELECT COUNT(*) from csr WHERE done = 1 AND rejection IS NOT NULL")
+            .await
     }
 
     /// Get the number of csr
     pub async fn count_all_csr(&self) -> i64 {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => 0,
-            CaCertificateStorage::Sqlite(p) => {
-                let val = p
-                    .conn(move |conn| conn.query_row("SELECT COUNT(*) from csr", [], |r| r.get(0)))
-                    .await
-                    .expect("Failed");
-                val
-            }
-        }
+        self.count("SELECT COUNT(*) from csr").await
     }
 
     /// Get the number of rejected csr
     pub async fn count_approved_csr(&self) -> i64 {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => 0,
-            CaCertificateStorage::Sqlite(p) => {
-                let val = p
-                    .conn(move |conn| {
-                        conn.query_row(
-                            "SELECT COUNT(*) from csr WHERE done = 1 AND rejection IS NULL",
-                            [],
-                            |r| r.get(0),
-                        )
-                    })
-                    .await
-                    .expect("Failed");
-                val
-            }
-        }
+        self.count("SELECT COUNT(*) from csr WHERE done = 1 AND rejection IS NULL")
+            .await
     }
 
     /// Get the number of issued certificates
     pub async fn count_issued_certs(&self) -> i64 {
-        match &self.medium {
-            CaCertificateStorage::Nowhere => 0,
-            CaCertificateStorage::Sqlite(p) => {
-                let val = p
-                    .conn(move |conn| {
-                        conn.query_row("SELECT COUNT(*) from certs", [], |r| r.get(0))
-                    })
-                    .await
-                    .expect("Failed");
-                val
-            }
-        }
+        self.count("SELECT COUNT(*) from certs").await
     }
 
     /// Add the specified user to the specified applet group
@@ -4315,20 +4656,17 @@ impl Ca {
         groupname: String,
     ) {
         if let MaybeError::Ok((userid, _cert)) = self.get_cert_id_with_serial(serial).await {
-            match &self.medium {
-                CaCertificateStorage::Nowhere => {}
-                CaCertificateStorage::Sqlite(p) => {
-                    p.conn(move |conn| {
-                        let mut stmt = conn.prepare("INSERT INTO group_membership (userid, appletid, groupname) VALUES (?1, ?2, ?3)").expect("Failed to build statement");
-                        stmt.execute([
-                            userid.to_sql().unwrap(),
-                            appletid.to_sql().unwrap(),
-                            groupname.to_sql().unwrap(),
-                        ]).expect("Failed to insert group membership");
-                        Ok(())
-                    }).await.expect("Failed to insert group membership");
-                }
-            }
+            self.medium
+                .execute(
+                    "INSERT INTO group_membership (userid, appletid, groupname) VALUES (?, ?, ?)",
+                    &[
+                        DbValue::int(userid),
+                        DbValue::int(appletid),
+                        DbValue::Text(groupname),
+                    ],
+                )
+                .await
+                .expect("Failed to insert group membership");
         }
     }
 
@@ -4367,7 +4705,8 @@ impl Ca {
                         &format!("SELECT date, reason FROM revoked INNER JOIN serials ON certs.id = serials.id WHERE serial=x'{}'", s_str),
                         [],
                         |r| {
-                            let dbentry = DbEntry::new(r);
+                            let dbrow = DbRow::from_rusqlite(r)?;
+                            let dbentry = DbEntry::new(&dbrow);
                             let revoke_data = RevokeData::try_from(dbentry);
                             revoke_data
                         }
@@ -4701,39 +5040,21 @@ impl Ca {
         applet_id: i64,
         user_id: i64,
     ) -> Vec<String> {
-        let mut r = Vec::new();
-        match &self.medium {
-            CaCertificateStorage::Nowhere => {}
-            CaCertificateStorage::Sqlite(p) => {
-                let groups = p
-                    .conn(move |conn| {
-                        let mut stmt = conn.prepare("SELECT groupname FROM group_membership WHERE userid=?1 AND appletid=?2")?;
-                        let groups = stmt.query_map(
-                            [&user_id, &applet_id],
-                            |r| {
-                                let dbentry = DbEntry::new(r);
-                                let a: String = dbentry.try_into().unwrap();
-                                Ok(a)
-                            },
-                        )?;
-                        let mut g = Vec::new();
-                        for group in groups {
-                            if let Ok(s) = group {
-                                g.push(s);
-                            }
-                        }
-                        Ok(g)
-                    })
-                    .await;
-                if let Ok(groups) = groups {
-                    for group in groups {
-                        r.push(group);
-                    }
-                }
-            }
-        }
-
-        r
+        let groups = self
+            .medium
+            .query(
+                "SELECT groupname FROM group_membership WHERE userid=? AND appletid=?",
+                &[DbValue::int(user_id), DbValue::int(applet_id)],
+            )
+            .await
+            .unwrap_or_default();
+        groups
+            .iter()
+            .map(|row| {
+                let dbentry = DbEntry::new(row);
+                dbentry.try_into().unwrap()
+            })
+            .collect()
     }
 
     /// Determines if the certificate id is admin for the specified applet
@@ -4913,7 +5234,8 @@ impl Ca {
                         let mut index = 0;
                         while let Ok(Some(r)) = rows.next() {
                             let serial = r.get(8).unwrap();
-                            let dbentry = DbEntry::new(r);
+                            let dbrow = DbRow::from_rusqlite(r)?;
+                            let dbentry = DbEntry::new(&dbrow);
                             let csr : CsrRequest = dbentry.into();
                             s.send((index, csr, serial)).unwrap();
                             index += 1;
@@ -4948,7 +5270,8 @@ impl Ca {
                         let mut index = 0;
                         while let Ok(Some(r)) = rows.next() {
                             let id = r.get(0).unwrap();
-                            let dbentry = DbEntry::new(r);
+                            let dbrow = DbRow::from_rusqlite(r)?;
+                            let dbentry = DbEntry::new(&dbrow);
                             let csr = dbentry.into();
                             s.send((index, csr, id)).unwrap();
                             index += 1;
@@ -5036,7 +5359,8 @@ impl Ca {
                                 &query,
                                 [],
                                 |r| {
-                                    let dbentry = DbEntry::new(r);
+                                    let dbrow = DbRow::from_rusqlite(r)?;
+                                    let dbentry = DbEntry::new(&dbrow);
                                     let a: CsrRejection = dbentry.try_into()?;
                                     Ok(a)
                                 },
@@ -5167,7 +5491,8 @@ impl Ca {
                     .conn(move |conn| {
                         let mut stmt = conn.prepare("SELECT * FROM csr INNER JOIN serials ON csr.id = serials.id WHERE serials.serial=?1")?;
                         stmt.query_row([sn.to_sql().unwrap()], |r| {
-                            let dbentry = DbEntry::new(r);
+                            let dbrow = DbRow::from_rusqlite(r)?;
+                            let dbentry = DbEntry::new(&dbrow);
                             let csr = dbentry.into();
                             Ok(csr)
                         })
@@ -5193,7 +5518,8 @@ impl Ca {
                     .conn(move |conn| {
                         let mut stmt = conn.prepare("SELECT sshr.*, serials.serial FROM sshr LEFT JOIN serials on sshr.id=serials.id WHERE serials.serial=?1")?;
                         stmt.query_row([&serial], |r| {
-                            let dbentry = DbEntry::new(r);
+                            let dbrow = DbRow::from_rusqlite(r)?;
+                            let dbentry = DbEntry::new(&dbrow);
                             let csr = dbentry.into();
                             Ok(csr)
                         })
@@ -6014,20 +6340,20 @@ impl SshRejection {
 /// The database form of an entry
 pub struct DbEntry<'a> {
     /// The row contents
-    pub row_data: &'a async_sqlite::rusqlite::Row<'a>,
+    pub row_data: &'a DbRow,
 }
 
 impl<'a> DbEntry<'a> {
     #[allow(dead_code)]
-    /// Construct a new Self from a sqlite row
-    pub fn new(row: &'a async_sqlite::rusqlite::Row<'a>) -> Self {
+    /// Construct a new Self from a row returned by any backend
+    pub fn new(row: &'a DbRow) -> Self {
         Self { row_data: row }
     }
 }
 
 impl<'a> From<DbEntry<'a>> for String {
     fn from(val: DbEntry<'a>) -> Self {
-        val.row_data.get::<usize, String>(0).unwrap()
+        val.row_data.get::<String>(0).unwrap()
     }
 }
 
@@ -6496,10 +6822,9 @@ mod tests {
     #[tokio::test]
     async fn ssh_request_rejections_are_persisted() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut ca =
-            Ca::init_from_config(&ssh_configuration(&dir.path().join("test-db.sqlite")))
-                .await
-                .unwrap();
+        let mut ca = Ca::init_from_config(&ssh_configuration(&dir.path().join("test-db.sqlite")))
+            .await
+            .unwrap();
 
         let serial: Vec<u8> = (1..=20).collect();
         let request = SshRequest {

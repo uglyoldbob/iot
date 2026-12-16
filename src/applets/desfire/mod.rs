@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use async_sqlite::rusqlite::ToSql;
 use rand::RngCore;
 
-use crate::ca::{Ca, CertAttribute, DbEntry};
+use crate::ca::{Ca, CertAttribute, DbEntry, DbRow};
 
 use super::{AppletTable, AppletTableField, FieldType};
 
@@ -136,7 +136,8 @@ impl ApplicationBuilder {
                         "SELECT * FROM {tablename} WHERE application_instance_id=?1"
                     ))?;
                     let rows = stmt.query_map([app_builder_id.to_sql().unwrap()], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: ApplicationBuilderFile = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -763,7 +764,8 @@ impl Ev1 {
                     let mut stmt =
                         conn.prepare(&format!("SELECT * FROM {app_table2} WHERE name=?1 LIMIT 1"))?;
                     let data = stmt.query_row([appname], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: CardApplication = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -794,7 +796,8 @@ impl Ev1 {
                         crate::utility::encode_hex(&aid)
                     );
                     conn.query_row(&query, [], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: CardApplication = dbentry.try_into()?;
                         Ok(t)
                     })
@@ -820,7 +823,8 @@ impl Ev1 {
                     let mut stmt =
                         conn.prepare(&format!("SELECT * FROM {app_table2} WHERE name=?1 LIMIT 1"))?;
                     let data = stmt.query_row([appname], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: CardKey = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -846,7 +850,8 @@ impl Ev1 {
                 p.conn(move |conn| {
                     let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
                     let rows = stmt.query_map([], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: CardApplication = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -880,7 +885,8 @@ impl Ev1 {
                     let mut stmt =
                         conn.prepare(&format!("SELECT * FROM {app_table2} WHERE id=?1 LIMIT 1"))?;
                     let data = stmt.query_row([id], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: FileTemplateEntry = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -906,7 +912,8 @@ impl Ev1 {
                 p.conn(move |conn| {
                     let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
                     let rows = stmt.query_map([], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: FileTemplateEntry = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -938,7 +945,8 @@ impl Ev1 {
                 p.conn(move |conn| {
                     let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
                     let rows = stmt.query_map([], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: CardKey = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -2059,7 +2067,8 @@ impl Ev1 {
                     let mut stmt =
                         conn.prepare(&format!("SELECT * FROM {app_table2} WHERE id=?1 LIMIT 1"))?;
                     let data = stmt.query_row([id], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: ApplicationBuilder = dbentry.try_into()?;
                         Ok(t)
                     })?;
@@ -2085,7 +2094,8 @@ impl Ev1 {
                 p.conn(move |conn| {
                     let mut stmt = conn.prepare(&format!("SELECT * FROM {app_table2}"))?;
                     let rows = stmt.query_map([], |row| {
-                        let dbentry = DbEntry::new(row);
+                        let dbrow = DbRow::from_rusqlite(row)?;
+                        let dbentry = DbEntry::new(&dbrow);
                         let t: ApplicationBuilder = dbentry.try_into()?;
                         Ok(t)
                     })?;
