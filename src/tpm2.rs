@@ -11,7 +11,7 @@ use tss_esapi::structures::{Auth, CreatePrimaryKeyResult, Private, Public, Sensi
 ///
 /// This is primarily there so that the tpm2 integration tests can be run against a
 /// software simulator (swtpm) instead of requiring real hardware. The value uses the
-/// same syntax as `TPM2TOOLS_TCTI`, for example `swtpm:host=127.0.0.1,port=2321`.
+/// same syntax as `TPM2TOOLS_TCTI`, for example `swtpm:host=localhost,port=2321`.
 pub const TCTI_ENV_VAR: &str = "RUST_IOT_TPM2_TCTI";
 
 /// The number of pbkdf2 iterations used to stretch the operator supplied master
@@ -57,6 +57,17 @@ impl From<tss_esapi::Error> for Error {
     }
 }
 
+/// The current on disk format version of encrypted configuration data.
+///
+/// Version 0 wrote a bare [`AeadEncryptedData`] with no associated data. Version 1 adds
+/// the [`MAGIC_V1`] prefix and binds the name of the file the data is stored in into the
+/// AEAD, so a ciphertext cannot be moved between configuration files of the same host or
+/// rolled back to an older capture without detection.
+pub const FORMAT_VERSION: u8 = 1;
+
+/// The marker introducing version 1 of the encrypted configuration format.
+const MAGIC_V1: &[u8; 4] = b"RTC1";
+
 /// Represents aead encrypted data
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct AeadEncryptedData {
@@ -66,6 +77,23 @@ struct AeadEncryptedData {
     nonce: [u8; 12],
     /// Encrypted data
     data: Vec<u8>,
+}
+
+/// The associated data used to bind ciphertext to the file it belongs to.
+fn associated_data(file_name: &str) -> Vec<u8> {
+    let mut aad = MAGIC_V1.to_vec();
+    aad.extend_from_slice(file_name.as_bytes());
+    aad
+}
+
+/// Whether `data` was written by [`encrypt`] rather than being stored in the clear.
+///
+/// Readers that have to accept both formats (a configuration written before the file name
+/// binding existed, or a private key written before keys were encrypted at rest) use this
+/// to tell them apart, so that a corrupt or wrongly keyed file is still an error rather
+/// than a silent fall back to treating ciphertext as plaintext.
+pub fn is_encrypted(data: &[u8]) -> bool {
+    data.starts_with(MAGIC_V1)
 }
 
 /// Retrieve the default path for the tpm2 device node
@@ -95,8 +123,11 @@ pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
 }
 
 #[allow(dead_code)]
-/// Encrypt some data with the specified password.
-pub fn encrypt(data: &[u8], password: &[u8]) -> Vec<u8> {
+/// Encrypt some data with the specified password, binding the result to `file_name`.
+///
+/// `file_name` is not secret, it is only the name of the file the returned bytes will be
+/// written to, and it must be passed back unchanged to [`decrypt`].
+pub fn encrypt(data: &[u8], password: &[u8], file_name: &str) -> Vec<u8> {
     let salt: [u8; 8] = rand::random();
     let mut keydata = [0; 32];
     ring::pbkdf2::derive(
@@ -114,7 +145,7 @@ pub fn encrypt(data: &[u8], password: &[u8]) -> Vec<u8> {
     seal_key
         .seal_in_place_append_tag(
             ring::aead::Nonce::assume_unique_for_key(nonce),
-            Aad::from([]),
+            Aad::from(&associated_data(file_name)),
             &mut in_out,
         )
         .unwrap();
@@ -123,35 +154,50 @@ pub fn encrypt(data: &[u8], password: &[u8]) -> Vec<u8> {
         nonce,
         data: in_out,
     };
-    bincode::serialize(&stuff).unwrap().to_vec()
+    let mut out = MAGIC_V1.to_vec();
+    out.extend_from_slice(&bincode::serialize(&stuff).unwrap());
+    out
 }
 
 #[allow(dead_code)]
 /// Decrypt some encrypted data with the specified password.
 ///
-/// Unlike previous revisions of this function, a wrong password or corrupt data
-/// results in an [`Err`] rather than a panic, as both are attacker controlled
-/// inputs to the configuration loader.
-pub fn decrypt(edata: Vec<u8>, password: &[u8]) -> Result<Vec<u8>, Error> {
-    let edata: AeadEncryptedData =
-        bincode::deserialize(&edata).map_err(|_| Error::MalformedData)?;
+/// `file_name` must be the same value that was passed to [`encrypt`]; data taken from a
+/// different file is rejected. A wrong password or corrupt data results in an [`Err`]
+/// rather than a panic, as both are attacker controlled inputs to the configuration
+/// loader.
+///
+/// Data written by the version 0 format, which had no associated data, is still accepted.
+pub fn decrypt(edata: Vec<u8>, password: &[u8], file_name: &str) -> Result<Vec<u8>, Error> {
+    let (stuff, aad): (AeadEncryptedData, Vec<u8>) = if edata.starts_with(MAGIC_V1) {
+        (
+            bincode::deserialize(&edata[MAGIC_V1.len()..]).map_err(|_| Error::MalformedData)?,
+            associated_data(file_name),
+        )
+    } else {
+        // Version 0: a bare AeadEncryptedData sealed with no associated data.
+        (
+            bincode::deserialize(&edata).map_err(|_| Error::MalformedData)?,
+            Vec::new(),
+        )
+    };
 
     let mut keydata = [0; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
         std::num::NonZeroU32::new(2048).unwrap(),
-        &edata.salt,
+        &stuff.salt,
         password,
         &mut keydata,
     );
     let key = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &keydata)
         .map_err(|_| Error::AuthenticationFailed)?;
     let open_key = ring::aead::LessSafeKey::new(key);
-    let mut in_out = edata.data.clone();
+    let mut in_out = stuff.data.clone();
     open_key
         .open_in_place(
-            ring::aead::Nonce::assume_unique_for_key(edata.nonce),
-            Aad::from([]),
+            ring::aead::Nonce::assume_unique_for_key(stuff.nonce),
+            Aad::from(&aad),
             &mut in_out,
         )
         .map(|d| d.to_vec())

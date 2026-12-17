@@ -3387,12 +3387,17 @@ pub enum PkiConfigurationEnum {
 
 impl PkiConfigurationEnum {
     /// Initialize the hsm
+    ///
+    /// `config_key` is the key the configuration was unlocked with. A software security
+    /// module uses it to encrypt the private keys it stores, so passing `None` leaves any
+    /// key it generates in the clear.
     pub async fn init_hsm(
         &self,
         config_path: &PathBuf,
         name: &str,
         settings: &MainConfiguration,
         admin_csr: Option<&String>,
+        config_key: Option<&Zeroizing<Vec<u8>>>,
     ) -> Result<Arc<crate::hsm2::SecurityModule>, PkiLoadError> {
         use crate::hsm2;
         let security_config = match self {
@@ -3411,8 +3416,8 @@ impl PkiConfigurationEnum {
                 if !n.exists() {
                     let hsm2 = if let Some(hsm_t) = hsm2::Hsm::create(
                         hsm_path_override.as_ref().map(|a| a.to_path_buf()),
-                        Zeroizing::new(hsm_pin.clone()),
-                        Zeroizing::new(hsm_pin2.clone()),
+                        hsm_pin.zeroized_clone(),
+                        hsm_pin2.zeroized_clone(),
                     ) {
                         hsm_t
                     } else {
@@ -3441,7 +3446,7 @@ impl PkiConfigurationEnum {
                     let hsm2 = if let Some(hsm_t) = hsm2::Hsm::open(
                         hsm_slot.unwrap_or(0),
                         hsm_path_override.as_ref().map(|a| a.to_path_buf()),
-                        Zeroizing::new(hsm_pin2.clone()),
+                        hsm_pin2.zeroized_clone(),
                     ) {
                         hsm_t
                     } else {
@@ -3454,7 +3459,21 @@ impl PkiConfigurationEnum {
             }
             SecurityModuleConfiguration::Software(p) => {
                 let n = config_path.join(format!("{}-initialized", name));
-                let ssm = Arc::new(hsm2::SecurityModule::Software(Ssm { path: p.clone() }));
+                // Private keys are encrypted with the key that already protects the
+                // configuration, so a stolen ssm directory is worth no more than a stolen
+                // configuration file, and in a tpm2 deployment neither secret exists on
+                // disk to be stolen in the first place.
+                let ssm = match config_key {
+                    Some(key) => Ssm::with_key(p.clone(), key.clone()),
+                    None => {
+                        service::log::warn!(
+                            "No configuration key available, the software security module \
+                             will store private keys in the clear"
+                        );
+                        Ssm::new(p.clone())
+                    }
+                };
+                let ssm = Arc::new(hsm2::SecurityModule::Software(ssm));
                 service::log::info!("Checking for {} existing", n.display());
                 service::log::info!("Checking for {} existing", p.display());
                 if !p.exists() {

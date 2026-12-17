@@ -14,7 +14,7 @@
 //! The password based tests always run, the hardware tests are conditional on the
 //! "tpm2" feature. To exercise the hardware paths without hardware, point
 //! [`tpm2::TCTI_ENV_VAR`] at a simulator, for example
-//! `RUST_IOT_TPM2_TCTI=swtpm:host=127.0.0.1,port=2321`.
+//! `RUST_IOT_TPM2_TCTI=swtpm:host=localhost,port=2321`.
 
 #[path = "../src/tpm2.rs"]
 mod tpm2;
@@ -104,8 +104,8 @@ async fn non_tpm2() {
     let data = random_data();
     let pw = utility::generate_password(32);
 
-    let a = tpm2::encrypt(&data, pw.as_bytes());
-    let plain = tpm2::decrypt(a, pw.as_bytes()).expect("Failed to decrypt");
+    let a = tpm2::encrypt(&data, pw.as_bytes(), "test-config.toml");
+    let plain = tpm2::decrypt(a, pw.as_bytes(), "test-config.toml").expect("Failed to decrypt");
     assert_eq!(plain, data);
 }
 
@@ -118,8 +118,8 @@ async fn non_tpm2_not_deterministic() {
     let data = random_data();
     let pw = utility::generate_password(32);
 
-    let a = tpm2::encrypt(&data, pw.as_bytes());
-    let b = tpm2::encrypt(&data, pw.as_bytes());
+    let a = tpm2::encrypt(&data, pw.as_bytes(), "test-config.toml");
+    let b = tpm2::encrypt(&data, pw.as_bytes(), "test-config.toml");
     assert_ne!(a, b);
 }
 
@@ -133,16 +133,16 @@ async fn non_tpm2_wrong_password() {
     let pw = utility::generate_password(32);
     let other = utility::generate_password(32);
 
-    let a = tpm2::encrypt(&data, pw.as_bytes());
-    assert!(tpm2::decrypt(a, other.as_bytes()).is_err());
+    let a = tpm2::encrypt(&data, pw.as_bytes(), "test-config.toml");
+    assert!(tpm2::decrypt(a, other.as_bytes(), "test-config.toml").is_err());
 }
 
 /// Test that malformed data is reported rather than causing a panic
 #[tokio::test]
 async fn non_tpm2_malformed() {
     let pw = utility::generate_password(32);
-    assert!(tpm2::decrypt(vec![1, 2, 3], pw.as_bytes()).is_err());
-    assert!(tpm2::decrypt(Vec::new(), pw.as_bytes()).is_err());
+    assert!(tpm2::decrypt(vec![1, 2, 3], pw.as_bytes(), "test-config.toml").is_err());
+    assert!(tpm2::decrypt(Vec::new(), pw.as_bytes(), "test-config.toml").is_err());
 }
 
 /// Test that tampering with a valid ciphertext is detected
@@ -151,11 +151,111 @@ async fn non_tpm2_tampering() {
     let data = random_data();
     let pw = utility::generate_password(32);
 
-    let mut a = tpm2::encrypt(&data, pw.as_bytes());
+    let mut a = tpm2::encrypt(&data, pw.as_bytes(), "test-config.toml");
     // Flip a bit in the encrypted payload, which is at the end of the structure.
     let i = a.len() - 1;
     a[i] ^= 0x40;
-    assert!(tpm2::decrypt(a, pw.as_bytes()).is_err());
+    assert!(tpm2::decrypt(a, pw.as_bytes(), "test-config.toml").is_err());
+}
+
+/// Test that a ciphertext is bound to the name of the file it was produced for
+///
+/// This is the property that stops an attacker who can write to the configuration
+/// directory from swapping one configuration file for another (for example replacing a
+/// hardened config with an older, weaker one captured from the same host), which would
+/// otherwise decrypt happily under the same password.
+#[tokio::test]
+async fn non_tpm2_file_name_binding() {
+    let data = random_data();
+    let pw = utility::generate_password(32);
+
+    let a = tpm2::encrypt(&data, pw.as_bytes(), "a-config.toml");
+
+    // The same file name works, and gives the original data back.
+    assert_eq!(
+        tpm2::decrypt(a.clone(), pw.as_bytes(), "a-config.toml").expect("Failed to decrypt"),
+        data
+    );
+
+    // Any other file name must be rejected, even with the right password.
+    assert!(tpm2::decrypt(a.clone(), pw.as_bytes(), "b-config.toml").is_err());
+    assert!(tpm2::decrypt(a.clone(), pw.as_bytes(), "").is_err());
+    assert!(tpm2::decrypt(a, pw.as_bytes(), "A-config.toml").is_err());
+}
+
+/// Mirror of the private `AeadEncryptedData` in `tpm2.rs`.
+///
+/// `bincode` serializes structs as their fields in declaration order, so this produces
+/// byte identical output to the real type, which lets the test write out a version 0
+/// file without making the internal format type public.
+#[derive(serde::Serialize)]
+struct LegacyAeadEncryptedData {
+    salt: [u8; 8],
+    nonce: [u8; 12],
+    data: Vec<u8>,
+}
+
+/// Test that the version 1 envelope is self identifying
+#[tokio::test]
+async fn non_tpm2_format_version() {
+    let data = random_data();
+    let pw = utility::generate_password(32);
+
+    let a = tpm2::encrypt(&data, pw.as_bytes(), "test-config.toml");
+    assert_eq!(tpm2::FORMAT_VERSION, 1);
+    assert!(a.starts_with(b"RTC1"));
+}
+
+/// Test that files written by the previous version of the format (no magic prefix and no
+/// associated data) still load, so that an existing deployment can be upgraded in place.
+///
+/// The bytes below are produced exactly the way the old format was: PBKDF2 over the
+/// password with a fresh salt, sealing a [`bincode`] encoded payload with an empty AAD.
+#[tokio::test]
+async fn non_tpm2_legacy_format() {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+
+    let data = random_data();
+    let pw = utility::generate_password(32);
+
+    let salt: [u8; 8] = rand::random();
+    let nonce: [u8; 12] = rand::random();
+
+    let mut keydata = [0; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(2048).unwrap(),
+        &salt,
+        pw.as_bytes(),
+        &mut keydata,
+    );
+
+    let key = UnboundKey::new(&CHACHA20_POLY1305, &keydata).expect("Failed to build key");
+    let sealing = LessSafeKey::new(key);
+
+    let mut in_out = data.clone();
+    sealing
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&[] as &[u8]),
+            &mut in_out,
+        )
+        .expect("Failed to seal legacy data");
+
+    let legacy = bincode::serialize(&LegacyAeadEncryptedData {
+        salt,
+        nonce,
+        data: in_out,
+    })
+    .expect("Failed to serialize legacy data");
+
+    // Legacy bytes must be readable without a file name match, from any file name.
+    assert_eq!(
+        tpm2::decrypt(legacy.clone(), pw.as_bytes(), "whatever.toml")
+            .expect("Failed to decrypt legacy data"),
+        data
+    );
+    assert!(tpm2::decrypt(legacy, b"wrong password", "whatever.toml").is_err());
 }
 
 /// Test the password stretching structure round trip
@@ -223,7 +323,7 @@ async fn tpm2() {
         let password_combined = [password.as_bytes(), protected_password.password()].concat();
 
         // Encrypt the test data using the combined password
-        config = tpm2::encrypt(&data, &password_combined);
+        config = tpm2::encrypt(&data, &password_combined, "test-config.toml");
 
         // Extract the protected password data for TPM sealing
         let epdata = protected_password.data();
@@ -255,7 +355,8 @@ async fn tpm2() {
         let password_combined = [password.as_bytes(), protected_password.password()].concat();
 
         // Decrypt and verify data integrity
-        let pconfig = tpm2::decrypt(config.clone(), &password_combined).expect("Failed to decrypt");
+        let pconfig = tpm2::decrypt(config.clone(), &password_combined, "test-config.toml")
+            .expect("Failed to decrypt");
         assert_eq!(pconfig, data);
     }
 
@@ -272,7 +373,8 @@ async fn tpm2() {
         let protected_password =
             tpm2::Password::rebuild(&epdata).expect("Failed to rebuild password");
         let password_combined = [password.as_bytes(), protected_password.password()].concat();
-        let pconfig = tpm2::decrypt(config, &password_combined).expect("Failed to decrypt");
+        let pconfig = tpm2::decrypt(config, &password_combined, "test-config.toml")
+            .expect("Failed to decrypt");
         assert_eq!(pconfig, data);
 
         println!("TPM2 testing passed");

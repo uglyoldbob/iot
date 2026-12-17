@@ -333,10 +333,106 @@ pub struct Hsm {
 }
 
 /// A software security module
-#[derive(Debug)]
 pub struct Ssm {
     /// The path for where to save keypairs
     pub path: std::path::PathBuf,
+    /// The key that private keys are encrypted with at rest.
+    ///
+    /// `None` means this module was created without one and keeps writing private keys in
+    /// the clear, which is what happens in the rare code path that has not unlocked a
+    /// configuration. Keys that were stored in the clear before this existed are still
+    /// read back, so an installation can be upgraded without regenerating its certificate
+    /// authority.
+    key: Option<zeroize::Zeroizing<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for Ssm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ssm")
+            .field("path", &self.path)
+            .field("keys_encrypted", &self.key.is_some())
+            .finish()
+    }
+}
+
+impl Ssm {
+    /// Create a software security module that stores keys under `path` unencrypted.
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self { path, key: None }
+    }
+
+    /// Create a software security module that encrypts the private keys it stores.
+    ///
+    /// `key` should be the key that already protects the configuration, so that the
+    /// private keys on disk are no easier to recover than the configuration is. In a tpm2
+    /// deployment that key never exists on disk at all, it is unsealed from the hardware at
+    /// start up, which makes the stored private keys worthless to anyone who copies the
+    /// directory off a running machine.
+    pub fn with_key(path: std::path::PathBuf, key: zeroize::Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            path,
+            key: Some(key),
+        }
+    }
+
+    /// Store a private key under `name`.
+    ///
+    /// The key is never overwritten, and it is created private to the user, because a
+    /// certificate authority private key that any local account can read is as good as
+    /// stolen.
+    fn write_key(&self, name: &str, der: &[u8]) -> Result<(), std::io::Error> {
+        let data = match &self.key {
+            Some(key) => crate::tpm2::encrypt(der, key, name),
+            None => der.to_vec(),
+        };
+        let path = self.path.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).map_err(|e| {
+            service::log::error!("ERROR making file {}: {}", path.display(), e);
+            e
+        })?;
+        f.write_all(&data)
+    }
+
+    /// Recover the private key stored under `name`.
+    ///
+    /// A file written in the clear by an older version is accepted, because the private key
+    /// itself is self identifying DER. Anything that looks like an encrypted envelope is
+    /// only ever handed back once it authenticates, so a wrong key or tampered file is an
+    /// error rather than a bogus key.
+    fn read_key(&self, name: &str) -> Result<Vec<u8>, std::io::Error> {
+        let path = self.path.join(name);
+        let contents = std::fs::read(&path)?;
+        if !crate::tpm2::is_encrypted(&contents) {
+            return Ok(contents);
+        }
+        match &self.key {
+            Some(key) => crate::tpm2::decrypt(contents, key, name).map_err(|e| {
+                service::log::error!(
+                    "Failed to decrypt the private key in {}: {e}",
+                    path.display()
+                );
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+            }),
+            None => {
+                service::log::error!(
+                    "{} holds an encrypted private key, but no key was available to decrypt \
+                     it with",
+                    path.display()
+                );
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "No key available to decrypt the stored private key",
+                ))
+            }
+        }
+    }
 }
 
 impl KeyPairTrait for SsmRsaSha256Keypair {
@@ -370,13 +466,7 @@ impl SecurityModuleTrait for Ssm {
                     .to_pkcs1_der()
                     .map_err(|e| service::log::error!("ERROR making secret document: {}", e))
                     .ok()?;
-                let newpath = self.path.join(name);
-                let mut f = std::fs::File::create(&newpath)
-                    .map_err(|e| {
-                        service::log::error!("ERROR making file {}: {}", newpath.display(), e)
-                    })
-                    .ok()?;
-                f.write_all(kpd.as_bytes()).ok()?;
+                self.write_key(name, kpd.as_bytes()).ok()?;
                 let pubkey = rsa::RsaPublicKey::from(kp.clone());
                 let pubbytes = rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&pubkey)
                     .expect("Failed to build public key bytes");
@@ -402,9 +492,7 @@ impl SecurityModuleTrait for Ssm {
                 )
                 .ok()?;
                 let cert = doc.as_ref().to_vec();
-                let newpath = self.path.join(name);
-                let mut f = std::fs::File::create(newpath).ok()?;
-                f.write_all(&cert).ok()?;
+                self.write_key(name, &cert).ok()?;
                 let k = SsmEcdsaSha384Keypair {
                     cert,
                     pubkey: ring::signature::KeyPair::public_key(&keypair)
@@ -421,10 +509,7 @@ impl SecurityModuleTrait for Ssm {
 
     fn load_with_label(&self, label: &str) -> Option<KeyPair> {
         let rand = ring::rand::SystemRandom::new();
-        let newpath = self.path.join(label);
-        let mut f = std::fs::File::open(newpath).ok()?;
-        let mut contents = Vec::new();
-        f.read_to_end(&mut contents).ok()?;
+        let contents = self.read_key(label).ok()?;
         if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(
             &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
             &contents,

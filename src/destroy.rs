@@ -88,7 +88,7 @@ async fn main() {
 
     // Loading the configuration already handles both the tpm2 sealed key and the
     // plaintext credentials file, including refusing to silently downgrade.
-    let mut password_combined: Option<Vec<u8>> = None;
+    let mut password_combined: Option<zeroize::Zeroizing<Vec<u8>>> = None;
     let settings = MainConfiguration::load(
         config_path.clone(),
         &name,

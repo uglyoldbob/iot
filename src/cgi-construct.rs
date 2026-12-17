@@ -20,7 +20,9 @@ use crate::ca::{
     ProxyConfig,
 };
 use cert_common::{CertificateSigningMethod, HttpsSigningMethod, SshSigningMethod};
-pub use main_config::{DatabaseSettings, MainConfiguration, SecurityModuleConfiguration};
+pub use main_config::{
+    DatabaseSettings, MainConfiguration, SecretString, SecurityModuleConfiguration,
+};
 
 use std::{collections::HashMap, str::FromStr};
 
@@ -345,8 +347,8 @@ async fn main() {
                             } else {
                                 None
                             },
-                            hsm_pin: hsm_pin.clone(),
-                            hsm_pin2: hsm_pin2.clone(),
+                            hsm_pin: SecretString::new(hsm_pin.clone()),
+                            hsm_pin2: SecretString::new(hsm_pin2.clone()),
                             hsm_slot,
                         };
                         config.security_module = h;
@@ -1207,8 +1209,11 @@ async fn main() {
 
                         let password_combined = protected_password.password();
 
-                        let econfig: Vec<u8> =
-                            tpm2::encrypt(config_data.as_bytes(), password_combined);
+                        let econfig: Vec<u8> = tpm2::encrypt(
+                            config_data.as_bytes(),
+                            password_combined,
+                            &main_config::config_file_name("default"),
+                        );
 
                         let epdata = protected_password.data();
                         // A cgi cannot prompt, so a master secret can only come from the

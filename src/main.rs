@@ -184,12 +184,12 @@ async fn smain() {
     router.register("/", main_redirect);
 
     let mut settings_con = Vec::new();
-    let pb = config_path.join(format!("{}-config.toml", name));
+    let pb = config_path.join(main_config::config_file_name(&name));
     service::log::debug!("Opening {}", pb.display());
     let mut f = tokio::fs::File::open(pb).await.unwrap();
     f.read_to_end(&mut settings_con).await.unwrap();
 
-    let mut password_combined: Option<Vec<u8>> = None;
+    let mut password_combined: Option<zeroize::Zeroizing<Vec<u8>>> = None;
     let settings: MainConfiguration = MainConfiguration::load(
         config_path.clone(),
         &name,
@@ -204,7 +204,13 @@ async fn smain() {
 
     let hsm: Arc<hsm2::SecurityModule> = settings
         .pki
-        .init_hsm(&config_path, &name, &settings, admin_csr.as_ref())
+        .init_hsm(
+            &config_path,
+            &name,
+            &settings,
+            admin_csr.as_ref(),
+            password_combined.as_ref(),
+        )
         .await
         .unwrap();
 
@@ -237,10 +243,11 @@ async fn smain() {
                 service::log::debug!("Opening extra config {}", pb.display());
                 f.read_to_end(&mut contents).await.unwrap();
                 let ec = main_config::do_tpm2_decryption(
-                    password_combined.as_ref(),
+                    &mut password_combined,
                     contents,
                     &config_path,
                     &name,
+                    &main_config::config_aad_name(&pb),
                 )
                 .await;
                 extra_configs.push(ec);

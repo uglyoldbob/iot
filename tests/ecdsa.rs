@@ -326,3 +326,161 @@ library.reset_on_fork = false
     va.unwrap();
     vb.unwrap();
 }
+
+/// The key used by the tests below as the configuration key of a software security module.
+fn test_config_key() -> zeroize::Zeroizing<Vec<u8>> {
+    zeroize::Zeroizing::new(b"the key protecting the configuration".to_vec())
+}
+
+/// Test that a software security module encrypts the private keys it writes
+///
+/// A certificate authority private key stored in the clear can be copied off the disk and
+/// used to mint certificates anywhere, so the file on disk must not contain the key.
+#[test]
+fn ssm_stores_private_keys_encrypted() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ssm = hsm2::Ssm::with_key(dir.path().to_path_buf(), test_config_key());
+
+    let kp = ssm
+        .generate_https_keypair(
+            "encrypted-key",
+            cert_common::HttpsSigningMethod::EcdsaSha384,
+            384,
+        )
+        .expect("Failed to generate keypair");
+
+    let stored = std::fs::read(dir.path().join("encrypted-key")).unwrap();
+    assert!(
+        tpm2::is_encrypted(&stored),
+        "the private key was written to disk in the clear"
+    );
+
+    // A reload has to produce the same key, which proves the private key round trips.
+    let loaded = ssm
+        .load_with_label("encrypted-key")
+        .expect("Failed to reload the encrypted private key");
+    assert_eq!(kp.public_key(), loaded.public_key());
+
+    // The reloaded key can actually sign with the reloaded private key.
+    let msg = b"data to be signed";
+    let sig = loaded.sign(msg).expect("Failed to sign");
+    assert!(!sig.is_empty());
+}
+
+/// Test that a stored private key is readable only by the owner
+///
+/// The key file used to be created with the process umask, which normally leaves it
+/// world readable.
+#[test]
+#[cfg(unix)]
+fn ssm_stores_private_keys_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let ssm = hsm2::Ssm::with_key(dir.path().to_path_buf(), test_config_key());
+
+    ssm.generate_https_keypair(
+        "permissions-key",
+        cert_common::HttpsSigningMethod::EcdsaSha384,
+        384,
+    )
+    .expect("Failed to generate keypair");
+
+    let mode = std::fs::metadata(dir.path().join("permissions-key"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "key file mode is {mode:#o}");
+}
+
+/// Test that a private key written in the clear by an older version is still usable
+///
+/// An existing installation must be able to upgrade without regenerating its certificate
+/// authority, which would invalidate every certificate it has issued.
+#[test]
+fn ssm_reads_private_keys_written_in_the_clear() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // Generate a key the way the software module used to, with no key to encrypt it with.
+    let unencrypted = hsm2::Ssm::new(dir.path().to_path_buf());
+    let kp = unencrypted
+        .generate_https_keypair(
+            "legacy-key",
+            cert_common::HttpsSigningMethod::EcdsaSha384,
+            384,
+        )
+        .expect("Failed to generate keypair");
+    let stored = std::fs::read(dir.path().join("legacy-key")).unwrap();
+    assert!(
+        !tpm2::is_encrypted(&stored),
+        "a module without a key must not invent an envelope"
+    );
+
+    // The same directory, read by a module that does have a key.
+    let ssm = hsm2::Ssm::with_key(dir.path().to_path_buf(), test_config_key());
+    let loaded = ssm
+        .load_with_label("legacy-key")
+        .expect("Failed to read a key stored in the clear");
+    assert_eq!(kp.public_key(), loaded.public_key());
+}
+
+/// Test that a private key cannot be recovered with the wrong key
+#[test]
+fn ssm_refuses_the_wrong_key() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ssm = hsm2::Ssm::with_key(dir.path().to_path_buf(), test_config_key());
+    ssm.generate_https_keypair(
+        "foreign-key",
+        cert_common::HttpsSigningMethod::EcdsaSha384,
+        384,
+    )
+    .expect("Failed to generate keypair");
+
+    let other = hsm2::Ssm::with_key(
+        dir.path().to_path_buf(),
+        zeroize::Zeroizing::new(b"a different configuration".to_vec()),
+    );
+    assert!(
+        other.load_with_label("foreign-key").is_none(),
+        "a key from another installation must not load"
+    );
+}
+
+/// Test that a private key cannot be moved between labels
+///
+/// The name the key is stored under is bound into the ciphertext, so an attacker who can
+/// write to the key directory cannot substitute one key for another.
+#[test]
+fn ssm_refuses_a_key_under_the_wrong_label() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ssm = hsm2::Ssm::with_key(dir.path().to_path_buf(), test_config_key());
+    ssm.generate_https_keypair(
+        "the-real-label",
+        cert_common::HttpsSigningMethod::EcdsaSha384,
+        384,
+    )
+    .expect("Failed to generate keypair");
+
+    std::fs::copy(
+        dir.path().join("the-real-label"),
+        dir.path().join("an-impostor-label"),
+    )
+    .unwrap();
+
+    assert!(ssm.load_with_label("the-real-label").is_some());
+    assert!(
+        ssm.load_with_label("an-impostor-label").is_none(),
+        "a copied key was accepted under a different label"
+    );
+}
+
+/// Test that the software security module does not print its key material
+#[test]
+fn ssm_debug_does_not_leak() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ssm = hsm2::Ssm::with_key(dir.path().to_path_buf(), test_config_key());
+
+    let debug = format!("{ssm:?}");
+    assert!(!debug.contains("protecting"), "leaked into {debug}");
+    assert!(debug.contains("keys_encrypted"));
+}

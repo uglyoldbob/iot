@@ -326,12 +326,9 @@ async fn main() {
         if config.read_to_end(&mut contents).is_err() {
             return cgi::html_response(500, "Invalid configuration 2");
         }
-        let mut password_combined: Option<Vec<u8>> = None;
+        let mut password_combined: Option<zeroize::Zeroizing<Vec<u8>>> = None;
         let settings =
             MainConfiguration::load("./".into(), "default", contents, &mut password_combined).await;
-        if true {
-            service::log::info!("Config is {:#?}<br />\n", settings);
-        }
 
         let post_data = request.body().clone();
         let post_data = hyper::body::Bytes::from(post_data);
@@ -354,7 +351,13 @@ async fn main() {
         };
         let hsm = match settings
             .pki
-            .init_hsm(&"./".into(), "default", &settings, admin_csr.as_ref())
+            .init_hsm(
+                &"./".into(),
+                "default",
+                &settings,
+                admin_csr.as_ref(),
+                password_combined.as_ref(),
+            )
             .await
         {
             Ok(h) => h,

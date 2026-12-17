@@ -14,16 +14,24 @@ jobs:
 
     runs-on: ubuntu-latest
 
+    # The tpm2 feature probes a tpm2-tss installation (>= 4.1.3, newer than the
+    # runner image provides), so it is built into the target directory below.
+    env:
+      TPM2_TSS_PATH: ${{ github.workspace }}/target/tss-prefix
+      PKG_CONFIG_PATH: ${{ github.workspace }}/target/tss-prefix/lib/pkgconfig
+
     steps:
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y pkgconf libpcsclite-dev softhsm2 libsofthsm2 help2man openjdk-8-jdk maven ant opensc pcscd pcsc-tools libpcsclite-dev
+        sudo apt-get install -y pkgconf libpcsclite-dev softhsm2 libsofthsm2 help2man openjdk-8-jdk maven ant opensc pcscd pcsc-tools libpcsclite-dev libssl-dev libcurl4-openssl-dev
         sudo apt-get install libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libtpms0 libtss2-tcti-libtpms0t64
         sudo apt-get install libcurl4t64 libcurl3t64-gnutls libcurl4-openssl-dev
     - uses: actions/checkout@v4
       with:
         submodules: recursive
+    - name: Build tpm2-tss
+      run: scripts/build-tpm2-tss.sh
     - name: Set up Java 8
       uses: actions/setup-java@v4
       with:
@@ -93,27 +101,35 @@ jobs:
     name: TPM2 tests (swtpm simulator)
     runs-on: ubuntu-latest
 
+    env:
+      TPM2_TSS_PATH: ${{ github.workspace }}/target/tss-prefix
+      PKG_CONFIG_PATH: ${{ github.workspace }}/target/tss-prefix/lib/pkgconfig
+
     steps:
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y pkgconf libpcsclite-dev libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev swtpm libtpms0 libtss2-tcti-swtpm0
+        sudo apt-get install -y pkgconf libpcsclite-dev libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libssl-dev libcurl4-openssl-dev swtpm libtpms0
     - uses: actions/checkout@v4
       with:
         submodules: recursive
+    - name: Build tpm2-tss
+      run: scripts/build-tpm2-tss.sh
     - name: Start the tpm2 simulator
       run: |
         mkdir -p /tmp/swtpm
         swtpm socket \
           --tpm2 \
           --tpmstate dir=/tmp/swtpm \
-          --server type=network,port=2321 \
+          --server type=network,host=localhost,port=2321 \
           --ctrl type=unixio,path=/tmp/swtpm/swtpm.sock \
           --flags not-need-init,startup-clear &
         # Give the simulator a moment to start listening.
         sleep 3
     - name: Run tpm2 tests
       env:
-        RUST_IOT_TPM2_TCTI: swtpm:host=127.0.0.1,port=2321
+        # The simulator is bound to the same name used here, so both resolve it the same
+        # way whatever `localhost` means on the runner.
+        RUST_IOT_TPM2_TCTI: swtpm:host=localhost,port=2321
       run: cargo test --features tpm2 --test tpm2
 

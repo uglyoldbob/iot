@@ -112,7 +112,10 @@ async fn save_extended_config<T: serde::ser::Serialize>(
     options: &Option<crate::ca::OwnerOptions>,
 ) {
     let config_data = toml::to_string(object).unwrap();
-    let edata = tpm2::encrypt(config_data.as_bytes(), config_key);
+    // The file name is bound into the ciphertext, so this configuration cannot be renamed
+    // or swapped with another extended configuration.
+    let file_name = main_config::config_aad_name(new_config);
+    let edata = tpm2::encrypt(config_data.as_bytes(), config_key, &file_name);
     let mut f = utility::create_private_file(new_config)
         .await
         .unwrap_or_else(|e| {
@@ -387,7 +390,11 @@ library.reset_on_fork = false
 
                 config_key = protected_password.password().to_vec();
 
-                econfig = tpm2::encrypt(config_data.as_bytes(), &config_key);
+                econfig = tpm2::encrypt(
+                    config_data.as_bytes(),
+                    &config_key,
+                    &main_config::config_file_name(&name),
+                );
 
                 let epdata = protected_password.data();
                 // Bind the sealed configuration key to an operator supplied master secret

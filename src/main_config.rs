@@ -438,6 +438,129 @@ impl DatabaseSettings {
     }
 }
 
+/// A secret string that is erased from memory when it is no longer needed.
+///
+/// Configuration values such as the hardware security module pins live as long as the
+/// configuration does, which for a service is the lifetime of the process. Held in a plain
+/// `String` they stay readable in memory and in a core dump long after the card has been
+/// opened, and they get printed by `Debug`, which this project does for the whole
+/// configuration while servicing some requests.
+///
+/// This type zeroizes itself on drop, redacts itself in `Debug`, and is prompted for with
+/// echo disabled. The secret can only be borrowed, so looking at it does not make a copy.
+/// When an api needs to own the secret, use [`SecretString::zeroized_clone`] so that the
+/// copy is erased as soon as that api is finished with it.
+#[derive(Clone)]
+pub struct SecretString(zeroize::Zeroizing<String>);
+
+impl SecretString {
+    /// Construct a new secret string.
+    pub fn new(s: String) -> Self {
+        Self(zeroize::Zeroizing::new(s))
+    }
+
+    /// The secret, as a borrow.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Take an owned copy of the secret for an api that zeroizes its arguments.
+    pub fn zeroized_clone(&self) -> zeroize::Zeroizing<String> {
+        // `Zeroizing`'s own `Clone` puts the copy straight into a container that erases
+        // itself, so this never leaves an unguarded copy of the pin behind.
+        self.0.clone()
+    }
+}
+
+impl Default for SecretString {
+    fn default() -> Self {
+        Self::new(String::new())
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl PartialEq for SecretString {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for SecretString {}
+
+// Deliberately redacts the contents, because configuration objects get logged.
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SecretString([redacted {} chars])",
+            self.0.chars().count()
+        )
+    }
+}
+
+impl serde::Serialize for SecretString {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::new(<String as serde::Deserialize>::deserialize(
+            deserializer,
+        )?))
+    }
+}
+
+impl userprompt::Prompting for SecretString {
+    fn prompt(name: Option<&str>, comment: Option<&str>) -> Result<Self, userprompt::Error> {
+        use std::io::Write;
+        if let Some(comment) = comment {
+            println!("{comment}");
+        }
+        if let Some(n) = name {
+            print!("{n}: ");
+            std::io::stdout().flush().unwrap();
+        }
+        // Unlike a plain string, the pin is not echoed to the terminal (or to whatever is
+        // capturing the console) as it is typed.
+        let buffer = rpassword::read_password().map_err(userprompt::Error::InputError)?;
+        Ok(Self::new(buffer))
+    }
+}
+
+impl userprompt::EguiPrompting for SecretString {
+    fn build_gui(
+        &mut self,
+        ui: &mut egui::Ui,
+        name: Option<&str>,
+        comment: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(comment) = comment {
+            ui.label(comment);
+        }
+        if let Some(n) = name {
+            ui.label(n);
+        }
+        let p: &mut String = &mut self.0;
+        let pe = egui::TextEdit::singleline(p).password(true);
+        ui.add(pe);
+        self.check(name)
+    }
+
+    fn check(&self, name: Option<&str>) -> Result<(), String> {
+        if self.0.is_empty() {
+            return Err(format!("{} pin is blank", name.unwrap_or("")));
+        }
+        Ok(())
+    }
+}
+
 /// The server configuration of the application
 #[derive(
     Clone,
@@ -453,9 +576,9 @@ pub enum SecurityModuleConfiguration {
         /// Is there a path override for the location of the hsm library?
         hsm_path_override: Option<std::path::PathBuf>,
         /// The pin for the hardware security module
-        hsm_pin: String,
+        hsm_pin: SecretString,
         /// The user pin for the hardware security module
-        hsm_pin2: String,
+        hsm_pin2: SecretString,
         /// The slot override for the hsm
         hsm_slot: Option<usize>,
     },
@@ -483,9 +606,9 @@ pub enum SecurityModuleConfigurationAnswers {
         /// Is there a path override for the location of the hsm library?
         hsm_path_override: Option<userprompt::FileOpen>,
         /// The pin for the hardware security module
-        hsm_pin: String,
+        hsm_pin: SecretString,
         /// The user pin for the hardware security module
-        hsm_pin2: String,
+        hsm_pin2: SecretString,
         /// The slot override for the hsm
         hsm_slot: Option<usize>,
     },
@@ -665,8 +788,33 @@ pub async fn do_encryption_without_tpm2(config_data: String, name: &str) -> (Str
     let password = crate::utility::generate_password(32);
 
     let password_combined = password.as_bytes();
-    let encrypted_config = tpm2::encrypt(config_data.as_bytes(), password_combined);
+    let encrypted_config = tpm2::encrypt(
+        config_data.as_bytes(),
+        password_combined,
+        &config_file_name(name),
+    );
     (password, encrypted_config)
+}
+
+/// The name of the main configuration file for a given configuration name.
+///
+/// This is used as the associated data for the encrypted configuration, so the writer and
+/// the reader must agree on it exactly.
+pub fn config_file_name(name: &str) -> String {
+    format!("{name}-config.toml")
+}
+
+/// Derive the name bound into the ciphertext of the configuration file at `path`.
+///
+/// Every writer and reader of an encrypted configuration goes through this function so
+/// that the two sides cannot drift apart. The value is not secret, it only needs to be
+/// unique per file and stable across runs, so the whole path is used if the file name is
+/// not available as utf-8.
+pub fn config_aad_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
 /// Read the plaintext credentials file used when no tpm2 hardware is available.
@@ -756,7 +904,10 @@ pub fn resolve_optional_master_secret() -> Option<zeroize::Zeroizing<Vec<u8>>> {
 /// fallback, as falling back would let an attacker disable the hardware and have the
 /// loader quietly accept a plaintext key from disk.
 #[cfg(feature = "tpm2")]
-pub async fn recover_tpm_password(config_path: &std::path::PathBuf, name: &str) -> Option<Vec<u8>> {
+pub async fn recover_tpm_password(
+    config_path: &std::path::PathBuf,
+    name: &str,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let sealed_key_path = config_path.join(format!("{name}-password.bin"));
     let tpm_data = match tokio::fs::read(&sealed_key_path).await {
         Ok(d) => d,
@@ -793,46 +944,55 @@ pub async fn recover_tpm_password(config_path: &std::path::PathBuf, name: &str) 
     });
     let protected_password =
         tpm2::Password::rebuild(&epdata).expect("Sealed configuration key is corrupt");
-    Some(protected_password.password().to_vec())
+    Some(zeroize::Zeroizing::new(
+        protected_password.password().to_vec(),
+    ))
 }
 
-/// Perform the decryption without the tpm2 hardware
-pub async fn do_decryption_without_tpm2<T: serde::de::DeserializeOwned>(
-    settings_con: Vec<u8>,
+/// Obtain the key that protects a configuration which is not sealed in tpm2 hardware.
+///
+/// A deployment without a tpm keeps the password in a credentials file beside the
+/// configuration so that it can start unattended. When there is no such file the operator
+/// has to enter it, which is the stronger of the two setups: the secret then never exists
+/// on disk at all.
+async fn read_or_prompt_key(
     config_path: &std::path::PathBuf,
     name: &str,
-) -> T {
-    let password = match read_credentials_file(config_path, name).await {
-        Some(p) => p,
-        None => prompt_for_secret("Please enter a password:").to_string(),
-    };
-    let password_combined = password.as_bytes();
-    let pconfig = tpm2::decrypt(settings_con, password_combined)
-        .expect("Failed to decrypt configuration, wrong password or corrupt file");
-    let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
-    if settings2.is_err() {
-        panic!(
-            "Failed to parse configuration file {}",
-            settings2.err().unwrap()
-        );
+) -> zeroize::Zeroizing<Vec<u8>> {
+    match read_credentials_file(config_path, name).await {
+        Some(p) => zeroize::Zeroizing::new(p.into_bytes()),
+        None => zeroize::Zeroizing::new(
+            prompt_for_secret("Please enter a password:")
+                .as_bytes()
+                .to_vec(),
+        ),
     }
-    settings2.unwrap()
 }
 
 /// Perform the decryption of a configuration that has already been unlocked.
+///
+/// `file_name` is the name the encrypted data was stored in, and must match the name used
+/// when it was encrypted.
+///
+/// When no tpm2 sealed key was available the password is read (or asked for) here and
+/// cached back into `password_combined`, so that the rest of the start up sequence uses the
+/// same key without prompting the operator once per configuration file.
 pub async fn do_tpm2_decryption<T: serde::de::DeserializeOwned>(
-    password_combined: Option<&Vec<u8>>,
+    password_combined: &mut Option<zeroize::Zeroizing<Vec<u8>>>,
     contents: Vec<u8>,
     config_path: &std::path::PathBuf,
     name: &str,
+    file_name: &str,
 ) -> T {
-    let password = match password_combined {
+    let password = match password_combined.as_ref() {
         Some(p) => p.clone(),
         None => {
-            return do_decryption_without_tpm2(contents, config_path, name).await;
+            let p = read_or_prompt_key(config_path, name).await;
+            *password_combined = Some(p.clone());
+            p
         }
     };
-    let pconfig = tpm2::decrypt(contents, &password)
+    let pconfig = tpm2::decrypt(contents, &password, file_name)
         .expect("Failed to decrypt configuration, wrong password or corrupt file");
     let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
     if settings2.is_err() {
@@ -870,7 +1030,7 @@ impl MainConfiguration {
         config_path: std::path::PathBuf,
         name: &str,
         settings_con: Vec<u8>,
-        password_combined: &mut Option<Vec<u8>>,
+        password_combined: &mut Option<zeroize::Zeroizing<Vec<u8>>>,
     ) -> Self {
         *password_combined = None;
         #[cfg(feature = "tpm2")]
@@ -878,11 +1038,17 @@ impl MainConfiguration {
             *password_combined = recover_tpm_password(&config_path, name).await;
         }
 
+        // Whether the key came out of the hardware has to be recorded before the
+        // decryption, because that is also what fills in the software key.
+        #[cfg(feature = "tpm2")]
+        let sealed_in_hardware = password_combined.is_some();
+
         let settings: Self = do_tpm2_decryption(
-            password_combined.as_ref(),
+            password_combined,
             settings_con,
             &config_path,
             &name,
+            &config_file_name(name),
         )
         .await;
 
@@ -890,7 +1056,7 @@ impl MainConfiguration {
         // deployment needs a tpm, but if the configuration itself insists on one then
         // refuse to run having decrypted it with a software key.
         #[cfg(feature = "tpm2")]
-        if password_combined.is_none() && settings.tpm2_required() {
+        if !sealed_in_hardware && settings.tpm2_required() {
             panic!(
                 "The configuration demands tpm2 protection but was loaded without it, \
                  restore the sealed key file and remove the plaintext credentials file"

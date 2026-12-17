@@ -912,7 +912,7 @@ async fn run_web_checks(
         .build()
         .unwrap()
         .get(format!(
-            "http://127.0.0.1:3000/{}ca/get_ca.rs?type=der",
+            "http://localhost:3000/{}ca/get_ca.rs?type=der",
             name
         ))
         .send()
@@ -927,7 +927,7 @@ async fn run_web_checks(
         .add_root_certificate(cert.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/get_admin.rs", name))
+        .get(format!("https://localhost:3001/{}ca/get_admin.rs", name))
         .send()
         .await
         .expect("Failed to post")
@@ -941,7 +941,7 @@ async fn run_web_checks(
         .add_root_certificate(cert.clone())
         .build()
         .unwrap()
-        .post(format!("https://127.0.0.1:3001/{}ca/get_admin.rs", name))
+        .post(format!("https://localhost:3001/{}ca/get_admin.rs", name))
         .form(&params)
         .send()
         .await
@@ -957,7 +957,7 @@ async fn run_web_checks(
             .identity(id.clone())
             .build()
             .unwrap()
-            .get(format!("{}://127.0.0.1:{}", prot, port))
+            .get(format!("{}://localhost:{}", prot, port))
             .send()
             .await
             .expect("Failed to query")
@@ -972,7 +972,7 @@ async fn run_web_checks(
             .identity(id.clone())
             .build()
             .unwrap()
-            .get(format!("{}://127.0.0.1:{}/{}ca", prot, port, name))
+            .get(format!("{}://localhost:{}/{}ca", prot, port, name))
             .send()
             .await
             .expect("Failed to query")
@@ -991,7 +991,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/privacy.rs",
+                "{}://localhost:{}/{}ca/privacy.rs",
                 prot, port, name
             ))
             .send()
@@ -1015,7 +1015,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs?type=der",
+                "{}://localhost:{}/{}ca/get_ca.rs?type=der",
                 prot, port, name
             ))
             .send()
@@ -1035,7 +1035,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs",
+                "{}://localhost:{}/{}ca/get_ca.rs",
                 prot, port, name
             ))
             .send()
@@ -1055,7 +1055,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs?type=pem",
+                "{}://localhost:{}/{}ca/get_ca.rs?type=pem",
                 prot, port, name
             ))
             .send()
@@ -1075,7 +1075,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs?type=bla",
+                "{}://localhost:{}/{}ca/get_ca.rs?type=bla",
                 prot, port, name
             ))
             .send()
@@ -1094,7 +1094,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/request.rs",
+                "{}://localhost:{}/{}ca/request.rs",
                 prot, port, name
             ))
             .send()
@@ -1122,7 +1122,7 @@ async fn run_web_checks(
         .build()
         .unwrap()
         .post(format!(
-            "https://127.0.0.1:3001/{}ca/submit_request.rs",
+            "https://localhost:3001/{}ca/submit_request.rs",
             name
         ))
         .form(&params)
@@ -1154,7 +1154,7 @@ async fn run_web_checks(
         .add_root_certificate(cert.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/view_cert.rs", name))
+        .get(format!("https://localhost:3001/{}ca/view_cert.rs", name))
         .query(&params)
         .send()
         .await
@@ -1174,7 +1174,7 @@ async fn run_web_checks(
         .build()
         .unwrap()
         .get(format!(
-            "https://127.0.0.1:3001/{}ca/view_all_certs.rs",
+            "https://localhost:3001/{}ca/view_all_certs.rs",
             name
         ))
         .send()
@@ -1196,7 +1196,7 @@ async fn run_web_checks(
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/list.rs", name))
+        .get(format!("https://localhost:3001/{}ca/list.rs", name))
         .query(&params)
         .send()
         .await
@@ -1212,7 +1212,7 @@ async fn run_web_checks(
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/request_sign.rs", name))
+        .get(format!("https://localhost:3001/{}ca/request_sign.rs", name))
         .query(&params)
         .send()
         .await
@@ -1231,7 +1231,7 @@ async fn run_web_checks(
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/get_cert.rs", name))
+        .get(format!("https://localhost:3001/{}ca/get_cert.rs", name))
         .query(&params)
         .send()
         .await
@@ -1263,7 +1263,7 @@ async fn run_web_checks(
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/get_cert.rs", name))
+        .get(format!("https://localhost:3001/{}ca/get_cert.rs", name))
         .query(&params)
         .send()
         .await
@@ -1280,7 +1280,7 @@ async fn run_web_checks(
         .identity(user_ident.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca", name))
+        .get(format!("https://localhost:3001/{}ca", name))
         .send()
         .await
         .expect("Failed to query")
@@ -1334,7 +1334,7 @@ async fn run_web_checks(
             .identity(user_ident.clone())
             .build()
             .unwrap()
-            .post(format!("https://127.0.0.1:3001/{}ca/ocsp", name))
+            .post(format!("https://localhost:3001/{}ca/ocsp", name))
             .body(ocsp_der)
             .send()
             .await
@@ -1381,7 +1381,14 @@ fn build_answers(
             privacy: None,
         },
         security_module: main_config::SecurityModuleConfiguration::Software("./ssm".into()),
-        public_names: vec![ComplexName::from_str("127.0.0.1").unwrap()],
+        // Both loopback spellings are named so that the requests in run_web_checks validate
+        // whichever address `localhost` happens to resolve to on the machine running the
+        // tests, since a certificate is checked against the name used to connect, not the
+        // address it reaches.
+        public_names: vec![
+            ComplexName::from_str("127.0.0.1").unwrap(),
+            ComplexName::from_str("localhost").unwrap(),
+        ],
         service: Some(crate::main_config::ServerConfigurationAnswers {
             username: Some(whoami::username()),
             http: Some(HttpSettings { port: 3000 }),
@@ -1566,7 +1573,7 @@ where
                 let c = reqwest::Client::new();
                 let d = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    c.get("http://127.0.0.1:3000").send(),
+                    c.get("http://localhost:3000").send(),
                 )
                 .await;
                 match d {
