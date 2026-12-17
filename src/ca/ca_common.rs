@@ -1081,18 +1081,43 @@ impl CaCertificateStorageBuilder {
         Ok(())
     }
 
-    /// Returns true if the item already exists
-    pub async fn exists(&self) -> bool {
+    /// Returns true if the item already exists.
+    ///
+    /// `None` means the answer could not be determined, which the caller has to treat as
+    /// different from `Some(false)`: building an authority that is already there fails, and
+    /// the cleanup done after that failure destroys the existing authority.
+    pub async fn exists(&self) -> Option<bool> {
         match self {
-            Self::Nowhere => false,
+            Self::Nowhere => Some(false),
             #[cfg(feature = "sqlite")]
-            Self::Sqlite(p) => p.exists(),
-            // Whether the tables are already on the server is not knowable without talking
-            // to it, and the sqlite check this mirrors is only used to refuse to overwrite
-            // a file, which has no meaning for a server.
+            Self::Sqlite(p) => Some(p.exists()),
             #[cfg(feature = "mysql")]
-            Self::Mysql(_) => false,
+            Self::Mysql(settings) => Self::mysql_holds_authority(settings).await,
         }
+    }
+
+    /// Ask a mysql server whether an authority already occupies the configured database.
+    ///
+    /// A server holds an authority in tables rather than in a file that can be looked for,
+    /// so the table every authority creates is asked for by name. A server that cannot be
+    /// reached, or that will not answer the question, yields `None` rather than a guess.
+    #[cfg(feature = "mysql")]
+    async fn mysql_holds_authority(settings: &DatabaseSettings) -> Option<bool> {
+        let url = Self::mysql_connection_string(settings);
+        let options = mysql::Opts::from_url(url.as_str()).ok()?;
+        let pool = mysql::Pool::new(options).ok()?;
+        let storage = CaCertificateStorage::Mysql(pool);
+        // `certs` is created by every authority no matter what it signs or where its admin
+        // certificate is kept, so it identifies a database another authority already owns.
+        let tables = storage
+            .query_scalar::<i64>(
+                "SELECT COUNT(*) FROM information_schema.tables \
+                 WHERE table_schema = DATABASE() AND table_name = ?",
+                &[DbValue::Text("certs".to_string())],
+            )
+            .await
+            .ok()?;
+        Some(tables > 0)
     }
 
     /// The gui friendly name for the type
@@ -1224,6 +1249,11 @@ pub enum StorageBuilderError {
     FailedToInitStorage,
     /// The storage already exists
     AlreadyExists,
+    /// Whether the storage already exists could not be determined.
+    ///
+    /// Building is refused rather than attempted, because building over storage that is
+    /// already there fails, and cleaning up after that failure removes what was there.
+    UnableToVerifyStorage,
 }
 
 impl CaCertificateStorageBuilder {
@@ -1572,6 +1602,23 @@ impl CaCertificateStorage {
                 .await
                 .ok(),
         }
+    }
+
+    /// Retrieve the record of the certificate with this serial being revoked.
+    ///
+    /// A certificate that is not revoked has no row to read, so it is reported with the same
+    /// error as a storage failure. The caller has already looked the certificate up by
+    /// serial, so this answers only the question of whether it was withdrawn.
+    pub async fn revoked_by_serial(&self, serial: &[u8]) -> Result<RevokeData, DbError> {
+        let row = self
+            .query_one(
+                "SELECT revoked.date, revoked.reason FROM revoked \
+                 INNER JOIN serials ON revoked.id = serials.id \
+                 WHERE serials.serial=?",
+                &[DbValue::Blob(serial.to_vec())],
+            )
+            .await?;
+        RevokeData::try_from(DbEntry::new(&row))
     }
 }
 
@@ -4682,10 +4729,21 @@ impl Ca {
     pub async fn init_from_config(
         settings: &crate::ca::CaConfiguration,
     ) -> Result<Self, CaLoadError> {
-        if settings.path.exists().await {
-            return Err(CaLoadError::StorageError(
-                StorageBuilderError::AlreadyExists,
-            ));
+        match settings.path.exists().await {
+            Some(true) => {
+                return Err(CaLoadError::StorageError(
+                    StorageBuilderError::AlreadyExists,
+                ))
+            }
+            // The storage is not known to be empty. Creating over an authority that is
+            // already there fails, and the cleanup done after that failure would remove it,
+            // so an unknown answer stops the build rather than being treated as a no.
+            None => {
+                return Err(CaLoadError::StorageError(
+                    StorageBuilderError::UnableToVerifyStorage,
+                ))
+            }
+            Some(false) => {}
         }
         let medium = settings
             .path
@@ -4782,7 +4840,10 @@ impl Ca {
         appletid: i64,
         groupname: String,
     ) {
-        if let MaybeError::Ok((userid, _cert)) = self.get_cert_id_with_serial(serial).await {
+        // Membership is managed by identity rather than by whether the certificate is still
+        // trusted, so the id is looked up directly. A revoked user still has to be removable
+        // from the groups they belonged to.
+        if let Some(userid) = self.get_id_from_serial(serial.to_vec()).await {
             self.medium
                 .execute(
                     "DELETE FROM group_membership WHERE userid=? AND appletid=? AND groupname=?",
@@ -4897,7 +4958,9 @@ impl Ca {
         appletid: i64,
         groupname: String,
     ) {
-        if let MaybeError::Ok((userid, _cert)) = self.get_cert_id_with_serial(serial).await {
+        // See the note on removing a user: the membership of a revoked user still has to be
+        // manageable, so only the id is looked up here.
+        if let Some(userid) = self.get_id_from_serial(serial.to_vec()).await {
             self.medium
                 .execute(
                     "INSERT INTO group_membership (userid, appletid, groupname) VALUES (?, ?, ?)",
@@ -4938,21 +5001,7 @@ impl Ca {
         }
         .await;
 
-        // TODO this statement names the certs table in its join condition without joining it,
-        // which no backend accepts, so a certificate is never reported as revoked from here.
-        // It is kept as written so switching backends does not change what callers see.
-        let revoke_query: Result<RevokeData, DbError> = async {
-            let row = self
-                .medium
-                .query_one(
-                    "SELECT date, reason FROM revoked INNER JOIN serials \
-                     ON certs.id = serials.id WHERE serials.serial=?",
-                    &[DbValue::Blob(serial)],
-                )
-                .await?;
-            RevokeData::try_from(DbEntry::new(&row))
-        }
-        .await;
+        let revoke_query = self.medium.revoked_by_serial(&serial).await;
 
         match cert_id {
             Ok(c) => match revoke_query {
@@ -7523,6 +7572,48 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].get::<i64>(0).unwrap(), second);
 
+        // A revoked certificate has to be found from the serial of the certificate that was
+        // withdrawn, because that is the only thing an ocsp responder is asked about.
+        let revoked_serial = vec![9u8; 20];
+        storage
+            .execute(
+                "INSERT INTO serials (id, serial) VALUES (?, ?)",
+                &[DbValue::int(second), DbValue::Blob(revoked_serial.clone())],
+            )
+            .await
+            .unwrap();
+        storage
+            .execute(
+                "INSERT INTO revoked (id, date, reason) VALUES (?, ?, ?)",
+                &[
+                    DbValue::int(second),
+                    DbValue::Text("2026;1;2;3;4;5".to_string()),
+                    DbValue::int(4),
+                ],
+            )
+            .await
+            .unwrap();
+        let revoked = storage
+            .revoked_by_serial(&revoked_serial)
+            .await
+            .expect("a revoked certificate is found by its serial");
+        assert!(
+            matches!(
+                revoked.data.revocation_reason,
+                Some(ocsp::response::CrlReason::OcspRevokeSuperseded)
+            ),
+            "the reason the certificate was withdrawn has to come back"
+        );
+        assert!(
+            revoked
+                .revoked
+                .to_rfc3339()
+                .starts_with("2026-01-02T03:04:05"),
+            "the time it was withdrawn has to come back"
+        );
+        // A certificate that was never revoked has no record to hand back.
+        assert!(storage.revoked_by_serial(&[7u8; 20]).await.is_err());
+
         // An applet table is built out of column descriptors, so both kinds of key an applet
         // uses have to be creatable, insertable and readable on every backend.
         for table in ["contract_integer_key", "contract_blob_key"] {
@@ -7621,6 +7712,95 @@ mod tests {
         let builder = CaCertificateStorageBuilder::Mysql(database);
         let storage = initialized(&builder).await;
         backend_contract(&storage).await;
+    }
+
+    /// Settings naming a mysql server nothing is listening for.
+    #[cfg(feature = "mysql")]
+    fn unreachable_mysql() -> DatabaseSettings {
+        DatabaseSettings {
+            username: "nobody".to_string(),
+            password: userprompt::Password2::new("nopass".to_string()),
+            name: "does_not_exist".to_string(),
+            url: "127.0.0.1:1".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authority_stored_nowhere_never_already_exists() {
+        assert_eq!(
+            CaCertificateStorageBuilder::Nowhere.exists().await,
+            Some(false)
+        );
+    }
+
+    /// An authority that is already stored somewhere must never be built over, because the
+    /// cleanup done after a build that fails part way removes what was already there.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn an_existing_sqlite_authority_is_not_built_over() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let builder = CaCertificateStorageBuilder::Sqlite(dir.path().join("exists.sqlite"));
+        assert_eq!(builder.exists().await, Some(false));
+        drop(initialized(&builder).await);
+        assert_eq!(
+            builder.exists().await,
+            Some(true),
+            "a database that has been built has to report itself as existing"
+        );
+        let error = Ca::init_from_config(&configuration(builder)).await;
+        assert!(matches!(
+            error,
+            Err(CaLoadError::StorageError(
+                StorageBuilderError::AlreadyExists
+            ))
+        ));
+    }
+
+    /// A server that cannot be asked the question must not be answered for it.
+    #[cfg(feature = "mysql")]
+    #[tokio::test]
+    async fn an_unreachable_server_cannot_say_whether_an_authority_exists() {
+        let builder = CaCertificateStorageBuilder::Mysql(unreachable_mysql());
+        assert_eq!(
+            builder.exists().await,
+            None,
+            "not being able to reach the server is not the same as it saying nothing is there"
+        );
+        // Building has to stop here rather than try and fail, because failing destroys the
+        // storage it was pointed at, which may well hold an authority.
+        let error = Ca::init_from_config(&configuration(builder)).await;
+        assert!(matches!(
+            error,
+            Err(CaLoadError::StorageError(
+                StorageBuilderError::UnableToVerifyStorage
+            ))
+        ));
+    }
+
+    #[cfg(feature = "mysql")]
+    #[tokio::test]
+    #[serial_test::serial(mysql_backend)]
+    async fn an_existing_mysql_authority_is_not_built_over() {
+        let Some(database) = mysql_settings() else {
+            eprintln!("skipped: set RUST_IOT_MYSQL_URL to a database these tests may destroy");
+            return;
+        };
+        let builder = CaCertificateStorageBuilder::Mysql(database);
+        let _ = clean_storage(&builder).await;
+        assert_eq!(builder.exists().await, Some(false));
+        drop(initialized(&builder).await);
+        assert_eq!(
+            builder.exists().await,
+            Some(true),
+            "a server holding an authority has to report it, or the next build would drop it"
+        );
+        let error = Ca::init_from_config(&configuration(builder)).await;
+        assert!(matches!(
+            error,
+            Err(CaLoadError::StorageError(
+                StorageBuilderError::AlreadyExists
+            ))
+        ));
     }
 
     #[cfg(feature = "sqlite")]
