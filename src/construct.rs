@@ -98,27 +98,73 @@ impl service::log::Log for LocalLogging {
     }
 }
 
-/// Save the extendeed configuration object to file, encrypting it without tpm2
+/// Save an extended configuration object to file, encrypting it with the same key that
+/// protects the main configuration.
 /// # Arguments
 /// * object - The object to save, first converted to toml
-/// * config_path - The path for all of the config files
-/// * password - The password to use for the file
-/// * config_file - The path to save the encrypted file to
+/// * new_config - The path of the extended configuration file to create
+/// * config_key - The key the configuration is encrypted with
 /// * options - How the file permissions get set after the file is created
-async fn save_extended_without_tpm2<T: serde::ser::Serialize>(
+async fn save_extended_config<T: serde::ser::Serialize>(
     object: &T,
-    config_path: &std::path::PathBuf,
-    password: &String,
-    config_file: &std::path::PathBuf,
+    new_config: &std::path::PathBuf,
+    config_key: &[u8],
     options: &Option<crate::ca::OwnerOptions>,
 ) {
     let config_data = toml::to_string(object).unwrap();
-    let password_combined = password.as_bytes();
-    let edata = tpm2::encrypt(config_data.as_bytes(), password_combined);
-    let mut f = tokio::fs::File::create(config_file).await.unwrap();
+    let edata = tpm2::encrypt(config_data.as_bytes(), config_key);
+    let mut f = utility::create_private_file(new_config)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                utility::private_file_error(
+                    new_config,
+                    &e,
+                    "Extended configuration file already exists"
+                )
+            )
+        });
     f.write_all(&edata)
         .await
         .expect("Failed to write encrypted configuration file");
+    if let Some(options) = &options {
+        options
+            .set_owner(new_config, 0o600)
+            .expect("Failed to set file owner and permissions");
+    }
+}
+
+/// Save the plaintext configuration key to file.
+///
+/// This is only used when no tpm2 hardware protects the key, so the file is created
+/// private from the moment it exists.
+/// # Arguments
+/// * config_path - The path for all of the config files
+/// * name - The name of this configuration
+/// * key - The key to store
+/// * options - How the file permissions get set after the file is created
+async fn save_credentials(
+    config_path: &std::path::PathBuf,
+    name: &str,
+    key: &[u8],
+    options: &Option<crate::ca::OwnerOptions>,
+) {
+    let p = config_path.join(format!("{name}-credentials.bin"));
+    let mut fpw = utility::create_private_file(&p).await.unwrap_or_else(|e| {
+        panic!(
+            "{}",
+            utility::private_file_error(&p, &e, "Credentials file already exists")
+        )
+    });
+    fpw.write_all(key)
+        .await
+        .expect("Failed to write credentials");
+    if let Some(options) = &options {
+        options
+            .set_owner(&p, 0o400)
+            .expect("Failed to set file owner and permissions");
+    }
 }
 
 /// The main entry function for the construct program
@@ -148,7 +194,7 @@ pub async fn main() {
     tokio::fs::create_dir_all(&config_path).await.unwrap();
 
     #[cfg(feature = "tpm2")]
-    let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
+    let mut tpm2 = tpm2::Tpm2::open(tpm2::tpm2_path());
 
     {
         if hsm2::Hsm::check(None).is_err() {
@@ -327,37 +373,47 @@ library.reset_on_fork = false
         }
 
         let config_data = toml::to_string(&config).unwrap();
-        if config_file.exists() {
-            panic!(
-                "Configuration file {} already exists",
-                config_file.display()
-            );
-        }
-        let mut f: tokio::fs::File = tokio::fs::File::create(config_file).await.unwrap();
-        let password: String;
+        // The key the configuration, and any extended configuration, is encrypted with.
+        let mut config_key: Vec<u8> = Vec::new();
+        let mut econfig: Vec<u8> = Vec::new();
+
         #[cfg(feature = "tpm2")]
         {
-            let econfig = if let Some(tpm2) = &mut tpm2 {
+            if let Some(tpm2) = &mut tpm2 {
                 let password2: [u8; 32] = rand::random();
 
                 let protected_password =
                     tpm2::Password::build(&password2, std::num::NonZeroU32::new(2048).unwrap());
 
-                let password_combined = protected_password.password();
+                config_key = protected_password.password().to_vec();
 
-                let econfig: Vec<u8> = tpm2::encrypt(config_data.as_bytes(), password_combined);
+                econfig = tpm2::encrypt(config_data.as_bytes(), &config_key);
 
                 let epdata = protected_password.data();
-                let tpmblob: tpm2::TpmBlob = tpm2.encrypt(&epdata).unwrap();
+                // Bind the sealed configuration key to an operator supplied master secret
+                // when one is available. Without it the tpm alone is enough to recover the
+                // key, which only protects against the disk being copied.
+                let master = main_config::resolve_optional_master_secret();
+                let auth = match &master {
+                    Some(m) => Some(
+                        tpm2::master_auth(&name, m)
+                            .expect("Failed to derive the tpm2 authorization value"),
+                    ),
+                    None => None,
+                };
+                let blob = tpm2
+                    .seal(&epdata, auth.as_ref())
+                    .unwrap_or_else(|e| panic!("Failed to seal the configuration key: {e}"));
+                let protected_key = tpm2::ProtectedKey::new(blob, auth.is_some());
 
                 let p = config_path.join(format!("{}-password.bin", name));
-                if p.exists() {
-                    panic!("Password file already exists");
-                }
-                let mut f2 = tokio::fs::File::create(&p)
-                    .await
-                    .expect("Failed to create password file");
-                f2.write_all(&tpmblob.data())
+                let mut f2 = utility::create_private_file(&p).await.unwrap_or_else(|e| {
+                    panic!(
+                        "{}",
+                        utility::private_file_error(&p, &e, "Password file already exists")
+                    )
+                });
+                f2.write_all(&protected_key.data())
                     .await
                     .expect("Failed to write protected password");
                 if let Some(options) = &options {
@@ -365,7 +421,6 @@ library.reset_on_fork = false
                         .set_owner(&p, 0o400)
                         .expect("Failed to set file owner and permissions");
                 }
-                econfig
             } else {
                 service::log::error!("TPM2 NOT DETECTED!!!");
                 if config.tpm2_required() {
@@ -374,48 +429,43 @@ library.reset_on_fork = false
                     );
                 }
                 let (pw, config_encrypted) =
-                    main_config::do_encryption_without_tpm2(config_data, &name).await;
-                let p = config_path.join(format!("{}-credentials.bin", name));
-                if p.exists() {
-                    panic!("Credentials file already exists");
-                }
-                let mut fpw = tokio::fs::File::create(&p).await.unwrap();
-                fpw.write_all(pw.as_bytes())
-                    .await
-                    .expect("Failed to write credentials");
-                if let Some(options) = &options {
-                    options
-                        .set_owner(&p, 0o400)
-                        .expect("Failed to set file owner and permissions");
-                }
-                config_encrypted
-            };
-
-            f.write_all(&econfig)
-                .await
-                .expect("Failed to write encrypted configuration file");
+                    main_config::do_encryption_without_tpm2(config_data.clone(), &name).await;
+                config_key = pw.into_bytes();
+                save_credentials(&config_path, &name, &config_key, &options).await;
+                econfig = config_encrypted;
+            }
         }
         #[cfg(not(feature = "tpm2"))]
         {
             let (pw, config_encrypted) =
-                main_config::do_encryption_without_tpm2(config_data, &name).await;
-            password = pw.clone();
-            let p = config_path.join(format!("{}-credentials.bin", name));
-            if p.exists() {
-                panic!("Credentials file already exists");
-            }
-            let mut fpw = tokio::fs::File::create(&p).await.unwrap();
-            fpw.write_all(pw.as_bytes())
-                .await
-                .expect("Failed to write credentials");
-            if let Some(options) = &options {
-                options
-                    .set_owner(&p, 0o400)
-                    .expect("Failed to set file owner and permissions");
-            }
-            f.write_all(&config_encrypted)
-                .await
-                .expect("Failed to write encrypted configuration file");
+                main_config::do_encryption_without_tpm2(config_data.clone(), &name).await;
+            config_key = pw.into_bytes();
+            save_credentials(&config_path, &name, &config_key, &options).await;
+            econfig = config_encrypted;
+        }
+
+        let mut f = utility::create_private_file(&config_file)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}",
+                    utility::private_file_error(
+                        &config_file,
+                        &e,
+                        &format!(
+                            "Configuration file {} already exists",
+                            config_file.display()
+                        )
+                    )
+                )
+            });
+        f.write_all(&econfig)
+            .await
+            .expect("Failed to write encrypted configuration file");
+        if let Some(options) = &options {
+            options
+                .set_owner(&config_file, 0o400)
+                .expect("Failed to set file owner and permissions");
         }
 
         if let Some(config) = answers.make_extended_config() {
@@ -434,46 +484,7 @@ library.reset_on_fork = false
                 "Creating extended configuration at {:?}",
                 new_config.display()
             );
-            todo!("Do something with extended configuration here");
-
-            #[cfg(feature = "tpm2")]
-            {
-                use tokio::io::AsyncReadExt;
-                let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-
-                if let Some(tpm2) = &mut tpm2 {
-                    let mut tpm_data = Vec::new();
-                    let mut f =
-                        tokio::fs::File::open(config_path.join(format!("{}-password.bin", name)))
-                            .await
-                            .unwrap();
-                    f.read_to_end(&mut tpm_data).await.unwrap();
-
-                    let tpm_data = tpm2::TpmBlob::rebuild(&tpm_data);
-
-                    let epdata = tpm2.decrypt(tpm_data).unwrap();
-                    let protected_password = tpm2::Password::rebuild(&epdata);
-                    let econfig = tpm2::encrypt(
-                        toml::to_string(&config).unwrap().as_bytes(),
-                        protected_password.password(),
-                    );
-                    let mut f2 = tokio::fs::File::open(new_config).await.unwrap();
-                    f2.write_all(&econfig)
-                        .await
-                        .expect("Failed to write encrypted extended configuration file");
-                }
-            }
-            #[cfg(not(feature = "tpm2"))]
-            {
-                save_extended_without_tpm2(
-                    &config,
-                    &config_path,
-                    &password,
-                    &config_file,
-                    &options,
-                )
-                .await;
-            }
+            save_extended_config(&config, &new_config, &config_key, &options).await;
         }
     }
 

@@ -1195,10 +1195,9 @@ async fn main() {
                 let main_config = MainConfiguration::provide_answers(&toml);
                 let config_data = toml::to_string(&main_config).unwrap();
                 #[cfg(feature = "tpm2")]
-                let (pw, econfig) = {
-                    #[cfg(feature = "tpm2")]
-                    let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-                    let (pw, econfig) = if let Some(tpm2) = &mut tpm2 {
+                let (pw, econfig, sealed_key) = {
+                    let mut tpm2 = tpm2::Tpm2::open(tpm2::tpm2_path());
+                    let (pw, econfig, sealed_key) = if let Some(tpm2) = &mut tpm2 {
                         let password2: [u8; 32] = rand::random();
 
                         let protected_password = tpm2::Password::build(
@@ -1212,9 +1211,28 @@ async fn main() {
                             tpm2::encrypt(config_data.as_bytes(), password_combined);
 
                         let epdata = protected_password.data();
-                        let tpmblob: tpm2::TpmBlob = tpm2.encrypt(&epdata).unwrap();
-
-                        (tpmblob.data(), econfig)
+                        // A cgi cannot prompt, so a master secret can only come from the
+                        // environment. Without it the sealed key is bound to the tpm alone.
+                        let master: Option<zeroize::Zeroizing<Vec<u8>>> =
+                            std::env::var(main_config::MASTER_KEY_ENV_VAR)
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| zeroize::Zeroizing::new(s.into_bytes()));
+                        let auth = match &master {
+                            Some(m) => Some(
+                                tpm2::master_auth("default", m)
+                                    .expect("Failed to derive the tpm2 authorization value"),
+                            ),
+                            None => None,
+                        };
+                        let blob = match tpm2.seal(&epdata, auth.as_ref()) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return cgi::html_response(500, &format!("Failed to seal key: {e}"))
+                            }
+                        };
+                        let protected_key = tpm2::ProtectedKey::new(blob, auth.is_some());
+                        (Vec::new(), econfig, Some(protected_key.data()))
                     } else {
                         service::log::error!("TPM2 NOT DETECTED!!!");
                         if main_config.tpm2_required() {
@@ -1225,28 +1243,40 @@ async fn main() {
                         }
                         let (pw, config_encrypted) =
                             main_config::do_encryption_without_tpm2(config_data, "default").await;
-                        (pw.as_bytes().to_vec(), config_encrypted)
+                        (pw.as_bytes().to_vec(), config_encrypted, None)
                     };
 
-                    (pw, econfig)
+                    (pw, econfig, sealed_key)
                 };
                 #[cfg(not(feature = "tpm2"))]
-                let (pw, econfig) = {
+                let (pw, econfig, sealed_key): (Vec<u8>, Vec<u8>, Option<Vec<u8>>) = {
                     let (pw, config_encrypted) =
                         main_config::do_encryption_without_tpm2(config_data, "default").await;
-                    (pw.as_bytes().to_vec(), config_encrypted)
+                    (pw.as_bytes().to_vec(), config_encrypted, None)
                 };
                 use std::io::Write;
                 let mut zip_contents2 = Vec::new();
                 let mut zip_contents = std::io::Cursor::new(&mut zip_contents2);
                 let mut zip = zip::ZipWriter::new(&mut zip_contents);
-                zip.start_file(
-                    "default-credentials.bin",
-                    zip::write::SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Stored)
-                        .unix_permissions(0o600),
-                );
-                zip.write_all(&pw);
+                // The sealed key and the plaintext credentials are two different things,
+                // the loader looks for each under its own name.
+                if let Some(sealed_key) = &sealed_key {
+                    zip.start_file(
+                        "default-password.bin",
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored)
+                            .unix_permissions(0o600),
+                    );
+                    zip.write_all(sealed_key);
+                } else {
+                    zip.start_file(
+                        "default-credentials.bin",
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored)
+                            .unix_permissions(0o600),
+                    );
+                    zip.write_all(&pw);
+                }
                 zip.start_file(
                     "config.bin",
                     zip::write::SimpleFileOptions::default()

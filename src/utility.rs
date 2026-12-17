@@ -56,6 +56,45 @@ pub fn generate_password(len: usize) -> String {
         .collect()
 }
 
+/// Create a file that is going to hold secret key material.
+///
+/// The permissions are applied atomically as part of the creation rather than with a
+/// follow up chmod, and the call fails if the file already exists. This closes two
+/// problems with `File::create` followed by an optional `set_owner`:
+/// * the file is briefly world readable while it holds the key.
+/// * if the caller did not ask for ownership to be changed the file was left at the
+///   ambient umask, which is commonly world readable.
+///
+/// Note that a restrictive umask can only remove permissions from `mode`.
+pub async fn create_private_file(
+    path: &std::path::Path,
+) -> Result<tokio::fs::File, std::io::Error> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).await
+}
+
+/// Build the message for a failed [`create_private_file`].
+///
+/// A file that is already present is the common case and has a specific meaning for the
+/// callers, so it gets `already_exists` rather than a raw io error.
+pub fn private_file_error(
+    path: &std::path::Path,
+    e: &std::io::Error,
+    already_exists: &str,
+) -> String {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        already_exists.to_string()
+    } else {
+        format!("Failed to create {}: {e}", path.display())
+    }
+}
+
 /// Hash and convert to der format
 pub fn rsa_sha256(hash: &[u8]) -> Vec<u8> {
     let mut hash = hash.to_vec();
@@ -102,9 +141,9 @@ impl Drop for DroppingProcess {
 pub fn run_smartcard_sim() -> Option<DroppingProcess> {
     let mut p = std::process::Command::new("java");
     let a = p.args([
-        "-classpath", 
-        "jcardsim/target/jcardsim-3.0.5-SNAPSHOT.jar:javacard-sdk/jc305u3_kit/lib/api_classic.jar:PivApplet/bin", 
-        "com.licel.jcardsim.remote.VSmartCard", 
+        "-classpath",
+        "jcardsim/target/jcardsim-3.0.5-SNAPSHOT.jar:javacard-sdk/jc305u3_kit/lib/api_classic.jar:PivApplet/bin",
+        "com.licel.jcardsim.remote.VSmartCard",
         "jcardsim.cfg"]).spawn();
     if let Ok(a) = a {
         let mut b = std::process::Command::new("opensc-tool");

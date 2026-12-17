@@ -6,8 +6,7 @@ use egui_multiwin::egui;
 
 use crate::ca::{ComplexName, HttpsCertificate, ProxyConfig};
 
-use std::io::Write;
-use tokio::io::AsyncReadExt;
+use std::io::{IsTerminal, Write};
 use userprompt::Prompting;
 
 #[cfg(target_os = "linux")]
@@ -650,20 +649,151 @@ pub struct MainConfiguration {
     pub pki: crate::ca::PkiConfigurationEnum,
 }
 
+/// The environment variable consulted for the master secret that unlocks a tpm2
+/// protected configuration.
+///
+/// This exists so that a service can be started unattended. When it is not set the
+/// operator is prompted for the secret.
+pub const MASTER_KEY_ENV_VAR: &str = "RUST_IOT_MASTER_KEY";
+
 /// Perform the encryption without the tpm2 hardware
+///
+/// The returned password must be stored somewhere the encrypted configuration cannot
+/// reach, otherwise the encryption provides no protection at rest. Callers should use
+/// [`crate::utility::create_private_file`] for it.
 pub async fn do_encryption_without_tpm2(config_data: String, name: &str) -> (String, Vec<u8>) {
-    let password = {
-        let s: String =
-            rand::Rng::sample_iter(rand::thread_rng(), &rand::distributions::Alphanumeric)
-                .take(32)
-                .map(char::from)
-                .collect();
-        s
-    };
+    let password = crate::utility::generate_password(32);
 
     let password_combined = password.as_bytes();
     let encrypted_config = tpm2::encrypt(config_data.as_bytes(), password_combined);
     (password, encrypted_config)
+}
+
+/// Read the plaintext credentials file used when no tpm2 hardware is available.
+///
+/// Returns `None` when the file does not exist so that the caller can fall back to
+/// prompting the operator.
+pub async fn read_credentials_file(config_path: &std::path::PathBuf, name: &str) -> Option<String> {
+    let pw = tokio::fs::read(config_path.join(format!("{}-credentials.bin", name)))
+        .await
+        .ok()?;
+    let mut pw = String::from_utf8(pw).ok()?;
+    while pw.ends_with('\n') || pw.ends_with('\r') {
+        pw.pop();
+    }
+    Some(pw)
+}
+
+/// Prompt the operator for a non empty secret.
+fn prompt_for_secret(prompt: &str) -> zeroize::Zeroizing<String> {
+    loop {
+        print!("{prompt}");
+        std::io::stdout().flush().unwrap();
+        let password = userprompt::Password::prompt(None, None).expect("Failed to read password");
+        if !password.is_empty() {
+            return zeroize::Zeroizing::new(password.to_string());
+        }
+    }
+}
+
+/// Retrieve the master secret used to unlock a tpm2 sealed configuration key.
+///
+/// The secret is taken from [`MASTER_KEY_ENV_VAR`] when present so that the service can
+/// start unattended, otherwise the operator is prompted for it.
+#[cfg(feature = "tpm2")]
+pub fn resolve_master_secret() -> zeroize::Zeroizing<Vec<u8>> {
+    if let Ok(secret) = std::env::var(MASTER_KEY_ENV_VAR) {
+        if !secret.is_empty() {
+            return zeroize::Zeroizing::new(secret.into_bytes());
+        }
+    }
+    let secret = prompt_for_secret(&format!(
+        "This configuration is protected by a tpm2 master key, {MASTER_KEY_ENV_VAR} is not set.\n\
+         Please enter the master key:"
+    ));
+    zeroize::Zeroizing::new(secret.as_bytes().to_vec())
+}
+
+/// Prompt for an optional master secret when a configuration is being created.
+///
+/// `None` means the sealed configuration key will only be bound to the tpm hardware
+/// itself. An empty secret, a non interactive stdin and the absence of
+/// [`MASTER_KEY_ENV_VAR`] all select that weaker mode, but it is reported loudly because
+/// it means anyone able to talk to the tpm can recover the configuration key.
+#[cfg(feature = "tpm2")]
+pub fn resolve_optional_master_secret() -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    if let Ok(secret) = std::env::var(MASTER_KEY_ENV_VAR) {
+        if !secret.is_empty() {
+            return Some(zeroize::Zeroizing::new(secret.into_bytes()));
+        }
+    }
+    if !std::io::stdin().is_terminal() {
+        service::log::warn!(
+            "No {MASTER_KEY_ENV_VAR} set, the configuration key will be sealed against the tpm2 \
+             hardware alone. Anyone able to talk to the tpm can then recover it. Set \
+             {MASTER_KEY_ENV_VAR} to bind it to a master secret as well."
+        );
+        return None;
+    }
+    print!(
+        "Optionally protect the tpm2 sealed key with a master secret. It will be required\n\
+         at every start (via {MASTER_KEY_ENV_VAR} or interactively). Leave blank to skip:\n\
+         Master key:"
+    );
+    std::io::stdout().flush().unwrap();
+    let password = userprompt::Password::prompt(None, None).ok()?;
+    if password.is_empty() {
+        return None;
+    }
+    Some(zeroize::Zeroizing::new(password.as_bytes().to_vec()))
+}
+
+/// Recover the configuration key sealed inside the tpm2 hardware.
+///
+/// Returns `None` when this deployment is not tpm2 protected, that is when the sealed
+/// key file written by the configuration tool does not exist. When the file does exist
+/// a missing or uncooperative tpm is a hard failure; there is deliberately no software
+/// fallback, as falling back would let an attacker disable the hardware and have the
+/// loader quietly accept a plaintext key from disk.
+#[cfg(feature = "tpm2")]
+pub async fn recover_tpm_password(config_path: &std::path::PathBuf, name: &str) -> Option<Vec<u8>> {
+    let sealed_key_path = config_path.join(format!("{name}-password.bin"));
+    let tpm_data = match tokio::fs::read(&sealed_key_path).await {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+
+    let mut tpm2 = match tpm2::Tpm2::new(tpm2::tpm2_path()) {
+        Ok(t) => t,
+        Err(e) => panic!(
+            "{} indicates this configuration is protected by tpm2 hardware which is unusable: {e}",
+            sealed_key_path.display()
+        ),
+    };
+
+    let protected = tpm2::ProtectedKey::rebuild(&tpm_data)
+        .unwrap_or_else(|e| panic!("{} is corrupt: {e}", sealed_key_path.display()));
+
+    let auth = if protected.auth_required() {
+        let master = resolve_master_secret();
+        Some(
+            tpm2::master_auth(name, &master)
+                .expect("Failed to derive the tpm2 authorization value"),
+        )
+    } else {
+        None
+    };
+
+    let blob: tpm2::TpmBlob = protected.into();
+    let epdata = tpm2.unseal(blob, auth.as_ref()).unwrap_or_else(|e| {
+        panic!(
+            "Failed to unseal the configuration key from tpm2 hardware: {e}\n\
+             If the key was sealed with a master secret, check that it was entered correctly"
+        )
+    });
+    let protected_password =
+        tpm2::Password::rebuild(&epdata).expect("Sealed configuration key is corrupt");
+    Some(protected_password.password().to_vec())
 }
 
 /// Perform the decryption without the tpm2 hardware
@@ -672,43 +802,13 @@ pub async fn do_decryption_without_tpm2<T: serde::de::DeserializeOwned>(
     config_path: &std::path::PathBuf,
     name: &str,
 ) -> T {
-    let mut password: Option<String> = None;
-    if password.is_none() {
-        let mut pw = Vec::new();
-        let mut f = tokio::fs::File::open(config_path.join(format!("{}-credentials.bin", name)))
-            .await
-            .unwrap();
-        f.read_to_end(&mut pw).await.unwrap();
-        let mut pw = String::from_utf8(pw).unwrap();
-        loop {
-            if pw.ends_with('\n') {
-                pw.pop();
-                continue;
-            }
-            if pw.ends_with('\r') {
-                pw.pop();
-                continue;
-            }
-            break;
-        }
-        password = Some(pw);
-    }
-    if password.is_none() {
-        let mut password2: userprompt::Password;
-        loop {
-            print!("Please enter a password:");
-            std::io::stdout().flush().unwrap();
-            password2 = userprompt::Password::prompt(None, None).unwrap();
-            if !password2.is_empty() {
-                password = Some(password2.to_string());
-                break;
-            }
-        }
-    }
-
-    let password = password.expect("No password provided");
+    let password = match read_credentials_file(config_path, name).await {
+        Some(p) => p,
+        None => prompt_for_secret("Please enter a password:").to_string(),
+    };
     let password_combined = password.as_bytes();
-    let pconfig = tpm2::decrypt(settings_con, password_combined);
+    let pconfig = tpm2::decrypt(settings_con, password_combined)
+        .expect("Failed to decrypt configuration, wrong password or corrupt file");
     let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
     if settings2.is_err() {
         panic!(
@@ -719,39 +819,26 @@ pub async fn do_decryption_without_tpm2<T: serde::de::DeserializeOwned>(
     settings2.unwrap()
 }
 
-/// Perform the tpm2 operation to deserialize/decrypt the contents
+/// Perform the decryption of a configuration that has already been unlocked.
 pub async fn do_tpm2_decryption<T: serde::de::DeserializeOwned>(
     password_combined: Option<&Vec<u8>>,
     contents: Vec<u8>,
     config_path: &std::path::PathBuf,
     name: &str,
 ) -> T {
-    let settings: T;
-    #[cfg(feature = "tpm2")]
-    {
-        let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-
-        if let Some(tpm2) = &mut tpm2 {
-            if let Some(password_combined) = &password_combined {
-                let pconfig = tpm2::decrypt(contents, password_combined);
-
-                let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
-                if settings2.is_err() {
-                    panic!("Failed to parse configuration file");
-                }
-                settings = settings2.unwrap();
-            } else {
-                settings = do_decryption_without_tpm2(contents, config_path, name).await;
-            }
-        } else {
-            settings = do_decryption_without_tpm2(contents, config_path, name).await;
+    let password = match password_combined {
+        Some(p) => p.clone(),
+        None => {
+            return do_decryption_without_tpm2(contents, config_path, name).await;
         }
+    };
+    let pconfig = tpm2::decrypt(contents, &password)
+        .expect("Failed to decrypt configuration, wrong password or corrupt file");
+    let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
+    if settings2.is_err() {
+        panic!("Failed to parse configuration file");
     }
-    #[cfg(not(feature = "tpm2"))]
-    {
-        settings = do_decryption_without_tpm2(contents, config_path, name).await;
-    }
-    settings
+    settings2.unwrap()
 }
 
 impl MainConfiguration {
@@ -772,66 +859,44 @@ impl MainConfiguration {
     }
 
     /// Load the configuration
+    ///
+    /// Whether a tpm2 is mandatory for this deployment is decided by the presence of the
+    /// sealed key file written by the configuration tool, because the `tpm2_required`
+    /// setting lives inside the encrypted configuration and cannot be consulted before
+    /// it has been decrypted. When that file is present there is no software fallback:
+    /// a missing, unusable or uncooperative tpm is a hard failure rather than a silent
+    /// downgrade to reading a plaintext key off disk.
     pub async fn load(
         config_path: std::path::PathBuf,
         name: &str,
         settings_con: Vec<u8>,
         password_combined: &mut Option<Vec<u8>>,
     ) -> Self {
-        #[cfg(not(feature = "tpm2"))]
-        let mut password: Option<String> = None;
-
-        #[cfg(not(feature = "tpm2"))]
-        if password.is_none() {
-            let mut pw = Vec::new();
-            let mut f =
-                tokio::fs::File::open(config_path.join(format!("{}-credentials.bin", name)))
-                    .await
-                    .unwrap();
-            f.read_to_end(&mut pw).await.unwrap();
-            let mut pw = String::from_utf8(pw).unwrap();
-            loop {
-                if pw.ends_with('\n') {
-                    pw.pop();
-                    continue;
-                }
-                if pw.ends_with('\r') {
-                    pw.pop();
-                    continue;
-                }
-                break;
-            }
-            password = Some(pw);
-        }
-
         *password_combined = None;
         #[cfg(feature = "tpm2")]
         {
-            let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-
-            if let Some(tpm2) = &mut tpm2 {
-                let mut tpm_data = Vec::new();
-                let mut f =
-                    tokio::fs::File::open(config_path.join(format!("{}-password.bin", name)))
-                        .await
-                        .unwrap();
-                f.read_to_end(&mut tpm_data).await.unwrap();
-
-                let tpm_data = tpm2::TpmBlob::rebuild(&tpm_data);
-
-                let epdata = tpm2.decrypt(tpm_data).unwrap();
-                let protected_password = tpm2::Password::rebuild(&epdata);
-                *password_combined = Some(protected_password.password().to_vec());
-            }
+            *password_combined = recover_tpm_password(&config_path, name).await;
         }
 
-        do_tpm2_decryption(
+        let settings: Self = do_tpm2_decryption(
             password_combined.as_ref(),
             settings_con,
             &config_path,
             &name,
         )
-        .await
+        .await;
+
+        // Defence in depth: the sealed key file is what normally records that a
+        // deployment needs a tpm, but if the configuration itself insists on one then
+        // refuse to run having decrypted it with a software key.
+        #[cfg(feature = "tpm2")]
+        if password_combined.is_none() && settings.tpm2_required() {
+            panic!(
+                "The configuration demands tpm2 protection but was loaded without it, \
+                 restore the sealed key file and remove the plaintext credentials file"
+            );
+        }
+        settings
     }
 }
 

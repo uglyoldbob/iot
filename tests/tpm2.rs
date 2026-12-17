@@ -11,8 +11,10 @@
 //! - TPM blob serialization and deserialization for persistent storage
 //! - Cross-session TPM key recovery and data decryption
 //!
-//! The tests use conditional compilation with the "tpm2" feature flag to enable
-//! hardware-specific functionality while providing software fallbacks for testing.
+//! The password based tests always run, the hardware tests are conditional on the
+//! "tpm2" feature. To exercise the hardware paths without hardware, point
+//! [`tpm2::TCTI_ENV_VAR`] at a simulator, for example
+//! `RUST_IOT_TPM2_TCTI=swtpm:host=127.0.0.1,port=2321`.
 
 #[path = "../src/tpm2.rs"]
 mod tpm2;
@@ -45,7 +47,7 @@ enum TestEnum {
     Option1,
     /// Another simple option
     Option2,
-    /// Option with tuple-style associated data (i8, i16)
+    /// Option with tuple-style fields
     Option3(i8, i16),
     /// Option with struct-style named fields
     Option4 { a: u8, b: u16, c: String },
@@ -83,38 +85,103 @@ struct TestMe2 {
     number: Option<u8>,
 }
 
+/// Generate some random test data
+fn random_data() -> Vec<u8> {
+    let mut data: Vec<u8> = vec![0; 1024];
+    for e in data.iter_mut() {
+        *e = rand::random();
+    }
+    data
+}
+
 /// Test software-based encryption/decryption without TPM hardware
 ///
-/// This test validates the fallback encryption mechanism when TPM hardware
-/// is not available or when testing software-only encryption paths.
-///
-/// The test performs:
-/// 1. Random data generation (1024 bytes)
-/// 2. Password-based encryption using software methods
-/// 3. Decryption and data integrity validation
-/// 4. Round-trip consistency verification
-///
-/// This ensures the system can operate securely even without TPM hardware.
+/// This validates the password based encryption used for every configuration file,
+/// whether or not a tpm is present. It deliberately does not depend on the "tpm2"
+/// feature so that it runs in the default test configuration.
 #[tokio::test]
 async fn non_tpm2() {
-    #[cfg(feature = "tpm2")]
-    {
-        // Generate 1024 bytes of random test data
-        let mut data: Vec<u8> = vec![0; 1024];
-        for e in data.iter_mut() {
-            *e = rand::random();
-        }
+    let data = random_data();
+    let pw = utility::generate_password(32);
 
-        // Generate a 32-character random password
-        let pw = utility::generate_password(32);
+    let a = tpm2::encrypt(&data, pw.as_bytes());
+    let plain = tpm2::decrypt(a, pw.as_bytes()).expect("Failed to decrypt");
+    assert_eq!(plain, data);
+}
 
-        // Encrypt data using software-based encryption
-        let a = tpm2::encrypt(&data, pw.as_bytes());
+/// Test that each encryption uses a fresh salt and nonce
+///
+/// Two encryptions of the same plaintext under the same password must not produce
+/// identical ciphertext, and must not reuse a nonce for the same derived key.
+#[tokio::test]
+async fn non_tpm2_not_deterministic() {
+    let data = random_data();
+    let pw = utility::generate_password(32);
 
-        // Decrypt and verify data integrity
-        let plain = tpm2::decrypt(a, pw.as_bytes());
-        assert_eq!(plain, data);
-    }
+    let a = tpm2::encrypt(&data, pw.as_bytes());
+    let b = tpm2::encrypt(&data, pw.as_bytes());
+    assert_ne!(a, b);
+}
+
+/// Test that a wrong password is reported rather than causing a panic
+///
+/// The configuration file is attacker controlled input to the loader, so a wrong
+/// password or tampered data must come back as an error.
+#[tokio::test]
+async fn non_tpm2_wrong_password() {
+    let data = random_data();
+    let pw = utility::generate_password(32);
+    let other = utility::generate_password(32);
+
+    let a = tpm2::encrypt(&data, pw.as_bytes());
+    assert!(tpm2::decrypt(a, other.as_bytes()).is_err());
+}
+
+/// Test that malformed data is reported rather than causing a panic
+#[tokio::test]
+async fn non_tpm2_malformed() {
+    let pw = utility::generate_password(32);
+    assert!(tpm2::decrypt(vec![1, 2, 3], pw.as_bytes()).is_err());
+    assert!(tpm2::decrypt(Vec::new(), pw.as_bytes()).is_err());
+}
+
+/// Test that tampering with a valid ciphertext is detected
+#[tokio::test]
+async fn non_tpm2_tampering() {
+    let data = random_data();
+    let pw = utility::generate_password(32);
+
+    let mut a = tpm2::encrypt(&data, pw.as_bytes());
+    // Flip a bit in the encrypted payload, which is at the end of the structure.
+    let i = a.len() - 1;
+    a[i] ^= 0x40;
+    assert!(tpm2::decrypt(a, pw.as_bytes()).is_err());
+}
+
+/// Test the password stretching structure round trip
+#[tokio::test]
+async fn password_round_trip() {
+    let pw = utility::generate_password(32);
+    let protected = tpm2::Password::build(pw.as_bytes(), std::num::NonZeroU32::new(2048).unwrap());
+
+    let rebuilt =
+        tpm2::Password::rebuild(&protected.data()).expect("Failed to rebuild protected password");
+
+    // The salt is persisted alongside the stretched key so the same key is produced.
+    assert_eq!(protected.password(), rebuilt.password());
+    // Stretching is deterministic for a given salt, so a rebuild of a rebuild matches.
+    assert_eq!(
+        protected.password(),
+        tpm2::Password::rebuild(&protected.data())
+            .unwrap()
+            .password()
+    );
+}
+
+/// Test that malformed password data is reported rather than causing a panic
+#[tokio::test]
+async fn password_malformed() {
+    assert!(tpm2::Password::rebuild(&[9, 9, 9]).is_err());
 }
 
 /// Test comprehensive TPM 2.0 hardware-based encryption and key management
@@ -126,99 +193,174 @@ async fn non_tpm2() {
 /// 4. TPM blob serialization for persistent storage
 /// 5. Cross-session key recovery and data decryption
 /// 6. Multiple decryption attempts to validate consistency
-///
-/// The test demonstrates real-world TPM usage where sensitive data is protected
-/// by both user-provided passwords and hardware-sealed cryptographic material.
-/// This provides defense-in-depth against both software and hardware attacks.
 #[tokio::test]
+#[cfg(feature = "tpm2")]
 async fn tpm2() {
     println!("Running test program");
 
-    #[cfg(feature = "tpm2")]
+    // Generate 1024 bytes of random test data to encrypt
+    let data = random_data();
+
+    // Generate user-provided password (first layer of security)
+    let password = utility::generate_password(32);
+    let config: Vec<u8>;
+    let tpm_data: tpm2::ProtectedKey;
+
+    // Phase 1: Initial encryption with TPM-protected password
     {
-        // Generate 1024 bytes of random test data to encrypt
-        let mut data: Vec<u8> = vec![0; 1024];
-        for e in data.iter_mut() {
-            *e = rand::random();
-        }
+        // Initialize TPM hardware connection
+        let mut tpm2_instance =
+            tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
 
-        // Generate user-provided password (first layer of security)
-        let password = utility::generate_password(32);
-        let config: Vec<u8>;
-        let tpm_data: tpm2::TpmBlob;
+        // Generate random 32-byte TPM-protected password (second layer of security)
+        let password2: [u8; 32] = rand::random();
 
-        // Phase 1: Initial encryption with TPM-protected password
-        {
-            // Initialize TPM hardware connection
-            let mut tpm2_instance =
-                tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+        // Build protected password with 2048 iterations for key strengthening
+        let protected_password =
+            tpm2::Password::build(&password2, std::num::NonZeroU32::new(2048).unwrap());
 
-            // Generate random 32-byte TPM-protected password (second layer of security)
-            let password2: [u8; 32] = rand::random();
+        // Combine user password with TPM-protected password for encryption
+        let password_combined = [password.as_bytes(), protected_password.password()].concat();
 
-            // Build protected password with 2048 iterations for key strengthening
-            let protected_password =
-                tpm2::Password::build(&password2, std::num::NonZeroU32::new(2048).unwrap());
+        // Encrypt the test data using the combined password
+        config = tpm2::encrypt(&data, &password_combined);
 
-            // Combine user password with TPM-protected password for encryption
-            let password_combined = [password.as_bytes(), protected_password.password()].concat();
+        // Extract the protected password data for TPM sealing
+        let epdata = protected_password.data();
 
-            // Encrypt the test data using the combined password
-            config = tpm2::encrypt(&data, &password_combined);
-
-            // Extract the protected password data for TPM sealing
-            let epdata = protected_password.data();
-
-            // Seal the protected password data using TPM hardware
-            tpm_data = tpm2_instance.encrypt(&epdata).unwrap();
-        }
-
-        // Phase 2: Test blob serialization and cross-session recovery
-        {
-            // Serialize TPM blob for storage/transmission
-            let d = tpm_data.data();
-
-            // Rebuild TPM blob from serialized data
-            let e = tpm2::TpmBlob::rebuild(&d);
-
-            // Create new TPM session to simulate cross-session recovery
-            let mut tpm2_session =
-                tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
-
-            // Unseal the protected password data from TPM
-            let epdata = tpm2_session.decrypt(e).unwrap();
-
-            // Rebuild the protected password from unsealed data
-            let protected_password = tpm2::Password::rebuild(&epdata);
-
-            // Reconstruct the combined password for decryption
-            let password_combined = [password.as_bytes(), protected_password.password()].concat();
-
-            // Decrypt and verify data integrity
-            let pconfig = tpm2::decrypt(config.clone(), &password_combined);
-            assert_eq!(pconfig, data);
-        }
-
-        // Phase 3: Final verification with original TPM blob
-        {
-            // Create another new TPM session for final validation
-            let mut tpm2_final =
-                tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
-
-            // Decrypt using original TPM blob (not serialized/rebuilt)
-            let epdata = tpm2_final.decrypt(tpm_data).unwrap();
-
-            // Rebuild protected password from decrypted data
-            let protected_password = tpm2::Password::rebuild(&epdata);
-
-            // Reconstruct combined password
-            let password_combined = [password.as_bytes(), protected_password.password()].concat();
-
-            // Final decryption and verification
-            let pconfig = tpm2::decrypt(config, &password_combined);
-            assert_eq!(pconfig, data);
-
-            println!("TPM2 testing passed");
-        }
+        // Seal the protected password data using TPM hardware
+        tpm_data = tpm2::ProtectedKey::new(tpm2_instance.seal(&epdata, None).unwrap(), false);
     }
+
+    // Phase 2: Test blob serialization and cross-session recovery
+    {
+        // Serialize blob for storage/transmission and rebuild it
+        let d = tpm_data.data();
+        let e = tpm2::ProtectedKey::rebuild(&d).expect("Failed to rebuild protected key");
+        assert!(!e.auth_required());
+
+        // Create new TPM session to simulate cross-session recovery
+        let mut tpm2_session = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+
+        // Unseal the protected password data from TPM
+        let epdata = tpm2_session
+            .unseal(e.into(), None)
+            .expect("Failed to unseal");
+
+        // Rebuild the protected password from unsealed data
+        let protected_password =
+            tpm2::Password::rebuild(&epdata).expect("Failed to rebuild password");
+
+        // Reconstruct the combined password for decryption
+        let password_combined = [password.as_bytes(), protected_password.password()].concat();
+
+        // Decrypt and verify data integrity
+        let pconfig = tpm2::decrypt(config.clone(), &password_combined).expect("Failed to decrypt");
+        assert_eq!(pconfig, data);
+    }
+
+    // Phase 3: Final verification with the original sealed key
+    {
+        // Create another new TPM session for final validation
+        let mut tpm2_final = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+
+        // Decrypt using original TPM blob (not serialized/rebuilt)
+        let blob: tpm2::TpmBlob = tpm_data.into();
+        let epdata = tpm2_final
+            .unseal(blob, None)
+            .expect("Failed to unseal original blob");
+        let protected_password =
+            tpm2::Password::rebuild(&epdata).expect("Failed to rebuild password");
+        let password_combined = [password.as_bytes(), protected_password.password()].concat();
+        let pconfig = tpm2::decrypt(config, &password_combined).expect("Failed to decrypt");
+        assert_eq!(pconfig, data);
+
+        println!("TPM2 testing passed");
+    }
+}
+
+/// Test that a blob sealed with an authorization value cannot be unsealed without it
+///
+/// This is the property that makes the sealed configuration key useless to an attacker
+/// who has copied the disk and can talk to the tpm, but does not know the master secret.
+///
+/// Note that this only performs a single failed authorization attempt, because failed
+/// attempts count against the tpm dictionary attack counter.
+#[tokio::test]
+#[cfg(feature = "tpm2")]
+async fn tpm2_auth_required() {
+    let data = random_data();
+    let master = utility::generate_password(32);
+
+    // A sealed blob is consumed by `unseal`, so hand out a fresh copy each time.
+    fn sealed_copy(blob: &tpm2::TpmBlob) -> tpm2::TpmBlob {
+        tpm2::TpmBlob::rebuild(&blob.data()).expect("Failed to rebuild blob")
+    }
+
+    let mut tpm = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+    let auth = tpm2::master_auth("testconfig", master.as_bytes()).expect("Failed to derive auth");
+    let blob = tpm
+        .seal(&data, Some(&auth))
+        .expect("Failed to seal with auth");
+    let auth_required = tpm2::ProtectedKey::new(sealed_copy(&blob), true);
+    assert!(auth_required.auth_required());
+
+    // A wrong master secret must be refused.
+    let wrong =
+        tpm2::master_auth("testconfig", b"not the master secret").expect("Failed to derive auth");
+    assert!(tpm.unseal(sealed_copy(&blob), Some(&wrong)).is_err());
+
+    // Without any auth value the tpm must refuse as well.
+    assert!(tpm.unseal(sealed_copy(&blob), None).is_err());
+
+    // With the right auth value it works, in a fresh session as at service start.
+    let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+    let unsealed = tpm2
+        .unseal(sealed_copy(&blob), Some(&auth))
+        .expect("Failed to unseal with auth");
+    assert_eq!(unsealed, data);
+}
+
+/// Test that the master secret derives a tpm authorization value deterministically, and
+/// that the configuration name is mixed in so two configurations using the same master
+/// secret do not share an authorization value.
+#[tokio::test]
+#[cfg(feature = "tpm2")]
+async fn tpm2_master_auth_derivation() {
+    let master = utility::generate_password(32);
+
+    let a = tpm2::master_auth("one", master.as_bytes()).unwrap();
+    let b = tpm2::master_auth("one", master.as_bytes()).unwrap();
+    let c = tpm2::master_auth("two", master.as_bytes()).unwrap();
+
+    assert_eq!(a.as_bytes(), b.as_bytes());
+    assert_ne!(a.as_bytes(), c.as_bytes());
+    // A tpm2 auth value is limited to 64 bytes.
+    assert!(a.as_bytes().len() <= 64);
+}
+
+/// Test that the legacy bare [`tpm2::TpmBlob`] file format is still readable, and is
+/// treated as not requiring an authorization value.
+#[tokio::test]
+#[cfg(feature = "tpm2")]
+async fn tpm2_legacy_protected_key_format() {
+    let data = random_data();
+    let mut tpm = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+    let blob = tpm.seal(&data, None).expect("Failed to seal");
+    let legacy = blob.data();
+
+    let pk = tpm2::ProtectedKey::rebuild(&legacy).expect("Failed to read legacy format");
+    assert!(!pk.auth_required());
+
+    let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+    let blob: tpm2::TpmBlob = pk.into();
+    assert_eq!(tpm2.unseal(blob, None).unwrap(), data);
+}
+
+/// Test that malformed sealed key files are reported rather than causing a panic
+#[tokio::test]
+#[cfg(feature = "tpm2")]
+async fn tpm2_malformed_protected_key() {
+    assert!(tpm2::ProtectedKey::rebuild(&[7, 7, 7]).is_err());
+    assert!(tpm2::TpmBlob::rebuild(&[7, 7, 7]).is_err());
 }

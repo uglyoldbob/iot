@@ -3,7 +3,59 @@
 use ring::aead::Aad;
 
 #[cfg(feature = "tpm2")]
-use tss_esapi::structures::{CreatePrimaryKeyResult, Private, Public, SensitiveData};
+use tss_esapi::interface_types::session_handles::AuthSession;
+#[cfg(feature = "tpm2")]
+use tss_esapi::structures::{Auth, CreatePrimaryKeyResult, Private, Public, SensitiveData};
+
+/// The environment variable used to override the tcti used to talk to the tpm2 hardware.
+///
+/// This is primarily there so that the tpm2 integration tests can be run against a
+/// software simulator (swtpm) instead of requiring real hardware. The value uses the
+/// same syntax as `TPM2TOOLS_TCTI`, for example `swtpm:host=127.0.0.1,port=2321`.
+pub const TCTI_ENV_VAR: &str = "RUST_IOT_TPM2_TCTI";
+
+/// The number of pbkdf2 iterations used to stretch the operator supplied master
+/// secret into a tpm2 authorization value.
+///
+/// Unlike the configuration encryption key, which is derived from 32 bytes of
+/// randomly generated material, the master secret is expected to be something a
+/// human may type, so it is stretched aggressively.
+pub const MASTER_AUTH_ITERATIONS: u32 = 600_000;
+
+/// Errors that can occur while protecting or recovering configuration data.
+#[derive(Debug)]
+pub enum Error {
+    /// The stored data was not written by [`encrypt`]/[`TpmBlob::data`].
+    MalformedData,
+    /// The data did not decrypt, the supplied secret was wrong or the data was
+    /// modified after it was written.
+    AuthenticationFailed,
+    /// The tpm2 hardware could not be initialised or did not accept the request.
+    #[cfg(feature = "tpm2")]
+    Tpm(tss_esapi::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::MalformedData => write!(f, "protected data is not in a recognizable format"),
+            Error::AuthenticationFailed => {
+                write!(f, "decryption failed, wrong secret or tampered data")
+            }
+            #[cfg(feature = "tpm2")]
+            Error::Tpm(e) => write!(f, "tpm2 operation failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[cfg(feature = "tpm2")]
+impl From<tss_esapi::Error> for Error {
+    fn from(value: tss_esapi::Error) -> Self {
+        Self::Tpm(value)
+    }
+}
 
 /// Represents aead encrypted data
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -18,9 +70,13 @@ struct AeadEncryptedData {
 
 /// Retrieve the default path for the tpm2 device node
 #[cfg(all(feature = "tpm2", target_os = "linux"))]
-#[allow(dead_code)]
 pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
     use std::str::FromStr;
+    if let Ok(tcti) = std::env::var(TCTI_ENV_VAR) {
+        if let Ok(dc) = tss_esapi::tcti_ldr::TctiNameConf::from_str(&tcti) {
+            return dc;
+        }
+    }
     let node = "/dev/tpmrm0";
     let dc = tss_esapi::tcti_ldr::DeviceConfig::from_str(node).unwrap();
 
@@ -29,8 +85,13 @@ pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
 
 #[cfg(all(feature = "tpm2", target_os = "windows"))]
 pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
-    let name = tss_esapi::tcti_ldr::TctiNameConf::Tbs;
-    name
+    use std::str::FromStr;
+    if let Ok(tcti) = std::env::var(TCTI_ENV_VAR) {
+        if let Ok(dc) = tss_esapi::tcti_ldr::TctiNameConf::from_str(&tcti) {
+            return dc;
+        }
+    }
+    tss_esapi::tcti_ldr::TctiNameConf::Tbs
 }
 
 #[allow(dead_code)]
@@ -67,8 +128,13 @@ pub fn encrypt(data: &[u8], password: &[u8]) -> Vec<u8> {
 
 #[allow(dead_code)]
 /// Decrypt some encrypted data with the specified password.
-pub fn decrypt(edata: Vec<u8>, password: &[u8]) -> Vec<u8> {
-    let edata: AeadEncryptedData = bincode::deserialize(&edata).unwrap();
+///
+/// Unlike previous revisions of this function, a wrong password or corrupt data
+/// results in an [`Err`] rather than a panic, as both are attacker controlled
+/// inputs to the configuration loader.
+pub fn decrypt(edata: Vec<u8>, password: &[u8]) -> Result<Vec<u8>, Error> {
+    let edata: AeadEncryptedData =
+        bincode::deserialize(&edata).map_err(|_| Error::MalformedData)?;
 
     let mut keydata = [0; 32];
     ring::pbkdf2::derive(
@@ -78,7 +144,8 @@ pub fn decrypt(edata: Vec<u8>, password: &[u8]) -> Vec<u8> {
         password,
         &mut keydata,
     );
-    let key = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &keydata).unwrap();
+    let key = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &keydata)
+        .map_err(|_| Error::AuthenticationFailed)?;
     let open_key = ring::aead::LessSafeKey::new(key);
     let mut in_out = edata.data.clone();
     open_key
@@ -87,8 +154,8 @@ pub fn decrypt(edata: Vec<u8>, password: &[u8]) -> Vec<u8> {
             Aad::from([]),
             &mut in_out,
         )
-        .expect("Failed to decrypt configuration")
-        .to_vec()
+        .map(|d| d.to_vec())
+        .map_err(|_| Error::AuthenticationFailed)
 }
 
 /// A password, stretched with pbkdf2
@@ -100,6 +167,15 @@ pub struct Password {
     iterations: std::num::NonZeroU32,
     /// The password
     data: Vec<u8>,
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        // The stretched password is used directly as the configuration encryption
+        // key, so make sure it does not linger in freed memory.
+        use zeroize::Zeroize;
+        self.data.zeroize();
+    }
 }
 
 impl Password {
@@ -130,8 +206,8 @@ impl Password {
 
     #[allow(dead_code)]
     /// Rebuild a Self with the serialized data.
-    pub fn rebuild(data: &[u8]) -> Self {
-        bincode::deserialize(data).unwrap()
+    pub fn rebuild(data: &[u8]) -> Result<Self, Error> {
+        bincode::deserialize(data).map_err(|_| Error::MalformedData)
     }
 
     #[allow(dead_code)]
@@ -139,6 +215,33 @@ impl Password {
     pub fn password(&self) -> &[u8] {
         &self.data
     }
+}
+
+#[cfg(feature = "tpm2")]
+/// Stretch an operator supplied master secret into a tpm2 authorization value.
+///
+/// The salt is a fixed domain separator combined with the name of the
+/// configuration being protected. It is not a secret; it only ensures that the
+/// same master secret used for two different configurations results in two
+/// different authorization values.
+pub fn master_auth(name: &str, master_secret: &[u8]) -> Result<Auth, Error> {
+    let mut salt = b"rust-iot-tpm2-auth:".to_vec();
+    salt.extend_from_slice(name.as_bytes());
+    let mut derived = vec![0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(MASTER_AUTH_ITERATIONS).unwrap(),
+        &salt,
+        master_secret,
+        &mut derived,
+    );
+    // A tpm2 auth value is at most 64 bytes, 32 are used here.
+    let auth = Auth::from_bytes(&derived).map_err(|_| Error::MalformedData);
+    use zeroize::Zeroize;
+    // Auth keeps its own contents zeroized on drop, but the scratch buffer would
+    // otherwise be freed with the derived value still in it.
+    derived.zeroize();
+    auth
 }
 
 #[cfg(feature = "tpm2")]
@@ -160,9 +263,72 @@ impl TpmBlob {
     }
 
     #[allow(dead_code)]
-    /// Serialize self from a slice
-    pub fn rebuild(data: &[u8]) -> Self {
-        bincode::deserialize(data).unwrap()
+    /// Rebuild a Self from a slice.
+    ///
+    /// The contents of this file are attacker controlled, so malformed data is
+    /// reported as an error rather than a panic.
+    pub fn rebuild(data: &[u8]) -> Result<Self, Error> {
+        bincode::deserialize(data).map_err(|_| Error::MalformedData)
+    }
+}
+
+#[cfg(feature = "tpm2")]
+/// The on disk form of the tpm sealed configuration key.
+///
+/// This records whether an authorization value is needed to unseal the blob. That flag
+/// cannot live inside the sealed data itself (the data is only available after
+/// unsealing), and it is deliberately not determined by trial unsealing: a failed auth
+/// attempt counts against the tpm dictionary attack counter, so probing would lock the
+/// operator out of their own hardware. A wrong flag can therefore only ever cause a
+/// failure, never a downgrade.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct ProtectedKey {
+    /// Is an authorization value required to unseal the blob?
+    auth_required: bool,
+    /// The sealed blob containing the configuration key.
+    blob: TpmBlob,
+}
+
+#[cfg(feature = "tpm2")]
+impl ProtectedKey {
+    /// Build a new self from a sealed blob and whether it requires an auth value.
+    pub fn new(blob: TpmBlob, auth_required: bool) -> Self {
+        Self {
+            auth_required,
+            blob,
+        }
+    }
+
+    /// Was this key sealed behind an operator supplied master secret?
+    pub fn auth_required(&self) -> bool {
+        self.auth_required
+    }
+
+    /// Serialize self for storage.
+    pub fn data(&self) -> Vec<u8> {
+        bincode::serialize(self).unwrap()
+    }
+
+    /// Rebuild a self from a slice.
+    ///
+    /// Older releases wrote a bare [`TpmBlob`] here, which by definition never had an
+    /// authorization value, so that format is still accepted.
+    pub fn rebuild(data: &[u8]) -> Result<Self, Error> {
+        if let Ok(pk) = bincode::deserialize::<Self>(data) {
+            return Ok(pk);
+        }
+        let blob = TpmBlob::rebuild(data)?;
+        Ok(Self {
+            auth_required: false,
+            blob,
+        })
+    }
+}
+
+#[cfg(feature = "tpm2")]
+impl From<ProtectedKey> for TpmBlob {
+    fn from(value: ProtectedKey) -> Self {
+        value.blob
     }
 }
 
@@ -178,9 +344,12 @@ pub struct Tpm2 {
 #[cfg(feature = "tpm2")]
 impl Tpm2 {
     /// Contruct a new tpm, using the specified node to commmunicate to the tpm hardware
-    #[allow(dead_code)]
-    pub fn new(node: tss_esapi::tcti_ldr::TctiNameConf) -> Option<Self> {
-        let mut context = tss_esapi::Context::new(node).ok()?;
+    ///
+    /// Any failure to talk to, or set up a useable key on, the hardware is returned as
+    /// an error. Callers that merely wish to log the reason and fall back should use
+    /// [`Tpm2::open`] instead.
+    pub fn new(node: tss_esapi::tcti_ldr::TctiNameConf) -> Result<Self, Error> {
+        let mut context = tss_esapi::Context::new(node)?;
 
         let object_attributes = tss_esapi::attributes::ObjectAttributesBuilder::new()
             .with_fixed_tpm(true)
@@ -190,8 +359,7 @@ impl Tpm2 {
             .with_user_with_auth(true)
             .with_decrypt(true)
             .with_restricted(true)
-            .build()
-            .expect("Failed to build object attributes");
+            .build()?;
 
         let primary_pub = tss_esapi::structures::PublicBuilder::new()
             .with_public_algorithm(
@@ -207,66 +375,84 @@ impl Tpm2 {
                 ),
             )
             .with_symmetric_cipher_unique_identifier(tss_esapi::structures::Digest::default())
-            .build()
-            .unwrap();
+            .build()?;
 
-        let pkr = context
-            .execute_with_nullauth_session(|ctx| {
-                ctx.create_primary(
-                    tss_esapi::interface_types::reserved_handles::Hierarchy::Owner,
-                    primary_pub,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            })
-            .unwrap();
+        // This is a deterministic primary key derived from the owner seed, so the same
+        // key is produced on every start without having to persist anything.
+        let pkr = context.execute_with_nullauth_session(|ctx| {
+            ctx.create_primary(
+                tss_esapi::interface_types::reserved_handles::Hierarchy::Owner,
+                primary_pub,
+                None,
+                None,
+                None,
+                None,
+            )
+        })?;
 
-        Some(Self { context, pkr })
+        Ok(Self { context, pkr })
+    }
+
+    /// Construct a new tpm, logging the reason and returning `None` if the hardware is
+    /// missing or unusable.
+    pub fn open(node: tss_esapi::tcti_ldr::TctiNameConf) -> Option<Self> {
+        match Self::new(node) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                service::log::error!("TPM2 unavailable: {e}");
+                None
+            }
+        }
     }
 
     #[allow(dead_code)]
-    /// Decrypt the given blob with the tpm
-    pub fn decrypt(&mut self, blob: TpmBlob) -> Result<Vec<u8>, ()> {
-        let edata = &blob.data;
-        let enc_private = Private::from_bytes(edata).unwrap();
+    /// Decrypt the given blob with the tpm.
+    ///
+    /// `auth` must be supplied when the blob was sealed with an authorization value
+    /// (see [`Tpm2::seal`]). Without the correct authorization value the tpm refuses to
+    /// unseal the data, which is what makes the sealed blob useless to an attacker that
+    /// can read the disk and talk to the tpm but does not know the master secret.
+    pub fn unseal(&mut self, blob: TpmBlob, auth: Option<&Auth>) -> Result<Vec<u8>, Error> {
+        let enc_private = Private::from_bytes(&blob.data).map_err(|_| Error::MalformedData)?;
         let unsealed = self
             .context
-            .execute_with_nullauth_session(|ctx| {
+            .execute_with_session(Some(AuthSession::Password), |ctx| {
                 // When we wish to unseal the data, we must load this object like any other meeting
                 // any policy or authValue requirements.
-                let sealed_data_object = ctx
-                    .load(self.pkr.key_handle, enc_private, blob.public)
-                    .unwrap();
-                ctx.unseal(sealed_data_object.into())
-            })
-            .unwrap();
+                let sealed_data_object = ctx.load(self.pkr.key_handle, enc_private, blob.public)?;
+                if let Some(auth) = auth {
+                    ctx.tr_set_auth(sealed_data_object.into(), auth.clone())?;
+                }
+                let data = ctx.unseal(sealed_data_object.into())?;
+                // Do not leave the object loaded in the tpm between calls.
+                ctx.flush_context(sealed_data_object.into())?;
+                Ok::<_, tss_esapi::Error>(data)
+            })?;
         Ok(unsealed.to_vec())
     }
 
     #[allow(dead_code)]
-    /// Ecnrypt some data into a blob
-    pub fn encrypt(&mut self, data: &[u8]) -> Result<TpmBlob, ()> {
+    /// Ecnrypt some data into a blob, optionally binding it to an authorization value.
+    ///
+    /// When `auth` is `Some`, unsealing the resulting blob requires both this tpm and
+    /// the authorization value.
+    pub fn seal(&mut self, data: &[u8], auth: Option<&Auth>) -> Result<TpmBlob, Error> {
         // A sealed data object is a specialised form of a HMAC key. There are strict requirements for
         // the object attributes and algorithms to signal to the TPM that this is a sealed data object.
         let object_attributes = tss_esapi::attributes::ObjectAttributesBuilder::new()
             .with_fixed_tpm(true)
             .with_fixed_parent(true)
-            .with_st_clear(true)
-            // To access the sealed data we require user auth or policy. In this example we
-            // set a null authValue.
+            // The blob is reloaded from disk on every start, so it must survive a
+            // tpm restart just like the storage key it hangs from.
+            .with_st_clear(false)
+            // To access the sealed data we require user auth or policy. If no auth value
+            // is supplied below this is a null authValue.
             .with_user_with_auth(true)
             // Must be clear (not set). This is because the sensitive data is
             // input from an external source.
-            // .with_sensitive_data_origin(true)
             // For sealed data, none of sign, decrypt or restricted can be set. This indicates
             // the created object is a sealed data object.
-            // .with_decrypt(false)
-            // .with_restricted(false)
-            // .with_sign_encrypt(false)
-            .build()
-            .expect("Failed to build object attributes");
+            .build()?;
 
         let key_pub = tss_esapi::structures::PublicBuilder::new()
             // A sealed data object is an HMAC key with a NULL hash scheme.
@@ -281,28 +467,24 @@ impl Tpm2 {
                 tss_esapi::structures::KeyedHashScheme::Null,
             ))
             .with_keyed_hash_unique_identifier(tss_esapi::structures::Digest::default())
-            .build()
-            .unwrap();
+            .build()?;
 
-        let sensitive_data = SensitiveData::from_bytes(data).unwrap();
+        let sensitive_data = SensitiveData::from_bytes(data).map_err(|_| Error::MalformedData)?;
 
-        let (enc_private, public) = self
-            .context
-            .execute_with_nullauth_session(|ctx| {
-                // Create the sealed data object. The encrypted private component is now encrypted and
-                // contains our data. Like any other TPM object, to load this we require the public
-                // component as well. Both should be persisted for future use.
-                ctx.create(
-                    self.pkr.key_handle,
-                    key_pub,
-                    None,
-                    Some(sensitive_data),
-                    None,
-                    None,
-                )
-                .map(|key| (key.out_private, key.out_public))
-            })
-            .unwrap();
+        let (enc_private, public) = self.context.execute_with_nullauth_session(|ctx| {
+            // Create the sealed data object. The encrypted private component is now encrypted and
+            // contains our data. Like any other TPM object, to load this we require the public
+            // component as well. Both should be persisted for future use.
+            ctx.create(
+                self.pkr.key_handle,
+                key_pub,
+                auth.cloned(),
+                Some(sensitive_data),
+                None,
+                None,
+            )
+            .map(|key| (key.out_private, key.out_public))
+        })?;
         Ok(TpmBlob {
             data: enc_private.to_vec(),
             public,

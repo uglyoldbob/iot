@@ -85,3 +85,35 @@ jobs:
         files: codecov.json
         fail_ci_if_error: true
 
+  # The default test run does not enable the tpm2 feature, which leaves every tpm2 code
+  # path uncompiled and untested. This job builds with the feature and runs the tpm2 test
+  # suite against a software simulator so the sealing and unsealing logic is actually
+  # exercised. See tpm2::TCTI_ENV_VAR for how the tcti is selected.
+  tpm2:
+    name: TPM2 tests (swtpm simulator)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pkgconf libpcsclite-dev libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev swtpm libtpms0 libtss2-tcti-swtpm0
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - name: Start the tpm2 simulator
+      run: |
+        mkdir -p /tmp/swtpm
+        swtpm socket \
+          --tpm2 \
+          --tpmstate dir=/tmp/swtpm \
+          --server type=network,port=2321 \
+          --ctrl type=unixio,path=/tmp/swtpm/swtpm.sock \
+          --flags not-need-init,startup-clear &
+        # Give the simulator a moment to start listening.
+        sleep 3
+    - name: Run tpm2 tests
+      env:
+        RUST_IOT_TPM2_TCTI: swtpm:host=127.0.0.1,port=2321
+      run: cargo test --features tpm2 --test tpm2
+
