@@ -592,9 +592,25 @@ async fn handle_ca_main_admin_page(
                                     tr.table_cell(|c| {
                                         c.division(|d| {
                                             d.class("requestor-info");
-                                            d.division(|d| d.class("requestor-name").text(csr.0.name));
-                                            d.division(|d| d.class("requestor-email").text(csr.0.email));
-                                            d.division(|d| d.class("requestor-email").text(csr.0.phone));
+                                            // These three come from the request form, and the
+                                            // renderer writes element text verbatim, so they
+                                            // are escaped here. They are shown on the operator
+                                            // dashboard, which is where injected script would
+                                            // be worth something.
+                                            d.division(|d| {
+                                                d.class("requestor-name")
+                                                    .text(crate::utility::escape_html(&csr.0.name))
+                                            });
+                                            d.division(|d| {
+                                                d.class("requestor-email").text(
+                                                    crate::utility::escape_html(&csr.0.email),
+                                                )
+                                            });
+                                            d.division(|d| {
+                                                d.class("requestor-email").text(
+                                                    crate::utility::escape_html(&csr.0.phone),
+                                                )
+                                            });
                                             d
                                         });
                                         c
@@ -633,22 +649,36 @@ async fn handle_ca_main_admin_page(
                                             if oid == *cert_common::oid::OID_CERT_ALTERNATIVE_NAME {
                                                 use der::Decode;
                                                 for value in attr.values.iter() {
-                                                    if let Ok(s) = value.decode_as::<der::asn1::Utf8StringRef>() {
+                                                    if let Ok(s) =
+                                                        value.decode_as::<der::asn1::Utf8StringRef>()
+                                                    {
                                                         vr.push(s.to_string());
                                                     }
-                                                    if let Ok(s) = value.decode_as::<der::asn1::PrintableStringRef>() {
+                                                    if let Ok(s) = value
+                                                        .decode_as::<der::asn1::PrintableStringRef>()
+                                                    {
                                                         vr.push(s.to_string());
                                                     }
-                                                    if let Ok(s) = value.decode_as::<der::asn1::Ia5String>() {
+                                                    if let Ok(s) =
+                                                        value.decode_as::<der::asn1::Ia5String>()
+                                                    {
                                                         vr.push(s.to_string());
                                                     }
-                                                    if let Ok(s) = value.decode_as::<der::asn1::TeletexString>() {
+                                                    if let Ok(s) =
+                                                        value.decode_as::<der::asn1::TeletexString>()
+                                                    {
                                                         vr.push(s.to_string());
                                                     }
                                                 }
                                             }
                                         }
-                                        vr.join("<br >")
+                                        // Escaped per entry rather than after the join, so the
+                                        // separator below stays the markup this page wants
+                                        // while the requester supplied names cannot be.
+                                        vr.iter()
+                                            .map(|v| crate::utility::escape_html(v))
+                                            .collect::<Vec<String>>()
+                                            .join("<br >")
                                     })
                                         .ok()
                                         .unwrap_or(String::new());
@@ -675,7 +705,13 @@ async fn handle_ca_main_admin_page(
                                     tr.table_cell(|c| {
                                         c.division(|d| {
                                             d.class("cert-details");
-                                            d.division(|d| d.class("cert-cn").text(cn_v));
+                                            d.division(|d| {
+                                                d.class("cert-cn")
+                                                    .text(crate::utility::escape_html(&cn_v))
+                                            });
+                                            // `san` was escaped entry by entry above so that the
+                                            // `<br >` separators between them survive; escaping
+                                            // the joined string again here would show them.
                                             d.division(|d| d.class("cert-san").text(san));
                                             d
                                         });

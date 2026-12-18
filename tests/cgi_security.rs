@@ -757,7 +757,10 @@ mod endpoint {
 
         // And the run ends with the bundle, after which no session is left behind.
         let done = run_with(&refs, "POST", &format!("step=29&csrf={csrf}"));
-        let head = &done[..done.len().min(400)];
+        // `done` is a lossy rendering of a binary zip body, so a fixed byte offset can land
+        // inside a multi-byte character and panic the slice. That would replace whatever the
+        // real assertion below reports with a slicing error, so take the prefix by characters.
+        let head: String = done.chars().take(400).collect();
         assert_eq!(status(&done), 200, "{head}");
         assert!(
             done.contains("content-type: application/zip"),

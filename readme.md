@@ -37,6 +37,26 @@ Because the sealed configuration key can only be unsealed by the tpm that sealed
 
 Two deployment steps remain yours: listen for tls on this location only, and redirect plain http to it at the listener so there is one code path. Both belong at the vhost rather than in this program, which can only reject what reaches it.
 
+***Client certificates behind a reverse proxy***
+
+The dedicated server authenticates operators and customers from the client certificate presented during the tls
+handshake, which the rustls layer verifies against the authorities configured as client certifiers. A reverse proxy
+that terminates tls on behalf of this program cannot pass that proof along, because a header carries no evidence that
+the sender holds the private key. It can forward the certificate it verified in the `ssl_client_cert` request header,
+and the server will read it **only** when you set:
+
+      RUST_IOT_TRUST_PROXY_CLIENT_CERT=on
+
+The endpoint is inert without it, so a copy of this server reachable from a network cannot be handed admin identity by
+crafting a header. When you do enable it, the proxy is the authority on who the caller is, and the setup has to hold
+that promise:
+
+- The proxy must overwrite, never append, `ssl_client_cert`, so a real client cannot supply its own value.
+- This program must be reachable only from that proxy. Anyone who can open a connection directly is trusting the
+  proxy's judgement without the proxy being in the path.
+- Prefer terminating tls with client verification on this program (`https.require_certificate`) where you can, and use
+  the header only when the architecture forces the extra hop.
+
 ***Linux***
 
 Systemd is used for the service manager. journalctl -u rust-iot-{name} can be used to get the output of the service. systemctl (stop|start|restart) rust-iot-{name} can be used to manage the service.

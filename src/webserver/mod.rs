@@ -240,6 +240,124 @@ impl Future for BodyHandler {
     }
 }
 
+/// Set to a true value to let a reverse proxy hand client certificates to this program in
+/// the `ssl_client_cert` request header.
+///
+/// Leave this unset unless a proxy in front of this program owns that header. A header is
+/// not proof of possession of a private key, so enabling it means trusting the proxy to
+/// strip any value the real client sent and to substitute only a certificate it verified.
+pub const TRUST_PROXY_CERT_ENV_VAR: &str = "RUST_IOT_TRUST_PROXY_CLIENT_CERT";
+
+/// Whether the `ssl_client_cert` header has been opted into by the operator.
+fn proxy_cert_header_trusted() -> bool {
+    matches!(
+        std::env::var(TRUST_PROXY_CERT_ENV_VAR)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
+/// Resolve a url path against the static content root, refusing to leave it.
+///
+/// `root` is the directory holding the content, `url_path` the (possibly hostile) path
+/// component of a request. Returns `None` when the request tries to escape `root`, when it
+/// contains a parent directory component after resolution, or when nothing is there.
+fn resolve_static_path(root: &str, url_path: &str) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    // A leading '/' would make `Path::join` discard the root entirely.
+    let candidate = std::path::Path::new(root).join(url_path.trim_start_matches('/'));
+    // Everything below the root must stay below it. Neither `..` nor a symlink may step
+    // out, so the check happens on the canonical form of both sides.
+    let root = std::fs::canonicalize(root).ok()?;
+    let resolved = std::fs::canonicalize(candidate).ok()?;
+    if !resolved.starts_with(&root) {
+        return None;
+    }
+    // Defensive: a well formed content tree contains no parent components, and rejecting
+    // them keeps a future caller that skips canonicalization from reintroducing the bug.
+    if resolved
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    resolved.is_file().then_some(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_static_path;
+
+    /// A content root holding `secret.css`, plus a file outside it that must not be
+    /// reachable.
+    fn fixture() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("content");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("secret.css"), b"body{}\n").unwrap();
+        let outside = dir.path().join("keys.bin");
+        std::fs::write(&outside, b"do not serve me\n").unwrap();
+        (
+            dir,
+            root.to_string_lossy().into_owned(),
+            outside.to_string_lossy().into_owned(),
+        )
+    }
+
+    #[test]
+    fn a_plain_path_under_the_root_is_served() {
+        let (_keep, root, _outside) = fixture();
+        let got = resolve_static_path(&root, "/secret.css").expect("the file should resolve");
+        assert!(got.starts_with(&root));
+        assert!(got.ends_with("secret.css"));
+    }
+
+    #[test]
+    fn parent_directory_components_cannot_escape_the_root() {
+        let (_keep, root, _outside) = fixture();
+        for attempt in [
+            "/../keys.bin",
+            "/../../keys.bin",
+            "/subdir/../../../../keys.bin",
+            "/./../keys.bin",
+            "../keys.bin",
+        ] {
+            let resolved = resolve_static_path(&root, attempt);
+            assert!(
+                resolved.is_none(),
+                "{attempt} escaped the content root to {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absolute_url_path_cannot_discard_the_root() {
+        // `Path::join` replaces everything when handed an absolute path, which is why the
+        // leading slashes are stripped before joining.
+        let (_keep, root, _outside) = fixture();
+        assert!(resolve_static_path(&root, "///etc/passwd").is_none());
+    }
+
+    #[test]
+    fn a_missing_file_and_a_directory_are_not_served() {
+        let (_keep, root, _outside) = fixture();
+        assert!(resolve_static_path(&root, "/nope.css").is_none());
+        assert!(resolve_static_path(&root, "/").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cannot_lead_out_of_the_root() {
+        let (_keep, root, outside) = fixture();
+        std::os::unix::fs::symlink(&outside, std::path::Path::new(&root).join("leak.css")).unwrap();
+        assert!(resolve_static_path(&root, "/leak.css").is_none());
+    }
+}
+
 /// Handle a web request
 async fn handle<'a>(
     context: Arc<HttpContext>,
@@ -303,13 +421,21 @@ async fn handle<'a>(
         }
     }
 
-    let ssls = hdrs.get_all("ssl_client_cert");
-    for ssl in ssls {
-        use der::DecodePem;
-        if let Ok(d) = std::str::from_utf8(ssl.as_bytes()) {
-            let ssl = url_escape::decode(d);
-            if let Ok(x509) = x509_cert::Certificate::from_pem(ssl.as_bytes()) {
-                user_certs.inner.push(UserCert::ProxyCert(x509));
+    // A client certificate arriving in a header is an assertion made by whoever is in
+    // front of this program, not proof of anything the caller holds. Any client that can
+    // open a connection can set this header, and the authorization checks downstream can
+    // only compare public fields of a certificate, so trusting it by default hands admin
+    // access to the network. It is therefore inert unless the operator opts in, exactly
+    // like `RUST_IOT_TRUST_PROXY` does for `x-forwarded-proto`.
+    if proxy_cert_header_trusted() {
+        let ssls = hdrs.get_all("ssl_client_cert");
+        for ssl in ssls {
+            use der::DecodePem;
+            if let Ok(d) = std::str::from_utf8(ssl.as_bytes()) {
+                let ssl = url_escape::decode(d);
+                if let Ok(x509) = x509_cert::Certificate::from_pem(ssl.as_bytes()) {
+                    user_certs.inner.push(UserCert::ProxyCert(x509));
+                }
             }
         }
     }
@@ -325,6 +451,20 @@ async fn handle<'a>(
         .flatten()
         .unwrap_or_default()
         .to_string();
+    // The `Host` header ends up inside generated urls, and the renderer does not escape
+    // attribute values, so anything that is not a plausible hostname is dropped rather than
+    // carried into the page. A hostname is a fixed and boring character set, so this rejects
+    // quotes and angle brackets outright instead of trying to quote them afterwards.
+    let domain = if domain.len() <= 253
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        domain
+    } else {
+        service::log::warn!("Ignoring a Host header that is not a valid hostname");
+        String::new()
+    };
     service::log::debug!("Domain host is \"{}\"", domain);
     let domain2 = if let Some((a, _b)) = domain.as_str().split_once(':') {
         a.to_string()
@@ -363,6 +503,20 @@ async fn handle<'a>(
     } else {
         let response = hyper::Response::new("dummy");
         let (mut response, _) = response.into_parts();
+        // Reject a path that steps out of the root before the filesystem is consulted at
+        // all, so that not even the existence of a file outside the content root can be
+        // observed through the fallback selection below.
+        if std::path::Path::new(fixed_path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            service::log::warn!("Refusing to serve {} outside the content root", fixed_path);
+            response.status = StatusCode::NOT_FOUND;
+            return Ok(Response::from_parts(
+                response,
+                http_body_util::Full::new(hyper::body::Bytes::from("missing")),
+            ));
+        }
         // lookup the fixed path, if it exists use it, otherwise use the path from the static map
         // This means that the static map is a fallback
         let fixed_path = if let Some(a) = context.static_map.get(fixed_path) {
@@ -374,7 +528,21 @@ async fn handle<'a>(
         } else {
             fixed_path.to_string()
         };
-        let sys_path = std::path::PathBuf::from(context.root.to_owned() + &fixed_path);
+        // The uri path is used verbatim by hyper, which neither normalises dot segments
+        // nor rejects them, so `/../../etc/shadow` reaches here intact. Resolve the
+        // candidate and refuse anything that lands outside the content root before it
+        // touches the filesystem.
+        let sys_path = match resolve_static_path(&context.root, &fixed_path) {
+            Some(p) => p,
+            None => {
+                service::log::warn!("Refusing to serve {} outside the content root", fixed_path);
+                response.status = StatusCode::NOT_FOUND;
+                return Ok(Response::from_parts(
+                    response,
+                    http_body_util::Full::new(hyper::body::Bytes::from("missing")),
+                ));
+            }
+        };
         let file = tokio::fs::read(sys_path.clone()).await;
         let body = match file {
             Ok(c) => {
@@ -426,6 +594,9 @@ async fn handle<'a>(
         Some(ref x) => {
             let testcookie: cookie::CookieBuilder = cookie::Cookie::build((&cookiename, x))
                 .http_only(true)
+                // The cookie must never travel over the plain http listener, or a
+                // downgraded request leaks it.
+                .secure(ec.https)
                 .path(proxy)
                 .same_site(cookie::SameSite::Strict);
             testcookie
@@ -433,6 +604,7 @@ async fn handle<'a>(
         None => {
             let testcookie: cookie::CookieBuilder = cookie::Cookie::build((&cookiename, ""))
                 .http_only(true)
+                .secure(ec.https)
                 .path(proxy)
                 .expires(time::OffsetDateTime::UNIX_EPOCH)
                 .same_site(cookie::SameSite::Strict);
@@ -443,6 +615,18 @@ async fn handle<'a>(
     if let Ok(h) = hyper::http::header::HeaderValue::from_str(&sent_cookie.to_string()) {
         response.headers.append("Set-Cookie", h);
     }
+    // Baseline hardening for every response this server produces. `x-frame-options` matters
+    // here because admin authorization can be a browser-held client certificate, which
+    // `same-site` cookie rules do not constrain, and `nosniff` stops a stored upload being
+    // reinterpreted as script.
+    response.headers.append(
+        "X-Content-Type-Options",
+        hyper::header::HeaderValue::from_static("nosniff"),
+    );
+    response.headers.append(
+        "X-Frame-Options",
+        hyper::header::HeaderValue::from_static("DENY"),
+    );
     Ok(body.response)
 }
 

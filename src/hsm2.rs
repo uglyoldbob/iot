@@ -829,7 +829,24 @@ impl Hsm {
             .unwrap();
         let so_slot = pkcs11.get_slots_with_token().unwrap().remove(0);
         let so_pin = cryptoki::types::AuthPin::new(admin_pin.as_str().into());
-        pkcs11.init_token(so_slot, &so_pin, "InitialToken").unwrap();
+        // C_InitToken destroys every key object on the token. This path is reached from
+        // service start up (`PkiInstance::init_hsm`) whenever the `{name}-initialized`
+        // marker file is missing, so initializing unconditionally would wipe the CA
+        // signing key and generate a replacement pair under the same subject name.
+        let Ok(token_info) = pkcs11.get_token_info(so_slot) else {
+            service::log::error!(
+                "Failed to read the token info; refusing to initialize the PKCS#11 token"
+            );
+            return None;
+        };
+        if token_info.token_initialized() {
+            service::log::info!(
+                "Token \"{}\" is already initialized, using the existing token",
+                token_info.label()
+            );
+        } else {
+            pkcs11.init_token(so_slot, &so_pin, "InitialToken").unwrap();
+        }
         {
             // open a session
             let session = pkcs11.open_rw_session(so_slot).unwrap();
@@ -875,7 +892,9 @@ impl Hsm {
             .initialize(cryptoki::context::CInitializeArgs::OsThreads)
             .unwrap();
         let slots = pkcs11.get_slots_with_token().unwrap();
-        if slots.len() < slot_num {
+        // `slot_num` is an index, so it has to be strictly less than the number of slots;
+        // `slots.len() < slot_num` let `slot_num == slots.len()` through and panicked.
+        if slot_num >= slots.len() {
             return None;
         }
         let so_slot = slots[slot_num];

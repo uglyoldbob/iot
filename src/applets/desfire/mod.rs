@@ -175,6 +175,19 @@ impl<'a> TryFrom<DbEntry<'a>> for CardKey {
     }
 }
 
+/// The length in bytes a card key of the given type must have.
+///
+/// `None` means the type is not one this code knows how to generate. The type string
+/// arrives straight from a POST form, so it cannot be taken to name a real key type.
+fn card_key_length(key_type: &str) -> Option<usize> {
+    match key_type {
+        "DES" => Some(8),
+        "TDES" | "AES" | "TWO_KEY_THREEDES" => Some(16),
+        "TKTDES" => Some(24),
+        _ => None,
+    }
+}
+
 #[enum_dispatch::enum_dispatch(FileTemplateTrait)]
 #[derive(strum::EnumIter, serde::Serialize, serde::Deserialize)]
 enum FileTemplate {
@@ -601,9 +614,13 @@ impl Ev1 {
                     crate::utility::decode_hex(serialhex.as_str());
                 if let Ok(serial) = serial {
                     if let Some(group) = s.get.get("applet_data") {
-                        ca.add_user_by_serial_to_applet_group(&serial, appletid, group.to_string())
+                        success = ca
+                            .add_user_by_serial_to_applet_group(
+                                &serial,
+                                appletid,
+                                group.to_string(),
+                            )
                             .await;
-                        success = true;
                     }
                 }
             }
@@ -1374,6 +1391,20 @@ impl Ev1 {
                 if let Some(app_name) = form.get_first("key_name") {
                     if let Some(key_auth) = form.get_first("key_auth") {
                         if let Some(key_type) = form.get_first("key_type") {
+                            // A `key_type` the generator does not handle used to fall
+                            // through to a zero length key that was still stored with a
+                            // plausible looking `keytype`. Zero padding then turns that
+                            // into an all zero (publicly known) application or master key
+                            // on every card issued against the row, so refuse it here.
+                            let Some(key_len) = card_key_length(key_type) else {
+                                html.body(|b| {
+                                    b.text("Unsupported key type");
+                                    b.line_break(|a| a);
+                                    backlinks(b, appletid, sget, s);
+                                    b
+                                });
+                                return;
+                            };
                             let mut app = CardKey::default();
                             let mut rng = rand::thread_rng();
                             app.key = match key_type {
@@ -1394,6 +1425,17 @@ impl Ev1 {
                                 }
                                 _ => Vec::new(),
                             };
+                            // Never insert a key whose length disagrees with the type it is
+                            // recorded as; it is unusable at best and silently weak at worst.
+                            if app.key.len() != key_len {
+                                html.body(|b| {
+                                    b.text("Failed to create key");
+                                    b.line_break(|a| a);
+                                    backlinks(b, appletid, sget, s);
+                                    b
+                                });
+                                return;
+                            }
                             app.name = app_name.to_string();
                             app.keytype = key_type.to_string();
                             app.auth = key_auth.to_string();

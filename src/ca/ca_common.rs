@@ -1620,6 +1620,31 @@ impl CaCertificateStorage {
             .await?;
         RevokeData::try_from(DbEntry::new(&row))
     }
+
+    /// Look up the revocation record for a serial, telling "there is none" apart from "the
+    /// query did not run".
+    ///
+    /// [`Self::revoked_by_serial`] folds both of those into [`DbError::Failed`], which is
+    /// fine when the caller only wants the record. A responder answering for a certificate
+    /// may not treat a database failure as "not revoked", because that reports a revoked
+    /// certificate as good.
+    pub async fn revocation_for_serial(
+        &self,
+        serial: &[u8],
+    ) -> Result<Option<RevokeData>, DbError> {
+        let rows = self
+            .query(
+                "SELECT revoked.date, revoked.reason FROM revoked \
+                 INNER JOIN serials ON revoked.id = serials.id \
+                 WHERE serials.serial=?",
+                &[DbValue::Blob(serial.to_vec())],
+            )
+            .await?;
+        match rows.first() {
+            None => Ok(None),
+            Some(row) => RevokeData::try_from(DbEntry::new(row)).map(Some),
+        }
+    }
 }
 
 /// The dialect specific text of a statement
@@ -4557,8 +4582,8 @@ impl Ca {
         let cert = certs.first();
         if let Some(cert) = cert {
             let serial = cert.tbs_certificate.serial_number.as_bytes();
-            if let MaybeError::Ok((id, dcert)) = self.get_cert_id_with_serial(serial).await {
-                if dcert.tbs_certificate.subject == cert.tbs_certificate.subject {
+            if let Ok(MaybeError::Ok((id, dcert))) = self.get_cert_id_with_serial(serial).await {
+                if same_certificate(&dcert, cert) {
                     return Some(id);
                 } else {
                     service::log::error!("Subjects dont match");
@@ -4593,7 +4618,7 @@ impl Ca {
 
     pub async fn revoke_certificate(&mut self, form: RevokeFormData) -> Result<(), ()> {
         let (id, _) = match self.get_cert_id_with_serial(&form.serial).await {
-            MaybeError::Ok(a) => a,
+            Ok(MaybeError::Ok(a)) => a,
             _ => return Err(()),
         };
         let date = chrono::Utc::now();
@@ -4976,22 +5001,34 @@ impl Ca {
         serial: &[u8],
         appletid: i64,
         groupname: String,
-    ) {
+    ) -> bool {
+        // The group name arrives from a request parameter and is later rendered back into
+        // pages and compared against the groups an applet defines, so it has to be an
+        // identifier rather than arbitrary text. Accepting anything here would let a stored
+        // group name carry markup into every page that lists memberships, and would create
+        // groups that no applet ever declared.
+        if !is_group_name(&groupname) {
+            service::log::error!("Refusing to add a user to an invalid group name");
+            return false;
+        }
         // See the note on removing a user: the membership of a revoked user still has to be
         // manageable, so only the id is looked up here.
-        if let Some(userid) = self.get_id_from_serial(serial.to_vec()).await {
-            self.medium
-                .execute(
-                    "INSERT INTO group_membership (userid, appletid, groupname) VALUES (?, ?, ?)",
-                    &[
-                        DbValue::int(userid),
-                        DbValue::int(appletid),
-                        DbValue::Text(groupname),
-                    ],
-                )
-                .await
-                .expect("Failed to insert group membership");
-        }
+        let Some(userid) = self.get_id_from_serial(serial.to_vec()).await else {
+            return false;
+        };
+        // A membership row that cannot be written is reported to the caller instead of
+        // taking the request down.
+        self.medium
+            .execute(
+                "INSERT INTO group_membership (userid, appletid, groupname) VALUES (?, ?, ?)",
+                &[
+                    DbValue::int(userid),
+                    DbValue::int(appletid),
+                    DbValue::Text(groupname),
+                ],
+            )
+            .await
+            .is_ok()
     }
 
     /// Retrieves a certificate id and certificate, if it is valid, or a reason for it to be invalid
@@ -5000,11 +5037,14 @@ impl Ca {
     pub async fn get_cert_id_with_serial(
         &self,
         serial: &[u8],
-    ) -> MaybeError<(i64, x509_cert::Certificate), ocsp::response::RevokedInfo> {
+    ) -> Result<
+        MaybeError<(i64, x509_cert::Certificate), ocsp::response::RevokedInfo>,
+        DbError,
+    > {
         let s_str = crate::utility::encode_hex(serial);
         service::log::info!("Looking for serial number {}", s_str);
         if matches!(self.medium, CaCertificateStorage::Nowhere) {
-            return MaybeError::None;
+            return Ok(MaybeError::None);
         }
         let serial = serial.to_vec();
         let cert_id: Result<(i64, Vec<u8>), DbError> = async {
@@ -5020,26 +5060,26 @@ impl Ca {
         }
         .await;
 
-        let revoke_query = self.medium.revoked_by_serial(&serial).await;
+        let revoke_query = self.medium.revocation_for_serial(&serial).await?;
 
         match cert_id {
             Ok(c) => match revoke_query {
-                Ok(revoked) => MaybeError::Err(revoked.data),
-                Err(_) => {
+                Some(revoked) => Ok(MaybeError::Err(revoked.data)),
+                None => {
                     use der::Decode;
                     let cert = x509_cert::Certificate::from_der(&c.1);
                     match cert {
                         Ok(cert) => {
                             service::log::info!("Found the cert");
-                            MaybeError::Ok((c.0, cert))
+                            Ok(MaybeError::Ok((c.0, cert)))
                         }
-                        Err(_e) => MaybeError::None,
+                        Err(_e) => Ok(MaybeError::None),
                     }
                 }
             },
             Err(e) => {
                 service::log::error!("Did not find the cert {:?}", e);
-                MaybeError::None
+                Ok(MaybeError::None)
             }
         }
     }
@@ -5387,17 +5427,19 @@ impl Ca {
     }
 
     /// Returns true if the provided certificate is an admin certificate
+    ///
+    /// The comparison is made on the whole certificate, not on its serial number, subject
+    /// and issuer. Those three fields are public and are copied by anyone who bothers to
+    /// build a certificate, so matching on them would authenticate an attacker who has
+    /// never seen the admin private key. Requiring the entire certificate to match means
+    /// the presented credential has to be the real one.
     pub async fn is_admin(&self, cert: &x509_cert::Certificate) -> bool {
         let mut any_admin = false;
         if let Some(admin) = &self.super_admin {
             any_admin = true;
             let admin_x509_cert = admin.x509_cert();
             if let Ok(admin_x509_cert) = admin_x509_cert {
-                if cert.tbs_certificate.serial_number
-                    == admin_x509_cert.tbs_certificate.serial_number
-                    && cert.tbs_certificate.subject == admin_x509_cert.tbs_certificate.subject
-                    && cert.tbs_certificate.issuer == admin_x509_cert.tbs_certificate.issuer
-                {
+                if same_certificate(cert, &admin_x509_cert) {
                     return true;
                 }
             }
@@ -5406,11 +5448,7 @@ impl Ca {
             any_admin = true;
             let admin_x509_cert = admin.x509_cert();
             if let Ok(admin_x509_cert) = admin_x509_cert {
-                if cert.tbs_certificate.serial_number
-                    == admin_x509_cert.tbs_certificate.serial_number
-                    && cert.tbs_certificate.subject == admin_x509_cert.tbs_certificate.subject
-                    && cert.tbs_certificate.issuer == admin_x509_cert.tbs_certificate.issuer
-                {
+                if same_certificate(cert, &admin_x509_cert) {
                     return true;
                 }
             }
@@ -6290,9 +6328,13 @@ impl Ca {
         &self,
         root_cert: &x509_cert::Certificate,
         certid: &ocsp::common::asn1::CertId,
-    ) -> Result<ocsp::response::CertStatus, ()> {
-        let oid_der = certid.hash_algo.to_der_raw().map_err(|_| ())?;
-        let oid: yasna::models::ObjectIdentifier = yasna::decode_der(&oid_der).map_err(|_| ())?;
+    ) -> Result<ocsp::response::CertStatus, OcspStatusError> {
+        let oid_der = certid
+            .hash_algo
+            .to_der_raw()
+            .map_err(|_| OcspStatusError::Malformed)?;
+        let oid: yasna::models::ObjectIdentifier =
+            yasna::decode_der(&oid_der).map_err(|_| OcspStatusError::Malformed)?;
 
         let mut revoke_reason = None;
         let mut status = ocsp::response::CertStatusCode::Unknown;
@@ -6313,9 +6355,13 @@ impl Ca {
 
         let dn = {
             use der::Encode;
-            root_cert.tbs_certificate.subject.to_der().map_err(|_| ())?
+            root_cert
+                .tbs_certificate
+                .subject
+                .to_der()
+                .map_err(|_| OcspStatusError::Malformed)?
         };
-        let dnhash = hash.hash(&dn).ok_or(())?;
+        let dnhash = hash.hash(&dn).ok_or(OcspStatusError::Malformed)?;
 
         if dnhash == certid.issuer_name_hash {
             let key2 = root_cert
@@ -6323,9 +6369,14 @@ impl Ca {
                 .subject_public_key_info
                 .subject_public_key
                 .raw_bytes();
-            let keyhash = hash.hash(key2).ok_or(())?;
+            let keyhash = hash.hash(key2).ok_or(OcspStatusError::Malformed)?;
             if keyhash == certid.issuer_key_hash {
-                let cert = self.get_cert_id_with_serial(&certid.serial_num).await;
+                // A failure of the lookup itself must not be answered as though the
+                // certificate were good, so the error is propagated rather than swallowed.
+                let cert = self
+                    .get_cert_id_with_serial(&certid.serial_num)
+                    .await
+                    .map_err(|_| OcspStatusError::Internal)?;
                 match cert {
                     MaybeError::Ok(_cert_id) => {
                         status = ocsp::response::CertStatusCode::Good;
@@ -6348,6 +6399,44 @@ impl Ca {
 
         Ok(ocsp::response::CertStatus::new(status, revoke_reason))
     }
+}
+
+/// True when `name` is shaped like a group identifier.
+///
+/// Group names are stored, listed on pages, and compared against the groups an applet
+/// declares, so they are constrained to a plain identifier character set with a sane length.
+fn is_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// True when two certificates are the same certificate.
+///
+/// Both sides are re-encoded, so the comparison is made on the canonical form of each and
+/// is unaffected by how the peer happened to serialize the one it sent.
+fn same_certificate(a: &x509_cert::Certificate, b: &x509_cert::Certificate) -> bool {
+    use der::Encode;
+    match (a.to_der(), b.to_der()) {
+        (Ok(x), Ok(y)) => x.as_slice() == y.as_slice(),
+        _ => false,
+    }
+}
+
+/// Why an ocsp status could not be determined.
+///
+/// The distinction matters for the response code: a request that cannot be understood is
+/// `malformedRequest`, while a database that would not answer is `internalError`. Reporting
+/// either as the other leaks the wrong information, and reporting a failed lookup as "good"
+/// would let a revoked certificate pass.
+#[derive(Debug)]
+pub enum OcspStatusError {
+    /// The request asked for something this responder cannot compute
+    Malformed,
+    /// The backing store could not be consulted
+    Internal,
 }
 
 /// Errors that can occur when signing a csr

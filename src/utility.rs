@@ -5,11 +5,55 @@ use std::{collections::HashMap, convert::Infallible, sync::Arc};
 use crate::{ca::SimplifiedPkiConfigurationEnum, main_config::PageDelivery};
 
 /// Decode a hex string to a vec of bytes
+///
+/// The input comes from request parameters, so anything it is not able to represent is
+/// reported as an error rather than indexed into. An odd number of characters and
+/// non-character boundaries in multibyte input both used to panic here.
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
-        .collect()
+    // `from_str_radix` on an empty string is an `Empty` error, which is the natural way to
+    // produce one of these without reaching for an unstable constructor.
+    let pairs: Vec<&str> = if s.len() % 2 == 0 {
+        s.as_bytes()
+            .chunks(2)
+            .map(|pair| std::str::from_utf8(pair).unwrap_or(""))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    pairs.iter().map(|p| u8::from_str_radix(p, 16)).collect()
+}
+
+/// Compare a secret against a value an attacker supplied, without leaking which prefix
+/// matched through timing.
+///
+/// Both operands are walked to the longer of the two lengths. The length itself is folded
+/// into the accumulator rather than returned early, so a wrong length is not detected sooner
+/// than a wrong byte.
+pub fn constant_time_eq(expected: &str, presented: &str) -> bool {
+    let (expected, presented) = (expected.as_bytes(), presented.as_bytes());
+    let longest = expected.len().max(presented.len());
+    let mut difference = u8::from(expected.len() != presented.len());
+    for index in 0..longest {
+        let a = expected.get(index).copied().unwrap_or_default();
+        let b = presented.get(index).copied().unwrap_or_default();
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+/// Escape text destined for an html element.
+///
+/// The `html` crate this program renders with writes element text and attribute values out
+/// verbatim, so every string that did not come from a literal in this repository has to be
+/// escaped by the caller before it reaches the page. Customer supplied certificate subjects,
+/// names and rejection reasons all land on the operator's dashboard.
+pub fn escape_html(s: &str) -> String {
+    html_escape::encode_text(s).into_owned()
+}
+
+/// Escape a value destined for a double quoted html attribute.
+pub fn escape_html_attr(s: &str) -> String {
+    html_escape::encode_double_quoted_attribute(s).into_owned()
 }
 
 /// Build a base64 encoded toml string from an object
@@ -317,7 +361,11 @@ impl TokenPrivilegesEnabled {
                 &mut len_required as *mut winapi::shared::minwindef::DWORD,
             )
         };
-        if r != 0 {
+        // `AdjustTokenPrivileges` returns nonzero on success. The test used to be inverted,
+        // which reported an error every time the call worked and said nothing when it did
+        // not, leaving a run that silently failed to gain the privileges it believes it
+        // holds.
+        if r == 0 {
             service::log::error!("Error enabling token privileges is {}", unsafe {
                 winapi::um::errhandlingapi::GetLastError()
             });

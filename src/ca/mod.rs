@@ -54,52 +54,93 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     valid_csr = raw_csr.verify_request().is_ok();
                     if valid_csr {
                         use der::DecodePem;
-                        let _cert = x509_cert::request::CertReq::from_pem(pem).unwrap();
-                        let newid = ca.get_new_request_id().await;
-                        let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
-                        if let Some(newid) = newid {
-                            let csrr = CsrRequest {
-                                cert: pem.to_string(),
-                                name: form.get_first("name").unwrap().to_string(),
-                                email: form.get_first("email").unwrap().to_string(),
-                                phone: form.get_first("phone").unwrap().to_string(),
-                                id: newid,
-                                sn: newserial.clone(),
-                            };
-                            let _ = ca.save_csr(&csrr).await;
+                        // The request was just verified, but a certificate signing request
+                        // that parses one way and not another is a customer's problem to be
+                        // told about, not a reason to panic on the public submission page.
+                        match x509_cert::request::CertReq::from_pem(pem) {
+                            Ok(_cert) => {
+                                let newid = ca.get_new_request_id().await;
+                                let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
+                                if let Some(newid) = newid {
+                                    let csrr = CsrRequest {
+                                        cert: pem.to_string(),
+                                        name: form
+                                            .get_first("name")
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        email: form
+                                            .get_first("email")
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        phone: form
+                                            .get_first("phone")
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        id: newid,
+                                        sn: newserial.clone(),
+                                    };
+                                    let _ = ca.save_csr(&csrr).await;
+                                }
+                                serial = Some(crate::utility::encode_hex(&newserial));
+                            }
+                            Err(e) => {
+                                service::log::error!("Submitted csr would not parse: {e}");
+                                valid_csr = false;
+                            }
                         }
-                        serial = Some(crate::utility::encode_hex(&newserial));
                     }
                 }
             }
             CertificateSigningMethod::Ssh(_) => {
-                let pub_string = form.get_first("pubkey").unwrap();
-                let u: u32 = form.get_first("usage-type").unwrap().parse().unwrap();
-                let u: ssh_key::certificate::CertType = u.try_into().unwrap();
-                let principals = form
-                    .get_first("principals")
-                    .unwrap()
-                    .lines()
-                    .map(|a| a.to_string())
-                    .collect();
-                let newid = ca.get_new_request_id().await;
-                let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
-                if let Some(newid) = newid {
-                    let sshr = SshRequest {
-                        pubkey: pub_string.to_string(),
-                        principals,
-                        usage: u.into(),
-                        comment: form.get_first("comment").unwrap().to_string(),
-                        name: form.get_first("name").unwrap().to_string(),
-                        email: form.get_first("email").unwrap().to_string(),
-                        phone: form.get_first("phone").unwrap().to_string(),
-                        id: newid,
-                        sn: newserial.clone(),
-                    };
-                    let _ = ca.save_ssh_request(&sshr).await;
+                // Every one of these fields comes from the request. A missing field or a
+                // usage type outside the range of the enumeration used to panic here, which
+                // made the public ssh submission page trivially unstable.
+                let pubkey = form.get_first("pubkey").unwrap_or_default();
+                let usage = match form
+                    .get_first("usage-type")
+                    .unwrap_or_default()
+                    .parse::<u32>()
+                {
+                    Ok(u) => match ssh_key::certificate::CertType::try_from(u) {
+                        Ok(t) => Some(t),
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
+                };
+                match usage {
+                    Some(u) => {
+                        let principals = form
+                            .get_first("principals")
+                            .unwrap_or_default()
+                            .lines()
+                            .map(|a| a.to_string())
+                            .collect();
+                        let newid = ca.get_new_request_id().await;
+                        let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
+                        if let Some(newid) = newid {
+                            let sshr = SshRequest {
+                                pubkey: pubkey.to_string(),
+                                principals,
+                                usage: u.into(),
+                                comment: form
+                                    .get_first("comment")
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                name: form.get_first("name").unwrap_or_default().to_string(),
+                                email: form.get_first("email").unwrap_or_default().to_string(),
+                                phone: form.get_first("phone").unwrap_or_default().to_string(),
+                                id: newid,
+                                sn: newserial.clone(),
+                            };
+                            let _ = ca.save_ssh_request(&sshr).await;
+                        }
+                        valid_csr = true;
+                        serial = Some(crate::utility::encode_hex(&newserial));
+                    }
+                    None => {
+                        service::log::error!("Submitted ssh usage type is not valid");
+                    }
                 }
-                valid_csr = true;
-                serial = Some(crate::utility::encode_hex(&newserial));
             }
         }
     }
@@ -127,7 +168,11 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     b.text("Your request was considered invalid")
                         .line_break(|f| f);
                     if let Some(pem) = mycsr_pem {
-                        b.preformatted_text(|c| c.text(pem)).line_break(|a| a);
+                        // Echoed straight back to an anonymous caller. The renderer writes
+                        // element text verbatim, so anything in here would execute in the
+                        // submitter's own browser context.
+                        b.preformatted_text(|c| c.text(crate::utility::escape_html(&pem)))
+                            .line_break(|a| a);
                     }
                 }
                 b
@@ -329,6 +374,40 @@ fn public_key_readable(pk: x509_cert::spki::SubjectPublicKeyInfoOwned) -> String
 }
 
 /// Describe the signature algorithm in human readable fashion
+/// Check a parsed certificate signing request against what this authority is willing to
+/// issue to a customer.
+///
+/// The request is honored almost verbatim downstream: the subject, the subject alternative
+/// names and the extended key usages all come out of the request itself. Two of the usages a
+/// requester can ask for are not merely a policy question, they damage the authority that
+/// issues them:
+///
+/// * `anyExtendedKeyUsage` makes the key usage extension a no-op, so the certificate is
+///   accepted for every purpose the relying party knows about, including ones this
+///   authority never intended to vouch for.
+/// * `ocspSigning` makes the holder a delegated responder for this authority. Anyone holding
+///   such a certificate can sign assertions that a revoked certificate is still good.
+///
+/// Basic constraints cannot be smuggled through here, the request parser rejects any
+/// extension it does not specifically understand, but `is_ca` is pinned anyway so that a
+/// change upstream cannot quietly turn customer issuance into sub-certificate-authority
+/// minting.
+fn csr_policy_check(csr: &mut rcgen::CertificateSigningRequestParams) -> Result<(), String> {
+    csr.params.is_ca = rcgen::IsCa::NoCa;
+    for eku in &csr.params.extended_key_usages {
+        match eku {
+            rcgen::ExtendedKeyUsagePurpose::Any => {
+                return Err("the request asked for anyExtendedKeyUsage".to_string());
+            }
+            rcgen::ExtendedKeyUsagePurpose::OcspSigning => {
+                return Err("the request asked for ocspSigning".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn signature_readable(sig: &x509_cert::spki::AlgorithmIdentifierOwned) -> String {
     let oid = sig.oid;
     let oid = cert_common::oid::Oid::from(oid);
@@ -381,6 +460,35 @@ fn general_name_to_string(n: &x509_cert::ext::pkix::name::GeneralName) -> Option
 
 /// The actual page function for the add applet form
 async fn handle_ca_add_applet_form(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
+    // Creating an applet allocates storage in the authority's database and defines a key
+    // and access-control policy that later card operations trust. None of the three steps
+    // carried an authorization check, so an unauthenticated request could insert applets
+    // without limit and pre-seed the state the card subsystem reads.
+    let mut admin = false;
+    let cs = s.user_certs.all_certs();
+    for cert in cs {
+        if ca.is_admin(cert).await {
+            admin = true;
+        }
+    }
+    if !admin {
+        let mut html = html::root::Html::builder();
+        html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
+            .body(|b| {
+                b.text("You are not allowed to create applets").line_break(|a| a)
+            });
+        let html = html.build();
+
+        let response = hyper::Response::new("dummy");
+        let (mut response, _dummybody) = response.into_parts();
+        response.status = hyper::http::StatusCode::FORBIDDEN;
+        let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
+        return WebResponse {
+            response: hyper::http::Response::from_parts(response, body),
+            cookie: s.logincookie.clone(),
+        };
+    }
+
     let mut step = 0;
     let f = s.post.form();
     if let Some(form) = f {
@@ -821,6 +929,35 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
 
     let mut myserial = String::new();
 
+    // Rejecting a request is an operator action. Without this check anyone who learns a
+    // pending request's serial could destroy that customer's request and replace the
+    // reason text the customer is shown.
+    let mut admin = false;
+    let cs = s.user_certs.all_certs();
+    for cert in cs {
+        if ca.is_admin(cert).await {
+            admin = true;
+        }
+    }
+
+    if !admin {
+        let mut html = html::root::Html::builder();
+        html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
+            .body(|b| {
+                b.text("You are not allowed to reject this request").line_break(|a| a)
+            });
+        let html = html.build();
+
+        let response = hyper::Response::new("dummy");
+        let (mut response, _dummybody) = response.into_parts();
+        response.status = hyper::http::StatusCode::FORBIDDEN;
+        let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
+        return WebResponse {
+            response: hyper::http::Response::from_parts(response, body),
+            cookie: s.logincookie.clone(),
+        };
+    }
+
     if let Some(serialhex) = s.get.get("serial") {
         let serial: Result<Vec<u8>, std::num::ParseIntError> =
             crate::utility::decode_hex(serialhex.as_str());
@@ -956,46 +1093,111 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                     CertificateSigningMethod::Https(_) => {
                         if let Some(csrr) = ca.get_csr_by_serial(serial.clone()).await {
                             use der::Encode;
-                            let (_, der) = der::Document::from_pem(&csrr.cert).unwrap();
-                            let der = der.to_der().unwrap();
-                            let csr_der = rustls_pki_types::CertificateSigningRequestDer::from(der);
-                            let a = rcgen::CertificateSigningRequestParams::from_der(&csr_der);
-                            match a {
-                                Ok(csr) => {
-                                    service::log::info!("Ready to sign the csr");
-                                    let ca_cert = ca.root_ca_cert().unwrap();
-                                    if let CertificateSigningMethod::Https(m) =
-                                        ca.config.sign_method
-                                    {
-                                        let cert_to_sign = CaCertificateToBeSigned {
-                                            algorithm: m,
-                                            medium: ca.medium.clone(),
-                                            csr,
-                                            keypair: None,
-                                            name: "".into(),
-                                            serial: serial.clone(),
-                                        };
-                                        let cert = ca_cert
-                                            .sign_csr(
-                                                cert_to_sign,
-                                                ca,
-                                                serial.clone(),
-                                                time::Duration::days(365),
-                                            )
-                                            .unwrap();
-                                        let id =
-                                            ca.get_id_from_serial(serial.clone()).await.unwrap();
-                                        let der = cert.contents();
-                                        if let Ok(der) = der {
-                                            if ca.mark_csr_done(id).await.is_ok() {
-                                                ca.save_user_cert(id, &der, None).await;
-                                                csr_check = Ok(der);
+                            let parsed = der::Document::from_pem(&csrr.cert)
+                                .map(|(_label, doc)| doc.to_der())
+                                .map_err(|_| ());
+                            match parsed {
+                                Ok(Ok(der)) => {
+                                    let csr_der =
+                                        rustls_pki_types::CertificateSigningRequestDer::from(der);
+                                    match rcgen::CertificateSigningRequestParams::from_der(
+                                        &csr_der,
+                                    ) {
+                                        Ok(mut csr) => {
+                                            // Never hand a customer a certificate that
+                                            // outranks the authority that issued it.
+                                            if let Err(e) = csr_policy_check(&mut csr) {
+                                                service::log::error!(
+                                                    "Refusing to sign a request that violates \
+                                                     the issuance policy: {}",
+                                                    e
+                                                );
+                                                csr_check =
+                                                    Err(CertificateSigningError::UnableToSign);
+                                            } else {
+                                                service::log::info!("Ready to sign the csr");
+                                                match ca.root_ca_cert() {
+                                                    Ok(ca_cert) => {
+                                                        if let CertificateSigningMethod::Https(m) =
+                                                            ca.config.sign_method
+                                                        {
+                                                            let cert_to_sign =
+                                                                CaCertificateToBeSigned {
+                                                                    algorithm: m,
+                                                                    medium: ca.medium.clone(),
+                                                                    csr,
+                                                                    keypair: None,
+                                                                    name: "".into(),
+                                                                    serial: serial.clone(),
+                                                                };
+                                                            match ca_cert.sign_csr(
+                                                                cert_to_sign,
+                                                                ca,
+                                                                serial.clone(),
+                                                                time::Duration::days(365),
+                                                            ) {
+                                                                Some(cert) => {
+                                                                    let der = cert.contents();
+                                                                    if let Ok(der) = der {
+                                                                        if let Some(id) = ca
+                                                                            .get_id_from_serial(
+                                                                                serial.clone(),
+                                                                            )
+                                                                            .await
+                                                                        {
+                                                                            if ca
+                                                                                .mark_csr_done(id)
+                                                                                .await
+                                                                                .is_ok()
+                                                                            {
+                                                                                ca.save_user_cert(
+                                                                                        id, &der, None,
+                                                                                    )
+                                                                                    .await;
+                                                                                csr_check =
+                                                                                    Ok(der);
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                None => {
+                                                                    service::log::error!(
+                                                                        "Unable to sign the csr"
+                                                                    );
+                                                                    csr_check = Err(
+                                                                        CertificateSigningError::
+                                                                            UnableToSign,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        service::log::error!(
+                                                            "No ca certificate available to sign \
+                                                             with: {:?}",
+                                                            e
+                                                        );
+                                                        csr_check =
+                                                            Err(CertificateSigningError::
+                                                                UnableToSign);
+                                                    }
+                                                }
                                             }
+                                        }
+                                        Err(e) => {
+                                            service::log::error!(
+                                                "Error decoding csr to sign: {:?}",
+                                                e
+                                            );
+                                            csr_check =
+                                                Err(CertificateSigningError::UnableToSign);
                                         }
                                     }
                                 }
-                                Err(e) => {
-                                    service::log::error!("Error decoding csr to sign: {:?}", e);
+                                _ => {
+                                    service::log::error!("Stored csr could not be read as pem");
+                                    csr_check = Err(CertificateSigningError::UnableToSign);
                                 }
                             }
                         }
@@ -1222,7 +1424,9 @@ async fn handle_ca_list_https_requests(ca: &mut Ca, s: &WebPageContext) -> WebRe
                                     card.division(|header| {
                                         header.class("csr-header");
                                         header.division(|subject| {
-                                            subject.class("csr-subject").text(t)
+                                            subject
+                                                .class("csr-subject")
+                                                .text(crate::utility::escape_html(&t))
                                         });
                                         header
                                     });
@@ -1235,21 +1439,33 @@ async fn handle_ca_list_https_requests(ca: &mut Ca, s: &WebPageContext) -> WebRe
                                     card.division(|row| {
                                         row.class("info-row");
                                         row.division(|label| label.class("info-label").text("Name:"));
-                                        row.division(|value| value.class("info-value").text(csrr.name));
+                                        row.division(|value| {
+                                            value
+                                                .class("info-value")
+                                                .text(crate::utility::escape_html(&csrr.name))
+                                        });
                                         row
                                     });
 
                                     card.division(|row| {
                                         row.class("info-row");
                                         row.division(|label| label.class("info-label").text("Email:"));
-                                        row.division(|value| value.class("info-value").text(csrr.email));
+                                        row.division(|value| {
+                                            value
+                                                .class("info-value")
+                                                .text(crate::utility::escape_html(&csrr.email))
+                                        });
                                         row
                                     });
 
                                     card.division(|row| {
                                         row.class("info-row");
                                         row.division(|label| label.class("info-label").text("Phone:"));
-                                        row.division(|value| value.class("info-value").text(csrr.phone));
+                                        row.division(|value| {
+                                            value
+                                                .class("info-value")
+                                                .text(crate::utility::escape_html(&csrr.phone))
+                                        });
                                         row
                                     });
 
@@ -1473,9 +1689,18 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         ab
                     })
                     .line_break(|a| a);
-                    b.text(format!("Name: {}", csrr.name)).line_break(|a| a);
-                    b.text(format!("Email: {}", csrr.email)).line_break(|a| a);
-                    b.text(format!("Phone: {}", csrr.phone)).line_break(|a| a);
+                    b.text(format!("Name: {}", crate::utility::escape_html(&csrr.name)))
+                        .line_break(|a| a);
+                    b.text(format!(
+                        "Email: {}",
+                        crate::utility::escape_html(&csrr.email)
+                    ))
+                    .line_break(|a| a);
+                    b.text(format!(
+                        "Phone: {}",
+                        crate::utility::escape_html(&csrr.phone)
+                    ))
+                    .line_break(|a| a);
                     if let Ok(u) = csrr.usage.try_into() {
                         let u: ssh_key::certificate::CertType = u;
                         b.text(format!("Certificate Usage: {:?}", u))
@@ -1484,10 +1709,14 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         b.text("Certificate Usage is invalid!").line_break(|a| a);
                     }
                     for p in &csrr.principals {
-                        b.text(format!("Principal: {}", p)).line_break(|a| a);
+                        b.text(format!("Principal: {}", crate::utility::escape_html(p)))
+                            .line_break(|a| a);
                     }
-                    b.text(format!("Comment: {}", csrr.comment))
-                        .line_break(|a| a);
+                    b.text(format!(
+                        "Comment: {}",
+                        crate::utility::escape_html(&csrr.comment)
+                    ))
+                    .line_break(|a| a);
                     match s.delivery {
                         crate::main_config::PageDelivery::Cgi => {
                             b.anchor(|ab| {
@@ -1557,9 +1786,18 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         ab
                     })
                     .line_break(|a| a);
-                    b.text(format!("Name: {}", csrr.name)).line_break(|a| a);
-                    b.text(format!("Email: {}", csrr.email)).line_break(|a| a);
-                    b.text(format!("Phone: {}", csrr.phone)).line_break(|a| a);
+                    b.text(format!("Name: {}", crate::utility::escape_html(&csrr.name)))
+                        .line_break(|a| a);
+                    b.text(format!(
+                        "Email: {}",
+                        crate::utility::escape_html(&csrr.email)
+                    ))
+                    .line_break(|a| a);
+                    b.text(format!(
+                        "Phone: {}",
+                        crate::utility::escape_html(&csrr.phone)
+                    ))
+                    .line_break(|a| a);
                 }
                 b.anchor(|ab| {
                     ab.text("Back to main page");
@@ -1977,8 +2215,14 @@ async fn handle_ca_view_user_https_cert(ca: &mut Ca, s: &WebPageContext) -> WebR
                 b.text("Your request is rejected: No reason given")
                     .line_break(|a| a);
             } else {
-                b.text(format!("Your request is rejected: {}", reason))
-                    .line_break(|a| a);
+                // The reason is text an operator typed into a form and it is rendered back
+                // to the customer who submitted the request, so it is attacker-influenced
+                // content on a customer page.
+                b.text(format!(
+                    "Your request is rejected: {}",
+                    crate::utility::escape_html(&reason)
+                ))
+                .line_break(|a| a);
             }
             b.text(format!("{}", time::OffsetDateTime::now_utc()))
                 .line_break(|a| a);
@@ -2113,8 +2357,13 @@ async fn handle_ca_view_user_ssh_cert(ca: &mut Ca, s: &WebPageContext) -> WebRes
                 b.text("Your request is rejected: No reason given")
                     .line_break(|a| a);
             } else {
-                b.text(format!("Your request is rejected: {}", reason))
-                    .line_break(|a| a);
+                // Same sink as the https view above: operator supplied text rendered back to
+                // the customer, so it cannot be interpolated raw.
+                b.text(format!(
+                    "Your request is rejected: {}",
+                    crate::utility::escape_html(&reason)
+                ))
+                .line_break(|a| a);
             }
             b.text(format!("{}", time::OffsetDateTime::now_utc()))
                 .line_break(|a| a);
@@ -2200,14 +2449,19 @@ async fn handle_ca_get_user_cert(ca: &mut Ca, s: &WebPageContext) -> WebResponse
                             HeaderValue::from_static("application/x-pem-file"),
                         );
                         let name = format!("attachment; filename={}.pem", serials);
-                        response
-                            .headers
-                            .append("Content-Disposition", HeaderValue::from_str(&name).unwrap());
-                        let pem = der::Document::from_der(&cert_der)
-                            .unwrap()
-                            .to_pem("CERTIFICATE", pkcs8::LineEnding::CRLF)
-                            .unwrap();
-                        cert = Some(pem.as_bytes().to_vec());
+                        if let Ok(name) = HeaderValue::from_str(&name) {
+                            response.headers.append("Content-Disposition", name);
+                        }
+                        match der::Document::from_der(&cert_der)
+                            .and_then(|d| d.to_pem("CERTIFICATE", pkcs8::LineEnding::CRLF))
+                        {
+                            Ok(pem) => cert = Some(pem.as_bytes().to_vec()),
+                            Err(e) => {
+                                // Stored data that will not parse is a data problem, not a
+                                // reason to take the connection down.
+                                service::log::error!("Stored certificate would not encode: {e}");
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2218,7 +2472,24 @@ async fn handle_ca_get_user_cert(ca: &mut Ca, s: &WebPageContext) -> WebResponse
     if let Some(_sc) = s.get.get("smartcard") {
         let mut bm = Vec::new();
         if let Some(cert) = cert {
-            bm.push(("cert", String::from_utf8(cert).unwrap()));
+            // The card tooling parses a url encoded form, which cannot carry the binary der
+            // the default `type` produces, and unwrapping the conversion here let any client
+            // that asked for `smartcard` without `type=pem` panic the handler. Fall back to
+            // encoding the der as pem rather than answering with bytes that cannot be
+            // represented.
+            let text = match String::from_utf8(cert.clone()) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    use der::Decode;
+                    der::Document::from_der(&cert)
+                        .and_then(|d| d.to_pem("CERTIFICATE", pkcs8::LineEnding::CRLF))
+                        .map(|p| p.as_str().to_string())
+                        .ok()
+                }
+            };
+            if let Some(text) = text {
+                bm.push(("cert", text));
+            }
         }
         let bm2: Vec<(&str, &str)> = bm
             .as_slice()
@@ -2277,7 +2548,11 @@ async fn handle_ca_get_admin(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
     let p = s.post.form();
     if let Some(p) = p {
         if let Some(token) = p.get_first("token") {
-            if token == ca.admin_access.as_str() {
+            // This comparison guards the download of the admin pkcs#12, which for a soft
+            // authority contains the admin private key. A plain `==` gives up the position
+            // of the first differing byte through timing, and there is no other gate on
+            // this endpoint, so the comparison has to be the constant time one.
+            if crate::utility::constant_time_eq(ca.admin_access.as_str(), token) {
                 if let Ok(c) = ca.get_admin_cert().await {
                     match &ca.config.admin_cert {
                         CertificateType::Soft(p) => {
@@ -2505,11 +2780,21 @@ async fn build_ocsp_response(
                 };
                 responses.push(resp);
             }
-            Err(()) => {
-                // The certid asked for something that cannot be computed here, such as a
-                // hash algorithm that is not supported
-                service::log::error!("Unable to determine the status of a certificate");
-                return Err(ocsp::response::OcspRespStatus::MalformedReq);
+            Err(e) => {
+                match e {
+                    // The certid asked for something that cannot be computed here, such as a
+                    // hash algorithm that is not supported
+                    crate::ca::OcspStatusError::Malformed => {
+                        service::log::error!("Unable to determine the status of a certificate");
+                        return Err(ocsp::response::OcspRespStatus::MalformedReq);
+                    }
+                    // The revocation store did not answer. Answering "good" here would let a
+                    // revoked certificate pass, so the response has to be an error.
+                    crate::ca::OcspStatusError::Internal => {
+                        service::log::error!("Revocation lookup failed, unable to answer");
+                        return Err(ocsp::response::OcspRespStatus::InternalError);
+                    }
+                }
             }
         }
     }
@@ -2558,7 +2843,12 @@ async fn build_ocsp_response(
     }
 
     if crl.is_some() {
-        panic!("Unsure what to do with crl");
+        // RFC 6960 4.1.2.1, the crl reference is a request for the responder to use a
+        // particular crl. This responder answers from its own revocation store, so the
+        // reference is noted and otherwise ignored. It must never be fatal: this handler is
+        // reachable without credentials, and panicking on a request extension lets anyone
+        // drop connections to the responder.
+        service::log::info!("Ignoring ocsp crl reference");
     }
 
     let extensions = if extensions.is_empty() {
@@ -2623,8 +2913,18 @@ async fn handle_ca_ocsp_responder(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                 .unwrap()),
                 Some(s) => {
                     service::log::info!("Signature is {:?}", s);
-                    todo!("Verify signature");
-                    //build_ocsp_response(&mut ca, ocsp).await
+                    // The signature on the request has not been verified, and this
+                    // responder will not answer as though it had. RFC 6960 offers
+                    // `sigRequired` and `malformedRequest` for exactly this case; answering
+                    // is preferable to the whole endpoint failing.
+                    //
+                    // TODO: verify `s` against a certificate this authority trusts for ocsp
+                    // request signing, then fall through to `build_ocsp_response`.
+                    service::log::error!(
+                        "ocsp request signature verification is not implemented, refusing the \
+                         request"
+                    );
+                    Err(ocsp::response::OcspRespStatus::SigRequired)
                 }
             }
         } else {
@@ -3089,5 +3389,74 @@ impl PkiInstance {
                 service::log::error!("https web server errored {}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+/// Tests for the issuance policy that keeps a customer certificate from outranking the
+/// authority that signs it.
+mod issuance_policy_tests {
+    use super::csr_policy_check;
+
+    /// Build a signing request the way a customer would, carrying the given usages.
+    ///
+    /// The usages really do survive the round trip: `serialize_request` puts
+    /// `extended_key_usages` into the `extensionRequest` attribute and the request parser
+    /// reads them back out again, which is what makes this the live code path rather than a
+    /// mock.
+    fn request_with_usages(
+        purposes: Vec<rcgen::ExtendedKeyUsagePurpose>,
+    ) -> rcgen::CertificateSigningRequestParams {
+        let keypair = rcgen::KeyPair::generate().expect("a test keypair");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["customer.example.com".to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "customer");
+        params.extended_key_usages = purposes;
+        let csr = params.serialize_request(&keypair).unwrap();
+        rcgen::CertificateSigningRequestParams::from_der(csr.der())
+            .expect("the generated request should parse")
+    }
+
+    #[test]
+    fn an_ordinary_request_is_accepted() {
+        let mut csr = request_with_usages(vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth]);
+        assert!(csr_policy_check(&mut csr).is_ok());
+        assert!(
+            matches!(csr.params.is_ca, rcgen::IsCa::NoCa),
+            "an end entity certificate must never be a certificate authority"
+        );
+    }
+
+    #[test]
+    fn a_delegated_ocsp_signer_is_refused() {
+        // A customer holding this could sign assertions that a revoked certificate is still
+        // good, which is the authority's revocation story being told by someone else.
+        let mut csr = request_with_usages(vec![rcgen::ExtendedKeyUsagePurpose::OcspSigning]);
+        assert!(
+            csr_policy_check(&mut csr).is_err(),
+            "ocspSigning must not be obtainable by a customer"
+        );
+    }
+
+    #[test]
+    fn any_extended_key_usage_is_refused() {
+        // `anyExtendedKeyUsage` empties the meaning of the key usage extension: the
+        // certificate would be accepted for every purpose a relying party knows about.
+        let mut csr = request_with_usages(vec![rcgen::ExtendedKeyUsagePurpose::Any]);
+        assert!(
+            csr_policy_check(&mut csr).is_err(),
+            "anyExtendedKeyUsage must not be obtainable by a customer"
+        );
+    }
+
+    #[test]
+    fn a_request_mixing_in_an_unusable_usage_is_refused() {
+        let mut csr = request_with_usages(vec![
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            rcgen::ExtendedKeyUsagePurpose::OcspSigning,
+        ]);
+        assert!(csr_policy_check(&mut csr).is_err());
     }
 }

@@ -255,7 +255,12 @@ pub async fn main() {
         if pb.exists() {
             panic!("Answers file already exists")
         }
-        let mut f = tokio::fs::File::create(pb).await.unwrap();
+        // The answers hold the HSM SO PIN, the user PIN, the database password, the
+        // service account password and the admin access password, all of which serialize
+        // as cleartext. `File::create` leaves the file at the ambient umask (0644
+        // normally), and the `set_owner` below only ran when a username was given and only
+        // after the secret was already on disk, so the file is created private up front.
+        let mut f = crate::utility::create_private_file(pb).await.unwrap();
         f.write_all(answers.as_bytes())
             .await
             .expect("Failed to write answers file");
