@@ -358,6 +358,39 @@ mod tests {
     }
 }
 
+/// Read a header as text, treating a non utf8 value as absent.
+fn header_str<'h>(hdrs: &'h hyper::HeaderMap, name: &str) -> Option<&'h str> {
+    hdrs.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The largest request body this server will buffer.
+///
+/// Requests here are a certificate signing request, a form field, or a small applet
+/// definition, so this is already generous. Without a ceiling a single client can make the
+/// authority buffer as much as an attacker cares to send.
+const MAX_REQUEST_BODY: usize = 8 * 1024 * 1024;
+
+/// A plain text refusal, used for requests rejected before any page context exists.
+fn refusal(
+    status: StatusCode,
+    message: &str,
+) -> Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut response = Response::new(http_body_util::Full::new(hyper::body::Bytes::from(
+        message.to_string(),
+    )));
+    *response.status_mut() = status;
+    // Stated explicitly so nothing can decide to reinterpret the text.
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        hyper::header::X_CONTENT_TYPE_OPTIONS,
+        hyper::header::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 /// Handle a web request
 async fn handle<'a>(
     context: Arc<HttpContext>,
@@ -367,13 +400,49 @@ async fn handle<'a>(
 ) -> Result<Response<http_body_util::Full<hyper::body::Bytes>>, Infallible> {
     let (rparts, body) = req.into_parts();
 
+    // Site isolation runs before the body is buffered, so that a request the server was
+    // never going to honour cannot be used to consume memory either.
+    //
+    // Identity here is the client certificate the browser holds. That is precisely the
+    // ambient credential a page on another site would try to borrow, and cookie scope does
+    // not constrain it, so a state changing request has to be able to show that it started
+    // at this site.
+    if crate::utility::is_mutating_url(rparts.uri.path()) {
+        if crate::utility::cross_site_state_change(
+            header_str(&rparts.headers, "sec-fetch-site"),
+            header_str(&rparts.headers, "origin"),
+            header_str(&rparts.headers, "host"),
+        ) {
+            service::log::warn!(
+                "Refusing a cross site request to {}",
+                rparts.uri.path()
+            );
+            return Ok(refusal(
+                StatusCode::FORBIDDEN,
+                "cross site requests may not change the state of an authority",
+            ));
+        }
+    }
+
     let mut post_data: Option<hyper::body::Bytes> = None;
 
-    let reader = BodyHandler { b: body };
-    let body = reader.await;
-    if let Some(Ok(b)) = body {
-        if let Ok(b) = b.into_data() {
-            post_data = Some(b);
+    // Bound the read. A body over the limit is refused outright rather than buffered.
+    use http_body_util::BodyExt;
+    let limited = http_body_util::Limited::new(body, MAX_REQUEST_BODY);
+    match limited.collect().await {
+        Ok(collected) => {
+            let bytes = collected.to_bytes();
+            // Preserve the existing distinction between "no body" and "empty body".
+            if !bytes.is_empty() {
+                post_data = Some(bytes);
+            }
+        }
+        Err(_) => {
+            service::log::warn!("Refusing a request body over {} bytes", MAX_REQUEST_BODY);
+            return Ok(refusal(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
         }
     }
 
@@ -626,6 +695,13 @@ async fn handle<'a>(
     response.headers.append(
         "X-Frame-Options",
         hyper::header::HeaderValue::from_static("DENY"),
+    );
+    // Certificate and request status urls carry a serial number in the query string. Without
+    // this, following an external link from one of those pages would hand the url to a third
+    // party in the referrer.
+    response.headers.append(
+        "Referrer-Policy",
+        hyper::header::HeaderValue::from_static("no-referrer"),
     );
     Ok(body.response)
 }

@@ -4344,6 +4344,19 @@ impl TryFrom<DbEntry<'_>> for RevokeData {
 }
 
 /// An intermediate object used by the pki to keep track of local and remote ca instances
+///
+/// # The `Remote` variant is never constructed
+///
+/// Talking to an authority running on another server is unimplemented, so nothing builds this
+/// variant today and every `Remote` arm in the crate is unreachable. That is worth stating
+/// plainly, because those arms are written as `todo!()`: they panic. They are not a live denial
+/// of service while nothing constructs the variant, but the moment remote support lands every
+/// one of them becomes a panic on a request path, which drops the connection in the dedicated
+/// server and kills the process under cgi.
+///
+/// Whoever implements `Remote` therefore has to replace those arms with real behaviour or with
+/// an error the handler can render. Do not add new `todo!()` arms, and do not assume the
+/// existing ones are safe because nothing hits them yet.
 #[derive(Debug)]
 pub enum LocalOrRemoteCa {
     /// A local ca

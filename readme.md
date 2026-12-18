@@ -57,6 +57,39 @@ that promise:
 - Prefer terminating tls with client verification on this program (`https.require_certificate`) where you can, and use
   the header only when the architecture forces the extra hop.
 
+**State changing requests**
+
+Authorization here is a client certificate, which is an ambient credential that a page on some other site can make a
+browser offer again. Every endpoint that changes the state of an authority - signing or rejecting a request, revoking
+a certificate, installing an applet, downloading the admin certificate - therefore has to show where it came from:
+
+- A request that says which site it started at is refused unless that site is this one. Browsers send `Sec-Fetch-Site`
+  on every request and script cannot forge it; `Origin` is used as the fallback for requests that lack it.
+- A request carrying neither is treated as a non browser client. The android application, the card tooling and command
+  line tools present their own certificate to make their own request, which is not something an attacker can induce
+  from a page, so they continue to work.
+
+This stops a foreign site driving a visitor's browser. It does not stop an attacker who already controls a same site
+origin, so treat the pages as trusted code and keep any injected script out of them.
+
+**Protecting the configuration**
+
+The configuration holds the hsm pins, the database password and the admin access password, so it is stored encrypted.
+The key that encrypts it is either sealed by tpm2 hardware or, where there is no tpm, kept in a credentials file beside
+it.
+
+- `RUST_IOT_MASTER_KEY` - the master secret the sealed key is bound to. It is required when building a configuration.
+  Without it the key is recoverable by anything that can talk to the tpm, and `/dev/tpmrm0` is readable by every
+  member of the `tss` group. Prefer it over the environment for a running service, because unit files and
+  `/proc/<pid>/environ` are broadly readable.
+- `RUST_IOT_ALLOW_TPM_ONLY_SEAL` - accept sealing against the hardware alone. Set it deliberately on a single tenant
+  host; the build warns loudly when it is used and the sealed file records that no secret is required.
+- `RUST_IOT_TPM2_TCTI` - which tpm to talk to, for a simulator or a non default node.
+- A machine with **no** tpm can still be built, and says so. A machine where a tpm is **present but fails** to
+  initialise now stops the build instead of quietly writing an unprotected key - so a locked owner hierarchy, a tcti
+  that will not load, or a resource exhaustion shows up as an error rather than as a configuration that looks tpm
+  protected and is not.
+
 ***Linux***
 
 Systemd is used for the service manager. journalctl -u rust-iot-{name} can be used to get the output of the service. systemctl (stop|start|restart) rust-iot-{name} can be used to manage the service.
@@ -159,3 +192,40 @@ Helpful openssl commands see [openssl](openssl.md)
       and shown to the requester. Previously signing was unimplemented, so an ssh authority
       could not issue anything.
 - [x] Implement paging operations for certificate lists.
+- [ ] Close out the windows only security work, which cannot be done from a linux host. Nothing
+      under `#[cfg(windows)]` or `#[cfg(target_family = "windows")]` is even type checked by a
+      linux `cargo check`, so these need a real windows machine to compile, apply and test.
+      1. Secret files get no dacl. `utility::create_private_file` applies `mode(0o600)` only
+         under `#[cfg(unix)]`, and the windows arm of `OwnerOptions::set_owner`
+         (`ca::ca_common`) computes its rwx bits and then discards them: only the owner-write
+         flag reaches `permissions.set_readonly`, and the single `SetNamedSecurityInfoW` call
+         passes `OWNER_SECURITY_INFORMATION`, never `DACL_SECURITY_INFORMATION`. Changing the
+         owner neither grants nor restricts access, so the file keeps whatever the directory
+         grants. `hsm2::Ssm::write_key` has the same gap. On windows the default configuration
+         path is the current directory, so `rust-iot-construct` writes `{name}-credentials.bin`
+         (the configuration encryption key in the clear), `{name}-config.toml`,
+         `{name}-password.bin`, the pkcs#12 and the ssm key files into a folder that normally
+         inherits `Users:(OI)(CI)RX`. An unprivileged local account can then read the key,
+         decrypt the configuration and lift the hsm so pin, the user pin, the database password
+         and the admin access password: full authority compromise. Fix by building an explicit
+         `EXPLICIT_ACCESS_W` list (service account, `SYSTEM`, `BUILTIN\Administrators`) and
+         applying it with `DACL_SECURITY_INFORMATION`, or better by setting the descriptor in
+         the `SECURITY_ATTRIBUTES` handed to the create call so there is no window between
+         creation and protection (`windows-acl` is already a dependency). Add a start up check
+         that reports a world readable credentials file.
+      2. Verify the token privilege handling. `TokenPrivilegesEnabled::new` (duplicated in
+         `utility` and `ca::windows_privilege`) had its success test inverted, which is fixed,
+         but that fix is unverified by any compiler. While on the machine: check for
+         `ERROR_NOT_ALL_ASSIGNED` after `AdjustTokenPrivileges`, request `TOKEN_QUERY` and
+         `TOKEN_ADJUST_PRIVILEGES`, capture `PreviousState` instead of passing `NULL` (it is
+         always an empty `Vec` today), and restore the previous state in a `Drop` so elevated
+         runs do not hold `SeRestorePrivilege`, which bypasses every file acl, for their whole
+         lifetime.
+      3. Authenticate the local ipc in `windows::root`. The unprivileged gui binds a listener
+         at a `tempfile::NamedTempFile` path that it deletes first, accepts one connection and
+         immediately writes the bincode serialized answers to whoever called. The elevated child
+         inherits the caller's environment, including `RUST_IOT_TPM2_TCTI` and
+         `RUST_IOT_MASTER_KEY`. Bind the endpoint inside a private directory, verify the peer
+         sid or pid after accept, and exchange a one time nonce before releasing secrets.
+      4. Bound the allocation in `smartcard_windows::smartcard_root`, which sizes a `Vec` from
+         a `u32` length prefix read off a local socket.

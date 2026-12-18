@@ -1336,11 +1336,16 @@ async fn handle_ca_list_https_requests(ca: &mut Ca, s: &WebPageContext) -> WebRe
         None
     };
 
+    // Reading every pending request is operator work. This page is reachable without a
+    // certificate, and the scan loads the pem of every request in the system while holding
+    // the one lock that serialises the whole authority, so it only runs for an operator now.
     let mut csr_list: Vec<(CsrRequest, Vec<u8>)> = Vec::new();
-    ca.csr_processing(|_index, csr, serial| {
-        csr_list.push((csr, serial));
-    })
-    .await;
+    if admin {
+        ca.csr_processing(|_index, csr, serial| {
+            csr_list.push((csr, serial));
+        })
+        .await;
+    }
 
     let mut html = html::root::Html::builder();
     html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())));
@@ -1664,16 +1669,24 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
         None
     };
 
+    // Same as the https list: enumerating every request is operator work and must not be
+    // triggered by an unauthenticated request.
     let mut csr_list: Vec<(SshRequest, i64)> = Vec::new();
-    ca.ssh_processing(|_index, csr, id| {
-        csr_list.push((csr, id));
-    })
-    .await;
+    if admin {
+        ca.ssh_processing(|_index, csr, id| {
+            csr_list.push((csr, id));
+        })
+        .await;
+    }
 
     let mut html = html::root::Html::builder();
     html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
         .body(|b| {
-            if s.get.contains_key("serial") {
+            // This is the operator's request queue. The https equivalent already required an
+            // operator here; without it anyone who knew a serial could read another
+            // customer's name, email, phone and principals. Customers follow up on their own
+            // request through view_cert.rs instead.
+            if admin && s.get.contains_key("serial") {
                 if let Some(csrr) = csrr {
                     let serials = crate::utility::encode_hex(&csrr.sn);
                     b.anchor(|ab| {

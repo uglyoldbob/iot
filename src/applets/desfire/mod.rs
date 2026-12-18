@@ -154,8 +154,31 @@ impl ApplicationBuilder {
 }
 
 #[derive(Default)]
+/// A key an application on a card may use.
+///
+/// `key` holds the value as it is stored, which is wrapped: see [`wrap_card_key`]. Recover it
+/// with [`unwrap_card_key`] at the point of use rather than passing the wrapped bytes on.
+///
+/// # Invariant required before cards are actually written
+///
+/// A key row here is global: `card_applications` references it by slot number, and every card
+/// programmed with that application receives the same bytes. There is no card identity table,
+/// no per-card derivation and no version or rotation column. That is acceptable while nothing
+/// writes cards, but it must not survive into personalization. With one shared secret per AID,
+/// extracting a key from a single card (side channel, or the weaker ciphers older rows still
+/// use) clones and impersonates every card in the fleet and every holder's credential, and the
+/// only remedy is recalling them.
+///
+/// Before `FileGenerator::generate()` writes anything to a card, this needs:
+///
+/// * per card key material, either random per card and stored per card, or derived as
+///   `KDF(master, application id || slot || card uid)` so the fleet secret never leaves the
+///   authority;
+/// * a key version column, so a compromised card can be re-keyed instead of recalled;
+/// * shared keys kept only for genuinely shared reader infrastructure, and marked as such.
 struct CardKey {
     id: i64,
+    /// The key material, wrapped for storage. Never render or log this.
     key: Vec<u8>,
     auth: String,
     keytype: String,
@@ -177,15 +200,72 @@ impl<'a> TryFrom<DbEntry<'a>> for CardKey {
 
 /// The length in bytes a card key of the given type must have.
 ///
-/// `None` means the type is not one this code knows how to generate. The type string
-/// arrives straight from a POST form, so it cannot be taken to name a real key type.
+/// `None` means the type is not one this code is willing to create. The type string arrives
+/// straight from a POST form, so it cannot be taken to name a real key type.
+///
+/// Single DES and two-key triple DES are deliberately absent even though DESFire hardware can
+/// speak them. DES has 56 effective bits and two-key triple DES has 112 with a
+/// meet-in-the-middle attack that halves the work, so a card issued under either can be
+/// recovered by someone who can afford the computation, and the whole fleet carrying that
+/// application key falls with it. Rows that predate this restriction still read and list
+/// normally, they just cannot be recreated.
 fn card_key_length(key_type: &str) -> Option<usize> {
     match key_type {
-        "DES" => Some(8),
-        "TDES" | "AES" | "TWO_KEY_THREEDES" => Some(16),
+        "AES" => Some(16),
         "TKTDES" => Some(24),
         _ => None,
     }
+}
+
+/// Whether a key type that is no longer creatable is still stored.
+///
+/// Used to keep historical rows readable while making it visible that they should be
+/// replaced.
+pub fn is_legacy_key_type(key_type: &str) -> bool {
+    matches!(key_type, "DES" | "TDES" | "TWO_KEY_THREEDES")
+}
+
+/// The context the card key envelope is bound to.
+///
+/// The AEAD additional data is the applet specific table name, so a wrapped key cannot be
+/// moved from one applet's rows to another's, or from one authority to a different one whose
+/// table happens to carry the same name and secret.
+fn card_key_context(app_table: &str) -> String {
+    format!("card-keys:{app_table}")
+}
+
+/// Wrap card key material before it is written to the authority database.
+///
+/// `secret` is the authority's admin access secret, which lives in the encrypted
+/// configuration and never in the database. Before this, key material was stored as a plain
+/// blob, so anyone able to read the database file or restore a backup held every issuer
+/// master and application key, which is the entire credential set rather than one card.
+///
+/// Rows written before this change are plain bytes and stay readable, see
+/// [`unwrap_card_key`].
+fn wrap_card_key(secret: &[u8], app_table: &str, key: &[u8]) -> Vec<u8> {
+    crate::tpm2::encrypt(key, secret, &card_key_context(app_table))
+}
+
+/// Recover card key material wrapped by [`wrap_card_key`].
+///
+/// A stored value without the envelope magic is returned unchanged, so an installation keeps
+/// working after this was introduced. Anything that does carry the magic is only handed back
+/// once it authenticates, so a tampered row or a different authority is an error rather than a
+/// plausible looking but wrong key.
+///
+/// Nothing calls this yet. The admin pages list key names, types and access conditions and
+/// deliberately never touch the material, and the code that would program a card does not
+/// exist. It lives here so that storage is already wrapped when that path is written, rather
+/// than leaving a plaintext column for it to read.
+#[allow(dead_code)]
+fn unwrap_card_key(secret: &[u8], app_table: &str, stored: &[u8]) -> Result<Vec<u8>, ()> {
+    if !crate::tpm2::is_encrypted(stored) {
+        return Ok(stored.to_vec());
+    }
+    crate::tpm2::decrypt(stored.to_vec(), secret, &card_key_context(app_table)).map_err(|e| {
+        service::log::error!("Failed to unwrap a stored card key: {e}");
+    })
 }
 
 #[enum_dispatch::enum_dispatch(FileTemplateTrait)]
@@ -1335,8 +1415,11 @@ impl Ev1 {
                     fb.line_break(|a| a);
                     fb.select(|sb| {
                         sb.name("key_type");
-                        sb.option(|ob| ob.value("DES").text("DES (legacy)"));
-                        sb.option(|ob| ob.value("TWO_KEY_THREEDES").text("Two-key triple DES"));
+                        // Single DES and two-key triple DES are no longer offered. They remain
+                        // readable in rows that predate the restriction, but issuing new
+                        // credentials under a 56 bit or meet-in-the-middle weakened key puts
+                        // every card carrying the application key within reach of an attacker
+                        // who can afford the computation.
                         sb.option(|ob| ob.value("TKTDES").text("Three-key triple DES"));
                         sb.option(|ob| ob.value("AES").text("AES-128"));
                         sb
@@ -1354,8 +1437,10 @@ impl Ev1 {
         }
     }
 
-    async fn insert_new_key(&self, ca: &mut Ca, appletid: i64, app: CardKey) -> Result<(), ()> {
+    async fn insert_new_key(&self, ca: &mut Ca, appletid: i64, mut app: CardKey) -> Result<(), ()> {
         let app_table = ca.get_applet_specific_table_name(appletid, "card_keys");
+        // Never put usable key material in the database in the clear.
+        app.key = wrap_card_key(ca.admin_access.as_bytes(), &app_table, &app.key);
         ca.medium
             .execute(
                 // `key` is a word mysql reserves, so it has to be quoted to be a column name
@@ -1407,13 +1492,11 @@ impl Ev1 {
                             };
                             let mut app = CardKey::default();
                             let mut rng = rand::thread_rng();
+                            // Only the types `card_key_length` admits are generated. The
+                            // fallback arm cannot be stored because the length check below
+                            // rejects it, so the two lists cannot drift apart silently.
                             app.key = match key_type {
-                                "DES" => {
-                                    let mut key: [u8; 8] = [0; 8];
-                                    rng.fill_bytes(&mut key);
-                                    key.to_vec()
-                                }
-                                "TDES" | "AES" | "TWO_KEY_THREEDES" => {
+                                "AES" => {
                                     let mut key: [u8; 16] = [0; 16];
                                     rng.fill_bytes(&mut key);
                                     key.to_vec()
@@ -1488,6 +1571,11 @@ impl Ev1 {
                         b.line_break(|a| a);
                         b.text(format!("KEYTYPE: {}", app.keytype));
                         b.line_break(|a| a);
+                        if is_legacy_key_type(&app.keytype) {
+                            b.text("This key type is broken and can no longer be issued. \
+                                    Replace it and re-key any card that uses it.")
+                                .line_break(|a| a);
+                        }
                         backlinks(b, appletid, sget, s);
                         b
                     });
@@ -2536,7 +2624,20 @@ impl super::AppletTrait for Ev1 {
 
     fn apply_form_data(&mut self, data: url_encoded_data::UrlEncodedData) {
         if let Some(t) = data.get_first("table_name") {
-            self.table_name = t.to_string();
+            // This value is attacker supplied and this codebase names tables by interpolating
+            // into sql. Nothing reads `table_name` today, which is exactly why it is
+            // constrained now: the day someone wires it into `get_applet_specific_table_name`
+            // or a `format!` query, an unvalidated value here becomes an injection point.
+            // Identifiers are restricted to the shape the generated table names already use.
+            let valid = !t.is_empty()
+                && t.len() <= 64
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if valid {
+                self.table_name = t.to_string();
+            } else {
+                service::log::error!("Refusing a table name that is not a plain identifier");
+            }
         }
     }
 
@@ -3043,5 +3144,104 @@ impl super::AppletTrait for Ev1 {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+/// Tests for how card key material is kept in the authority database.
+///
+/// The property that matters is that the stored bytes are not the key, and that a wrapped
+/// value cannot be replayed into a different applet or a different authority.
+mod card_key_storage_tests {
+    use super::{
+        card_key_length, is_legacy_key_type, unwrap_card_key, wrap_card_key,
+    };
+
+    /// The authority's admin access secret stands in for the real one.
+    const SECRET: &[u8] = b"test-authority-admin-access-secret";
+    const TABLE: &str = "applet_3_card_keys";
+
+    #[test]
+    fn a_wrapped_key_round_trips() {
+        let key: Vec<u8> = (0..16u8).collect();
+        let stored = wrap_card_key(SECRET, TABLE, &key);
+        assert_eq!(unwrap_card_key(SECRET, TABLE, &stored).unwrap(), key);
+    }
+
+    #[test]
+    fn the_stored_form_is_not_the_key() {
+        let key: Vec<u8> = (0..24u8).collect();
+        let stored = wrap_card_key(SECRET, TABLE, &key);
+        assert_ne!(stored, key, "key material must not be stored verbatim");
+        assert!(!stored.windows(key.len()).any(|w| w == key),
+            "the key must not appear inside the stored value");
+    }
+
+    #[test]
+    fn wrapping_the_same_key_twice_does_not_repeat() {
+        let key: Vec<u8> = (0..16u8).collect();
+        assert_ne!(
+            wrap_card_key(SECRET, TABLE, &key),
+            wrap_card_key(SECRET, TABLE, &key),
+            "a stored key must not be recognisable across rows"
+        );
+    }
+
+    #[test]
+    fn a_key_cannot_be_moved_to_another_applet() {
+        let key: Vec<u8> = (0..16u8).collect();
+        let stored = wrap_card_key(SECRET, "applet_3_card_keys", &key);
+        assert!(
+            unwrap_card_key(SECRET, "applet_9_card_keys", &stored).is_err(),
+            "a wrapped key was accepted under a different applet's table"
+        );
+    }
+
+    #[test]
+    fn a_key_cannot_be_read_without_the_authority_secret() {
+        let key: Vec<u8> = (0..16u8).collect();
+        let stored = wrap_card_key(SECRET, TABLE, &key);
+        assert!(unwrap_card_key(b"some-other-secret", TABLE, &stored).is_err());
+    }
+
+    #[test]
+    fn a_tampered_stored_key_is_rejected() {
+        let key: Vec<u8> = (0..16u8).collect();
+        let mut stored = wrap_card_key(SECRET, TABLE, &key);
+        let last = stored.len() - 1;
+        stored[last] ^= 0xff;
+        assert!(
+            unwrap_card_key(SECRET, TABLE, &stored).is_err(),
+            "a modified envelope must not decrypt"
+        );
+    }
+
+    #[test]
+    fn keys_stored_before_wrapping_are_still_readable() {
+        // Rows written by an earlier version hold the raw bytes, and an upgraded
+        // installation must not lose them.
+        let legacy: Vec<u8> = (0..16u8).collect();
+        assert_eq!(unwrap_card_key(SECRET, TABLE, &legacy).unwrap(), legacy);
+    }
+
+    #[test]
+    fn only_adequate_key_types_can_be_created() {
+        assert_eq!(card_key_length("AES"), Some(16));
+        assert_eq!(card_key_length("TKTDES"), Some(24));
+        // Single des and two key triple des are brute forceable or downgradeable, and
+        // anything else used to fall through to a zero length key.
+        assert_eq!(card_key_length("DES"), None);
+        assert_eq!(card_key_length("TWO_KEY_THREEDES"), None);
+        assert_eq!(card_key_length("TDES"), None);
+        assert_eq!(card_key_length(""), None);
+        assert_eq!(card_key_length("AES-256"), None);
+    }
+
+    #[test]
+    fn legacy_types_are_still_recognised_so_they_can_be_flagged() {
+        assert!(is_legacy_key_type("DES"));
+        assert!(is_legacy_key_type("TWO_KEY_THREEDES"));
+        assert!(!is_legacy_key_type("AES"));
+        assert!(!is_legacy_key_type("TKTDES"));
     }
 }

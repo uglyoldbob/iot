@@ -896,6 +896,37 @@ pub fn resolve_optional_master_secret() -> Option<zeroize::Zeroizing<Vec<u8>>> {
     Some(zeroize::Zeroizing::new(password.as_bytes().to_vec()))
 }
 
+/// Resolve the master secret a new sealed configuration key is bound to.
+///
+/// Sealing without one leaves the configuration key recoverable by anything that can talk to
+/// the tpm. `/dev/tpmrm0` is character group readable and on many hosts every privileged
+/// account, and any process running as a member of that group, can reach it, so hardware only
+/// binding does not separate the authority from the rest of the machine. Running that way is a
+/// legitimate choice on a single tenant host, so it remains available, but it now has to be
+/// taken deliberately rather than being what happens when nobody thought about it.
+#[cfg(feature = "tpm2")]
+pub fn resolve_master_secret_for_seal() -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    if let Some(master) = resolve_optional_master_secret() {
+        return Some(master);
+    }
+    if tpm2::master_secret_waived() {
+        service::log::warn!(
+            "{} is set, so the configuration key is sealed against the tpm2 hardware alone. \
+             Any account able to talk to the tpm can recover it and then read the hsm pins, \
+             the database password and the admin access password from the configuration.",
+            tpm2::ALLOW_NO_MASTER_ENV_VAR
+        );
+        return None;
+    }
+    panic!(
+        "Refusing to seal the configuration key against tpm2 hardware alone.\n\
+         Supply a master secret through {MASTER_KEY_ENV_VAR}, or enter it at the prompt, and it\n\
+         will be required again at every start. If this machine's tpm is only reachable by\n\
+         accounts you trust, set {} to say so deliberately.",
+        tpm2::ALLOW_NO_MASTER_ENV_VAR
+    )
+}
+
 /// Recover the configuration key sealed inside the tpm2 hardware.
 ///
 /// Returns `None` when this deployment is not tpm2 protected, that is when the sealed

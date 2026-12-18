@@ -122,6 +122,62 @@ pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
     tss_esapi::tcti_ldr::TctiNameConf::Tbs
 }
 
+/// Whether a tpm appears to exist at the address that is about to be used.
+///
+/// This exists so that a failure to talk to real hardware can be reported as a failure
+/// instead of being mistaken for the absence of hardware. It is a presence test, not a
+/// health test.
+#[cfg(all(feature = "tpm2", target_os = "linux"))]
+pub fn device_present(node: &tss_esapi::tcti_ldr::TctiNameConf) -> bool {
+    use tss_esapi::tcti_ldr::TctiNameConf;
+    // An explicitly configured tcti is taken at face value. It may name a simulator, a
+    // network pmix or an abstract socket that cannot be stat'd, and an operator who
+    // configured one means to have a tpm.
+    if std::env::var(TCTI_ENV_VAR).is_ok() {
+        return true;
+    }
+    match node {
+        // `DeviceConfig` does not expose its path, and the default is the resource manager
+        // node, so test the nodes the default configuration can name.
+        TctiNameConf::Device(_) => {
+            std::path::Path::new("/dev/tpmrm0").exists() || std::path::Path::new("/dev/tpm0").exists()
+        }
+        _ => false,
+    }
+}
+
+/// Whether a tpm appears to exist.
+///
+/// The windows tbs backend has no cheap way to ask whether a tpm is present without trying
+/// to use it, so the answer is conservatively false there: a failure keeps the old, lenient
+/// behaviour rather than aborting a build on a machine that has no tpm at all. Probing this
+/// properly is part of the windows work noted in the readme.
+#[cfg(all(feature = "tpm2", not(target_os = "linux")))]
+pub fn device_present(_node: &tss_esapi::tcti_ldr::TctiNameConf) -> bool {
+    std::env::var(TCTI_ENV_VAR).is_ok()
+}
+
+/// Set to a true value to allow a configuration key to be sealed against the tpm hardware
+/// alone, with no master secret.
+///
+/// Hardware only binding still protects against the disk or a backup being copied, but any
+/// account that can talk to the tpm can recover the key, which on a shared machine includes
+/// every other user of `/dev/tpmrm0`. Requiring the secret by default means the weaker shape
+/// has to be chosen deliberately.
+pub const ALLOW_NO_MASTER_ENV_VAR: &str = "RUST_IOT_ALLOW_TPM_ONLY_SEAL";
+
+/// Whether the operator has accepted sealing without a master secret.
+pub fn master_secret_waived() -> bool {
+    matches!(
+        std::env::var(ALLOW_NO_MASTER_ENV_VAR)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
 #[allow(dead_code)]
 /// Encrypt some data with the specified password, binding the result to `file_name`.
 ///
@@ -447,6 +503,32 @@ impl Tpm2 {
             Err(e) => {
                 service::log::error!("TPM2 unavailable: {e}");
                 None
+            }
+        }
+    }
+
+    /// Probe for a tpm while creating a configuration, telling "there is no tpm here" apart
+    /// from "there is a tpm and it refused".
+    ///
+    /// `Ok(None)` means no device exists at all. That is a deployment the operator may
+    /// knowingly choose, and the configuration tool has a path for it. `Err` means hardware
+    /// is present but could not be initialised: a locked or owner-password-protected
+    /// hierarchy, a tcti that will not load, resource exhaustion. Those must never be
+    /// treated like the first case, because the fallback for a missing tpm writes the
+    /// configuration encryption key to disk in the clear. Collapsing the two turns a broken
+    /// tpm into a silent downgrade that looks like a successful build.
+    #[allow(dead_code)]
+    pub fn probe(node: tss_esapi::tcti_ldr::TctiNameConf) -> Result<Option<Self>, Error> {
+        // Decided before the call, because `node` is moved into `new`.
+        let present = device_present(&node);
+        match Self::new(node) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) => {
+                if present {
+                    Err(e)
+                } else {
+                    Ok(None)
+                }
             }
         }
     }

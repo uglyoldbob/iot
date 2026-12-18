@@ -56,6 +56,140 @@ pub fn escape_html_attr(s: &str) -> String {
     html_escape::encode_double_quoted_attribute(s).into_owned()
 }
 
+/// Endpoints that change the state of an authority, matched by the tail of their url.
+///
+/// Routes are registered per authority (`/pki/{name}/ca/request_sign.rs` as well as
+/// `/ca/request_sign.rs`), so the tail is the stable part to test against. Anything that
+/// signs, rejects, revokes, enrolls or installs is here; read only pages are not, because
+/// refusing a stale bookmark on those is a worse outcome than the marginal risk.
+pub const MUTATING_URL_TAILS: &[&str] = &[
+    "ca/request_sign.rs",
+    "ca/request_reject.rs",
+    "ca/revoke_cert.rs",
+    "ca/refresh_certificate_search.rs",
+    "ca/submit_request.rs",
+    "ca/register_android.rs",
+    "ca/get_admin.rs",
+];
+
+/// The `action` parameters the cgi front end uses for the same set of operations.
+pub const MUTATING_ACTIONS: &[&str] = &[
+    "request_sign",
+    "request_reject",
+    "revoke_cert",
+    "refresh_certificate_search",
+    "submit_request",
+    "register_android",
+    "add_applet",
+    // The applet pages perform their state changes through this action, dispatching on a
+    // nested step, so the whole action has to be treated as state changing. Browsing an
+    // applet always starts from the authority's own dashboard, which is same origin.
+    "view_applet",
+];
+
+/// Whether a url addresses one of the state changing endpoints.
+pub fn is_mutating_url(path: &str) -> bool {
+    MUTATING_URL_TAILS.iter().any(|tail| path.ends_with(tail))
+}
+
+/// Whether a cgi `action` parameter addresses one of the state changing endpoints.
+pub fn is_mutating_action(action: &str) -> bool {
+    MUTATING_ACTIONS.contains(&action)
+}
+
+/// Decide whether a state changing request was made by a browser on behalf of another site.
+///
+/// Authorization here is the client certificate the browser holds, which is exactly the
+/// ambient credential a page from another site would try to borrow, and which `same-site`
+/// cookie rules do not constrain. The evidence a browser supplies is trustworthy because
+/// script cannot forge it:
+///
+/// * `Sec-Fetch-Site` is set by the browser on every request it makes. Only requests that
+///   genuinely start at this site, or start with no referring context at all (a bookmark or
+///   a typed address), may change state.
+/// * Where that header is absent, `Origin` still says which site a form submission came
+///   from, and it has to name the host the request was addressed to.
+///
+/// A request carrying neither was not made by a browser. The android application, the card
+/// tooling and command line clients present their own certificate to make their own
+/// request, which is not something an attacker can induce from a page, so they are allowed
+/// through. Note that this guards against a foreign site driving a victim's browser; an
+/// attacker who already controls a same site origin, or a script injection on these pages,
+/// would need request signing as well.
+pub fn cross_site_state_change(
+    sec_fetch_site: Option<&str>,
+    origin: Option<&str>,
+    host: Option<&str>,
+) -> bool {
+    if let Some(site) = sec_fetch_site {
+        return !matches!(
+            site.trim().to_ascii_lowercase().as_str(),
+            "same-origin" | "same-site" | "none"
+        );
+    }
+    let Some(origin) = origin else {
+        // No browser fingerprint at all: a non browser client.
+        return false;
+    };
+    let Some(origin_host) = origin_authority(origin) else {
+        // An Origin the code cannot parse is not one a browser sent for this site.
+        return true;
+    };
+    match host {
+        Some(host) => !authority_eq(&origin_host, host.trim()),
+        None => true,
+    }
+}
+
+/// Extract the host[:port] part of an `Origin` header value.
+fn origin_authority(origin: &str) -> Option<String> {
+    let origin = origin.trim();
+    if origin == "null" || origin.is_empty() {
+        return None;
+    }
+    let (_, rest) = origin.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty() {
+        return None;
+    }
+    Some(authority.to_ascii_lowercase())
+}
+
+/// Compare two host[:port] authorities, treating an explicit default port as absent.
+fn authority_eq(origin: &str, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if origin == host {
+        return true;
+    }
+    // A proxy may present the public name without the port the browser typed, or the other
+    // way round, so compare the host and only require the ports to agree when both are
+    // stated explicitly.
+    let (oh, op) = split_authority(origin);
+    let (hh, hp) = split_authority(&host);
+    if oh != hh {
+        return false;
+    }
+    match (op, hp) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Split a `host[:port]` authority, ignoring a port that is not numeric so that a bare
+/// ipv6 address keeps working.
+fn split_authority(authority: &str) -> (&str, Option<&str>) {
+    match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && !host.contains(']') =>
+        {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    }
+}
+
 /// Build a base64 encoded toml string from an object
 pub fn build_toml_string(doc: impl serde::Serialize) -> String {
     use base64::Engine;
@@ -511,4 +645,122 @@ pub struct WebPageContext {
     pub pki_type: SimplifiedPkiConfigurationEnum,
     /// The pki object
     pub pki: Arc<futures::lock::Mutex<crate::ca::PkiInstance>>,
+}
+
+#[cfg(test)]
+/// Tests for the site isolation check that guards state changing endpoints.
+///
+/// Both directions matter here: refusing a request a browser made from another site, and
+/// allowing every client that is not a browser at all.
+mod site_isolation_tests {
+    use super::{cross_site_state_change, is_mutating_action, is_mutating_url};
+
+    #[test]
+    fn requests_starting_at_this_site_are_allowed() {
+        for site in ["same-origin", "same-site", "none"] {
+            assert!(
+                !cross_site_state_change(Some(site), None, Some("ca.example.com")),
+                "{site} should be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreign_page_driving_the_browser_is_refused() {
+        assert!(cross_site_state_change(
+            Some("cross-site"),
+            Some("https://evil.example"),
+            Some("ca.example.com")
+        ));
+    }
+
+    #[test]
+    fn an_unrecognised_site_directive_is_refused() {
+        // Fail closed on anything the code does not know how to trust.
+        assert!(cross_site_state_change(
+            Some("something-new"),
+            None,
+            Some("ca.example.com")
+        ));
+    }
+
+    #[test]
+    fn a_non_browser_client_without_either_header_is_allowed() {
+        // The android application, the card tooling and command line clients present their
+        // own certificate to make their own request.
+        assert!(!cross_site_state_change(None, None, Some("ca.example.com")));
+    }
+
+    #[test]
+    fn an_origin_must_name_the_host_the_request_was_addressed_to() {
+        assert!(!cross_site_state_change(
+            None,
+            Some("https://ca.example.com"),
+            Some("ca.example.com")
+        ));
+        assert!(cross_site_state_change(
+            None,
+            Some("https://evil.example"),
+            Some("ca.example.com")
+        ));
+    }
+
+    #[test]
+    fn origin_and_host_are_compared_case_insensitively() {
+        assert!(!cross_site_state_change(
+            None,
+            Some("https://CA.Example.COM"),
+            Some("ca.example.com")
+        ));
+    }
+
+    #[test]
+    fn an_explicit_port_may_be_added_or_dropped_by_a_proxy() {
+        assert!(!cross_site_state_change(
+            None,
+            Some("https://ca.example.com"),
+            Some("ca.example.com:8443")
+        ));
+        assert!(cross_site_state_change(
+            None,
+            Some("https://ca.example.com:8443"),
+            Some("ca.example.com:9000")
+        ));
+    }
+
+    #[test]
+    fn a_null_origin_is_refused() {
+        // Sandboxed frames and file:// pages, none of which have any business signing a
+        // certificate request.
+        assert!(cross_site_state_change(None, Some("null"), Some("ca.example.com")));
+        assert!(cross_site_state_change(None, Some("garbage"), Some("ca.example.com")));
+    }
+
+    #[test]
+    fn a_missing_host_cannot_be_matched() {
+        assert!(cross_site_state_change(
+            None,
+            Some("https://ca.example.com"),
+            None
+        ));
+    }
+
+    #[test]
+    fn mutating_endpoints_are_recognised_at_every_authority_depth() {
+        assert!(is_mutating_url("/ca/request_sign.rs"));
+        assert!(is_mutating_url("/pki/engineering/ca/request_sign.rs"));
+        assert!(is_mutating_url("/ca/revoke_cert.rs"));
+        assert!(!is_mutating_url("/ca/list.rs"));
+        assert!(!is_mutating_url("/ca/get_cert.rs"));
+        assert!(!is_mutating_url("/pki/privacy.rs"));
+    }
+
+    #[test]
+    fn mutating_actions_are_recognised() {
+        assert!(is_mutating_action("request_sign"));
+        assert!(is_mutating_action("revoke_cert"));
+        assert!(is_mutating_action("add_applet"));
+        assert!(!is_mutating_action("view_cert"));
+        assert!(!is_mutating_action("download_ca"));
+    }
 }

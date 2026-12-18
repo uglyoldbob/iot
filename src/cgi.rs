@@ -443,6 +443,36 @@ async fn main() {
             pki: pki.clone(),
         };
 
+        // The same site isolation the dedicated server applies, here keyed on the `action`
+        // parameter because everything the cgi binary does is selected that way.
+        //
+        // Identity in this deployment is the client certificate the web server forwards
+        // through `SSL_CLIENT_CERT`, which a browser will offer again on a request started by
+        // some other site, so a state changing action has to be able to show where it came
+        // from. The web server turns `HTTP_SEC_FETCH_SITE` and `HTTP_ORIGIN` into ordinary
+        // request headers for us.
+        let action = post_map
+            .get("action")
+            .or_else(|| get_map.get("action"))
+            .map(|a| a.as_str());
+        if let Some(action) = action {
+            if utility::is_mutating_action(action) {
+                let hdrs = request.headers();
+                let cross_site = utility::cross_site_state_change(
+                    hdrs.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+                    hdrs.get("origin").and_then(|v| v.to_str().ok()),
+                    hdrs.get("host").and_then(|v| v.to_str().ok()),
+                );
+                if cross_site {
+                    service::log::warn!("Refusing a cross site request to action {action}");
+                    return cgi::html_response(
+                        403,
+                        "cross site requests may not change the state of an authority",
+                    );
+                }
+            }
+        }
+
         if let Some(action) = post_map.get("action") {
             return run_command(Some(action), p, get_map).await;
         }

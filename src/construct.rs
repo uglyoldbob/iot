@@ -196,8 +196,17 @@ pub async fn main() {
 
     tokio::fs::create_dir_all(&config_path).await.unwrap();
 
+    // Probing distinguishes a machine with no tpm from a machine whose tpm refused to be
+    // used. The second case must not end up on the plaintext fallback path, so the reason is
+    // kept and re-checked where the fallback happens.
     #[cfg(feature = "tpm2")]
-    let mut tpm2 = tpm2::Tpm2::open(tpm2::tpm2_path());
+    let (mut tpm2, tpm2_probe_error) = match tpm2::Tpm2::probe(tpm2::tpm2_path()) {
+        Ok(t) => (t, None),
+        Err(e) => {
+            service::log::error!("TPM2 present but unusable: {e}");
+            (None, Some(e))
+        }
+    };
 
     {
         if hsm2::Hsm::check(None).is_err() {
@@ -209,10 +218,12 @@ pub async fn main() {
 
     #[cfg(feature = "tpm2")]
     {
-        if tpm2.is_none() {
-            service::log::error!("TPM2 NOT DETECTED!!!");
-        } else {
-            service::log::info!("TPM2 DETECTED");
+        match (&tpm2, &tpm2_probe_error) {
+            (Some(_), _) => service::log::info!("TPM2 DETECTED"),
+            (None, Some(_)) => {
+                service::log::error!("TPM2 PRESENT BUT UNUSABLE, see the message above")
+            }
+            (None, None) => service::log::error!("TPM2 NOT DETECTED!!!"),
         }
     }
 
@@ -402,10 +413,11 @@ library.reset_on_fork = false
                 );
 
                 let epdata = protected_password.data();
-                // Bind the sealed configuration key to an operator supplied master secret
-                // when one is available. Without it the tpm alone is enough to recover the
-                // key, which only protects against the disk being copied.
-                let master = main_config::resolve_optional_master_secret();
+                // Bind the sealed configuration key to an operator supplied master secret.
+                // Without it the tpm alone is enough to recover the key, which only protects
+                // against the disk being copied and not against another account on this
+                // machine that can talk to the tpm.
+                let master = main_config::resolve_master_secret_for_seal();
                 let auth = match &master {
                     Some(m) => Some(
                         tpm2::master_auth(&name, m)
@@ -434,6 +446,20 @@ library.reset_on_fork = false
                         .expect("Failed to set file owner and permissions");
                 }
             } else {
+                // A tpm exists but could not be initialised. The fallback below writes the
+                // configuration encryption key to disk in the clear, so reaching it because
+                // of a hardware or driver fault would produce a configuration that looks like
+                // a normal tpm protected build and is not one. Only the genuine absence of a
+                // tpm may proceed to that path, and only with `tpm2_required` clear.
+                if let Some(e) = &tpm2_probe_error {
+                    panic!(
+                        "A tpm2 device was found but could not be initialised: {e}\n\
+                         Refusing to write a configuration key that would be protected only by\n\
+                         file permissions. Repair the device, or point {} at the right tcti,\n\
+                         or run this tool on the machine that is to host the authority.",
+                        tpm2::TCTI_ENV_VAR
+                    );
+                }
                 service::log::error!("TPM2 NOT DETECTED!!!");
                 if config.tpm2_required() {
                     panic!(

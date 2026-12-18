@@ -1304,7 +1304,14 @@ async fn main() {
                 let config_data = toml::to_string(&main_config).unwrap();
                 #[cfg(feature = "tpm2")]
                 let (pw, econfig, sealed_key) = {
-                    let mut tpm2 = tpm2::Tpm2::open(tpm2::tpm2_path());
+                    // Probing separates "this machine has no tpm" from "this machine has a tpm
+                    // that refused", because the second case must not fall through to writing
+                    // the configuration key in the clear. This binary answers a web request, so
+                    // it reports a failure rather than panicking the process.
+                    let (mut tpm2, tpm2_probe_error) = match tpm2::Tpm2::probe(tpm2::tpm2_path()) {
+                        Ok(t) => (t, None),
+                        Err(e) => (None, Some(e)),
+                    };
                     let (pw, econfig, sealed_key) = if let Some(tpm2) = &mut tpm2 {
                         let password2: [u8; 32] = rand::random();
 
@@ -1342,6 +1349,19 @@ async fn main() {
                                     Some(zeroize::Zeroizing::new(secret.into_bytes()))
                                 }
                                 _ => {
+                                    // The wizard showed which hardware the key would be bound
+                                    // to, and reaching here means nobody typed a secret. That
+                                    // leaves the key recoverable by any account able to reach
+                                    // the tpm, so it has to be an explicit choice.
+                                    if !tpm2::master_secret_waived() {
+                                        return cgi_security::html_response(
+                                            500,
+                                            "Refusing to seal the configuration key against tpm2 hardware \
+                                             alone. Enter a master secret in the wizard, or set \
+                                             RUST_IOT_ALLOW_TPM_ONLY_SEAL if this machine's tpm is only \
+                                             reachable by accounts you trust.",
+                                        );
+                                    }
                                     service::log::warn!(
                                         "No master secret supplied, the sealed configuration \
                                          key will be bound to the tpm2 hardware alone"
@@ -1369,6 +1389,15 @@ async fn main() {
                         let protected_key = tpm2::ProtectedKey::new(blob, auth.is_some());
                         (Vec::new(), econfig, Some(protected_key.data()))
                     } else {
+                        if let Some(e) = &tpm2_probe_error {
+                            service::log::error!("TPM2 present but unusable: {e}");
+                            return cgi_security::html_response(
+                                500,
+                                "A tpm2 device was found but could not be initialised, and writing an \
+                                 unprotected configuration key instead is not something this tool will do \
+                                 quietly. Repair the device or point RUST_IOT_TPM2_TCTI at the right tcti.",
+                            );
+                        }
                         service::log::error!("TPM2 NOT DETECTED!!!");
                         if main_config.tpm2_required() {
                             return cgi_security::html_response(
