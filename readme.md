@@ -17,6 +17,26 @@ General setup will include running rust-iot-construct or rust-iot-construct-gui.
 
 The construct program will setup a service on your machine so that the main program can run automatically on system boot and be managed with relative ease on your system.
 
+**Web based construction**
+
+`rust-iot-cgi-construct` runs the same configuration wizard as a web page, for an operator who would rather not work at the server console. It collects the hardware security module pins and the admin credentials, and its final response is a download containing the encrypted configuration *and the file that unlocks it*, so it is locked down hard:
+
+- It answers nothing at all until `RUST_IOT_ALLOW_CONSTRUCT_CGI` is set to a true value. A copy sitting in a `cgi-bin` is inert.
+- It refuses any request that did not arrive over tls. Detection uses the common gateway interface `HTTPS` variable, which Apache provides with `SSLOptions +StdEnvVars` and nginx provides with `fastcgi_param HTTPS on;`. `X-Forwarded-Proto` is ignored unless you also set `RUST_IOT_TRUST_PROXY`, because a client can send that header over plain http; set it only when a tls terminating proxy in front of this program owns the value.
+- The first request that changes anything must carry a bootstrap token, which proves access to the machine as root. Create it with:
+
+      head -c 32 /dev/urandom | base64 > /etc/rust-iot/construct.token
+      chown root:www-data /etc/rust-iot/construct.token
+      chmod 0640 /etc/rust-iot/construct.token
+
+  The location can be moved with `RUST_IOT_CONSTRUCT_TOKEN_FILE`. `RUST_IOT_CONSTRUCT_TOKEN` also works but is weaker, since every other process running as the web server user can read it out of `/proc/<pid>/environ`. Five wrong tokens lock an address out for fifteen minutes.
+- Wizard state lives on the server in a `0600` file, not in a form field. Sessions last ten minutes, one may run per client address, and they are destroyed when the bundle is produced. The directory defaults to `/run/rust-iot-construct` (tmpfs, so the collected secrets never reach a disk that might be backed up) and can be moved with `RUST_IOT_CONSTRUCT_STATE_DIR`.
+- Every step must carry the session's anti-forgery token, and every response forbids caching, framing and mime sniffing. `RUST_IOT_CONSTRUCT_HSTS` additionally sends `strict-transport-security`; set it only if this endpoint has the host to itself, since that header is a year long promise about the whole host.
+
+Because the sealed configuration key can only be unsealed by the tpm that sealed it, the wizard shows which hardware the result will be bound to before it produces anything. To build a configuration for a different machine, run the tool on that machine.
+
+Two deployment steps remain yours: listen for tls on this location only, and redirect plain http to it at the listener so there is one code path. Both belong at the vhost rather than in this program, which can only reject what reaches it.
+
 ***Linux***
 
 Systemd is used for the service manager. journalctl -u rust-iot-{name} can be used to get the output of the service. systemctl (stop|start|restart) rust-iot-{name} can be used to manage the service.

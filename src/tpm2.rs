@@ -451,6 +451,46 @@ impl Tpm2 {
         }
     }
 
+    /// A short description of the physical hardware this object is talking to.
+    ///
+    /// A sealed key can only be unsealed by the tpm that sealed it, so a configuration
+    /// bundle produced on a build machine will never unlock on the machine it is deployed
+    /// to. Reporting the manufacturer and firmware at construction time turns that into a
+    /// message an operator can check, instead of a failure at the first service start.
+    #[allow(dead_code)]
+    pub fn fingerprint(&mut self) -> Result<String, Error> {
+        use tss_esapi::constants::PropertyTag;
+        let manufacturer = self
+            .context
+            .get_tpm_property(PropertyTag::Manufacturer)?
+            .unwrap_or_default();
+        let mut vendor = Vec::new();
+        for tag in [
+            PropertyTag::VendorString1,
+            PropertyTag::VendorString2,
+            PropertyTag::VendorString3,
+            PropertyTag::VendorString4,
+        ] {
+            if let Some(word) = self.context.get_tpm_property(tag)? {
+                // The vendor string is delivered as four big endian words of ascii.
+                vendor.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        let vendor = String::from_utf8_lossy(&vendor).trim_end().to_string();
+        let firmware1 = self
+            .context
+            .get_tpm_property(PropertyTag::FirmwareVersion1)?
+            .unwrap_or_default();
+        let firmware2 = self
+            .context
+            .get_tpm_property(PropertyTag::FirmwareVersion2)?
+            .unwrap_or_default();
+        Ok(format!(
+            "manufacturer {manufacturer:#010x}, vendor {vendor:?}, firmware {firmware1:#x}\
+             .{firmware2:#x}"
+        ))
+    }
+
     #[allow(dead_code)]
     /// Decrypt the given blob with the tpm.
     ///
