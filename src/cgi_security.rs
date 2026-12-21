@@ -319,8 +319,6 @@ pub struct Session {
     pub updated: u64,
     /// Serialized wizard answers.
     pub answers: String,
-    /// The tpm2 master secret, entered once and reused at sealing time.
-    pub master: Option<String>,
     /// The step the wizard is on, for logging.
     pub step: usize,
 }
@@ -334,7 +332,6 @@ impl Session {
             source,
             updated: now(),
             answers: String::new(),
-            master: None,
             step: 0,
         }
     }

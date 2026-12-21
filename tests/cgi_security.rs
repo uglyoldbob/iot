@@ -732,8 +732,39 @@ mod endpoint {
                 "common_name=Test CA&length_days=365&max_chain_length=1&ocsp_signature=on",
             ),
         ];
+        // A master secret offered to any step must never be written to disk. The tpm2 step
+        // used to hold on to it and save it, base64-free and in the clear, into the session
+        // file for the rest of the run.
+        let master_secret = "throwaway-master-secret-for-the-wizard";
+        let assert_no_master_secret_on_disk = |stage: &str| {
+            let needle = master_secret.as_bytes();
+            let mut seen = 0;
+            for entry in std::fs::read_dir(secure.dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".session"))
+            {
+                seen += 1;
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "the master secret was persisted in {} during {stage}",
+                    entry.path().display()
+                );
+            }
+            // Without this the check above would pass simply because there was nothing to
+            // read, which is not the property under test.
+            assert!(seen > 0, "no session file existed during {stage}");
+        };
+
         for (step, fields) in steps {
-            let body = format!("step={step}&csrf={csrf}&{fields}");
+            // Step 13 is the tpm2 step, the one that used to keep the secret.
+            let extra = if step == 13 {
+                format!("master_secret={master_secret}&")
+            } else {
+                String::new()
+            };
+            let body = format!("step={step}&csrf={csrf}&{extra}{fields}");
             let output = run_with(&refs, "POST", &body);
             assert_eq!(
                 status(&output),
@@ -741,6 +772,7 @@ mod endpoint {
                 "step {step} failed:\n{}",
                 output.lines().last().unwrap_or("")
             );
+            assert_no_master_secret_on_disk(&format!("step {step}"));
         }
 
         // The confirmation page describes what is about to be made, including which hardware
@@ -755,8 +787,14 @@ mod endpoint {
             );
         }
 
-        // And the run ends with the bundle, after which no session is left behind.
-        let done = run_with(&refs, "POST", &format!("step=29&csrf={csrf}"));
+        // And the run ends with the bundle, after which no session is left behind. The master
+        // secret arrives here rather than from anywhere earlier, because this is the step that
+        // seals with it; on a machine with no tpm it is simply not used.
+        let done = run_with(
+            &refs,
+            "POST",
+            &format!("step=29&csrf={csrf}&master_secret={master_secret}"),
+        );
         // `done` is a lossy rendering of a binary zip body, so a fixed byte offset can land
         // inside a multi-byte character and panic the slice. That would replace whatever the
         // real assertion below reports with a slicing error, so take the prefix by characters.
@@ -781,6 +819,14 @@ mod endpoint {
             done.contains("default-credentials.bin") || done.contains("default-password.bin"),
             "the bundle has nothing to unlock the configuration with"
         );
+        // A sealed key cannot be opened without the salt it was stretched with, so the bundle
+        // that carries one must carry the other beside it.
+        if done.contains("default-password.bin") {
+            assert!(
+                done.contains("default-password.salt"),
+                "the bundle sealed a key but left its salt behind: {head}"
+            );
+        }
 
         let leftover: Vec<_> = std::fs::read_dir(secure.dir.path())
             .unwrap()

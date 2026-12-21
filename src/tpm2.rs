@@ -12,7 +12,23 @@ use tss_esapi::structures::{Auth, CreatePrimaryKeyResult, Private, Public, Sensi
 /// This is primarily there so that the tpm2 integration tests can be run against a
 /// software simulator (swtpm) instead of requiring real hardware. The value uses the
 /// same syntax as `TPM2TOOLS_TCTI`, for example `swtpm:host=localhost,port=2321`.
+///
+/// This variable selects the root of trust for the sealed configuration key, so it is not a
+/// harmless tuning knob: whoever runs the tpm it names can open whatever is sealed on it.
+/// A tpm reached over a network therefore needs [`ALLOW_REMOTE_TCTI_ENV_VAR`] as well, see
+/// [`tpm2_path`].
 pub const TCTI_ENV_VAR: &str = "RUST_IOT_TPM2_TCTI";
+
+/// Set to a true value to allow [`TCTI_ENV_VAR`] to name a tpm reached over the network.
+///
+/// Two things make that worth an explicit decision. A sealed object is encrypted under a
+/// key derived from the storage hierarchy of whichever tpm it was sealed on, so sealing to
+/// a machine somebody else runs hands them the configuration key; and the authorization
+/// value derived from the master secret is presented in a password session, which carries
+/// it in the clear rather than under session encryption. A simulator reached over the
+/// loopback interface does not cross a trust boundary and does not need this, see
+/// [`tcti_is_remote`].
+pub const ALLOW_REMOTE_TCTI_ENV_VAR: &str = "RUST_IOT_ALLOW_REMOTE_TCTI";
 
 /// The number of pbkdf2 iterations used to stretch the operator supplied master
 /// secret into a tpm2 authorization value.
@@ -21,6 +37,70 @@ pub const TCTI_ENV_VAR: &str = "RUST_IOT_TPM2_TCTI";
 /// randomly generated material, the master secret is expected to be something a
 /// human may type, so it is stretched aggressively.
 pub const MASTER_AUTH_ITERATIONS: u32 = 600_000;
+
+/// Length in bytes of the per deployment salt mixed into a new sealed key's master secret.
+///
+/// Without it the same master secret produces the same authorization value on every
+/// installation of this program, because the derivation is otherwise a fixed string plus the
+/// name of the configuration. The salt is not secret and is stored beside the sealed key
+/// (see [`crate::main_config::salt_file_name`]), it only has to be unique per deployment.
+pub const MASTER_SALT_SIZE: usize = 16;
+
+/// Generate the salt a new sealed configuration key is bound to.
+pub fn new_master_salt() -> [u8; MASTER_SALT_SIZE] {
+    rand::random()
+}
+
+/// Whether a value is read as "yes" by the tpm2 module's opt in switches.
+fn truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
+/// Decide whether a tcti description names a tpm on another machine.
+///
+/// Only the simulator and agent style transports name a host at all (`device:/dev/tpmrm0`
+/// and the windows tbs backend do not), and a host on the loopback interface is still this
+/// machine, which is how the test suite and ci drive swtpm. Everything else is somebody
+/// else's hardware as far as a sealed key is concerned.
+///
+/// A `tabrmd:` address is not caught by this, because the resource manager daemon decides
+/// for itself which device it fronts and that choice is in its configuration rather than
+/// here. Pointing at a `tabrmd` whose backing tpm is remote is the operator's own setup
+/// decision, the same as running on a machine somebody else administers.
+pub fn tcti_names_remote_host(tcti: &str) -> bool {
+    let lower = tcti.to_ascii_lowercase();
+    let Some(after_host) = lower.split("host=").nth(1) else {
+        return false;
+    };
+    // `:` is not a terminator, so that an unbracketed IPv6 host survives intact and can be
+    // recognised as loopback below. The port is a separate key in every tcti that takes a
+    // host, so nothing follows the address but a delimiter.
+    let host = after_host
+        .split([',', ';', ' ', '"', '\'', ')'])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    !matches!(
+        host,
+        "" | "localhost" | "127.0.0.1" | "::1" | "ip6-localhost"
+    )
+}
+
+/// Whether [`TCTI_ENV_VAR`] currently points at a tpm on another machine.
+pub fn tcti_is_remote() -> bool {
+    std::env::var(TCTI_ENV_VAR).is_ok_and(|tcti| tcti_names_remote_host(&tcti))
+}
+
+/// Whether the operator has accepted using a tpm reached over the network.
+pub fn remote_tcti_allowed() -> bool {
+    std::env::var(ALLOW_REMOTE_TCTI_ENV_VAR)
+        .map(|v| truthy(&v))
+        .unwrap_or_default()
+}
 
 /// The largest payload [`Tpm2::seal`] can hand to the tpm in a single object.
 ///
@@ -46,6 +126,9 @@ pub enum Error {
     /// The data was too large to fit in a single tpm2 sealed object.
     #[cfg(feature = "tpm2")]
     DataTooLarge,
+    /// The configured tcti was refused, or could not be understood.
+    #[cfg(feature = "tpm2")]
+    Tcti(String),
     /// The tpm2 hardware could not be initialised or did not accept the request.
     #[cfg(feature = "tpm2")]
     Tpm(tss_esapi::Error),
@@ -62,6 +145,8 @@ impl std::fmt::Display for Error {
             Error::DataTooLarge => {
                 write!(f, "data is too large for a single tpm2 sealed object")
             }
+            #[cfg(feature = "tpm2")]
+            Error::Tcti(e) => write!(f, "{e}"),
             #[cfg(feature = "tpm2")]
             Error::Tpm(e) => write!(f, "tpm2 operation failed: {e}"),
         }
@@ -116,30 +201,71 @@ pub fn is_encrypted(data: &[u8]) -> bool {
     data.starts_with(MAGIC_V1)
 }
 
-/// Retrieve the default path for the tpm2 device node
-#[cfg(all(feature = "tpm2", target_os = "linux"))]
-pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
+/// Resolve [`TCTI_ENV_VAR`] into the address to talk to, refusing an unusable one.
+///
+/// `Ok(None)` means the operator named no override. A tcti that cannot be parsed, or that
+/// names another machine without [`ALLOW_REMOTE_TCTI_ENV_VAR`], is an error rather than a
+/// quiet fall back to the default node: silently sealing to different hardware than the
+/// operator asked for produces a configuration that looks built and will not open anywhere.
+#[cfg(feature = "tpm2")]
+fn tcti_from_env() -> Result<Option<tss_esapi::tcti_ldr::TctiNameConf>, Error> {
     use std::str::FromStr;
-    if let Ok(tcti) = std::env::var(TCTI_ENV_VAR) {
-        if let Ok(dc) = tss_esapi::tcti_ldr::TctiNameConf::from_str(&tcti) {
-            return dc;
+    let Ok(tcti) = std::env::var(TCTI_ENV_VAR) else {
+        return Ok(None);
+    };
+    if tcti.trim().is_empty() {
+        return Ok(None);
+    }
+    if tcti_names_remote_host(&tcti) {
+        if !remote_tcti_allowed() {
+            return Err(Error::Tcti(format!(
+                "{TCTI_ENV_VAR} names a tpm on another machine, which is refused without \
+                 {ALLOW_REMOTE_TCTI_ENV_VAR} being set. A sealed key is only as trustworthy as \
+                 the tpm it is sealed on, and the master secret authorization value travels to \
+                 it in a password session, which is not encrypted. Either name a local tpm or \
+                 device, or set {ALLOW_REMOTE_TCTI_ENV_VAR}=on if you run the machine that \
+                 holds it and the path between them is one you trust."
+            )));
         }
+        service::log::warn!(
+            "Sealing and unsealing against the remote tpm named by {TCTI_ENV_VAR}. The master \
+             secret authorization value is sent to it in the clear, so the network between \
+             this process and that tpm must be trusted or tunneled."
+        );
+    }
+    tss_esapi::tcti_ldr::TctiNameConf::from_str(&tcti)
+        .map(Some)
+        .map_err(|e| {
+            Error::Tcti(format!(
+                "{TCTI_ENV_VAR}={tcti} could not be understood: {e}"
+            ))
+        })
+}
+
+/// Retrieve the address of the tpm2 device to use, honouring [`TCTI_ENV_VAR`].
+///
+/// See [`tcti_from_env`] for the cases that are refused instead of being used.
+#[cfg(all(feature = "tpm2", target_os = "linux"))]
+pub fn tpm2_path() -> Result<tss_esapi::tcti_ldr::TctiNameConf, Error> {
+    use std::str::FromStr;
+    if let Some(node) = tcti_from_env()? {
+        return Ok(node);
     }
     let node = "/dev/tpmrm0";
     let dc = tss_esapi::tcti_ldr::DeviceConfig::from_str(node).unwrap();
 
-    tss_esapi::tcti_ldr::TctiNameConf::Device(dc)
+    Ok(tss_esapi::tcti_ldr::TctiNameConf::Device(dc))
 }
 
+/// Retrieve the address of the tpm2 device to use, honouring [`TCTI_ENV_VAR`].
+///
+/// See [`tcti_from_env`] for the cases that are refused instead of being used.
 #[cfg(all(feature = "tpm2", target_os = "windows"))]
-pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
-    use std::str::FromStr;
-    if let Ok(tcti) = std::env::var(TCTI_ENV_VAR) {
-        if let Ok(dc) = tss_esapi::tcti_ldr::TctiNameConf::from_str(&tcti) {
-            return dc;
-        }
+pub fn tpm2_path() -> Result<tss_esapi::tcti_ldr::TctiNameConf, Error> {
+    if let Some(node) = tcti_from_env()? {
+        return Ok(node);
     }
-    tss_esapi::tcti_ldr::TctiNameConf::Tbs
+    Ok(tss_esapi::tcti_ldr::TctiNameConf::Tbs)
 }
 
 /// Whether a tpm appears to exist at the address that is about to be used.
@@ -151,8 +277,9 @@ pub fn tpm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
 pub fn device_present(node: &tss_esapi::tcti_ldr::TctiNameConf) -> bool {
     use tss_esapi::tcti_ldr::TctiNameConf;
     // An explicitly configured tcti is taken at face value. It may name a simulator, a
-    // network pmix or an abstract socket that cannot be stat'd, and an operator who
-    // configured one means to have a tpm.
+    // named pipe or an abstract socket that cannot be stat'd, and an operator who configured
+    // one means to have a tpm. A tpm on another machine cannot reach here unless the
+    // operator opted in to that, see [`tcti_from_env`].
     if std::env::var(TCTI_ENV_VAR).is_ok() {
         return true;
     }
@@ -188,14 +315,9 @@ pub const ALLOW_NO_MASTER_ENV_VAR: &str = "RUST_IOT_ALLOW_TPM_ONLY_SEAL";
 
 /// Whether the operator has accepted sealing without a master secret.
 pub fn master_secret_waived() -> bool {
-    matches!(
-        std::env::var(ALLOW_NO_MASTER_ENV_VAR)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "on" | "true" | "yes"
-    )
+    std::env::var(ALLOW_NO_MASTER_ENV_VAR)
+        .map(|v| truthy(&v))
+        .unwrap_or_default()
 }
 
 #[allow(dead_code)]
@@ -342,22 +464,58 @@ impl Password {
 #[cfg(feature = "tpm2")]
 /// Stretch an operator supplied master secret into a tpm2 authorization value.
 ///
-/// The salt is a fixed domain separator combined with the name of the
-/// configuration being protected. It is not a secret; it only ensures that the
-/// same master secret used for two different configurations results in two
-/// different authorization values.
-pub fn master_auth(name: &str, master_secret: &[u8]) -> Result<Auth, Error> {
-    let mut salt = b"rust-iot-tpm2-auth:".to_vec();
-    salt.extend_from_slice(name.as_bytes());
+/// `salt` must be the value [`new_master_salt`] produced when the key was sealed, which the
+/// configuration tool stores in the file named by [`crate::main_config::salt_file_name`].
+/// Together with the name of the configuration it is the domain separator that keeps the
+/// same master secret from producing the same authorization value on two installations, or
+/// for two configurations of one installation. It is not a secret.
+pub fn master_auth(name: &str, salt: &[u8], master_secret: &[u8]) -> Result<Auth, Error> {
+    if salt.is_empty() {
+        // An empty salt would collapse the derivation back to a fixed, installable value.
+        return Err(Error::MalformedData);
+    }
+    let mut context = MASTER_AUTH_V2_CONTEXT.to_vec();
+    context.extend_from_slice(name.as_bytes());
+    // The name of a configuration never contains a nul, so this cannot be confused with
+    // either field running into the next.
+    context.push(0);
+    context.extend_from_slice(salt);
+    pbkdf2_auth(&context, master_secret)
+}
+
+#[cfg(feature = "tpm2")]
+/// Stretch a master secret the way releases before the per deployment salt existed did.
+///
+/// A sealed key written by those releases has no salt file beside it, so it can only be
+/// opened by reproducing the derivation it used. Kept so that an existing authority still
+/// starts; new configurations use [`master_auth`].
+pub fn master_auth_legacy(name: &str, master_secret: &[u8]) -> Result<Auth, Error> {
+    let mut context = MASTER_AUTH_V1_CONTEXT.to_vec();
+    context.extend_from_slice(name.as_bytes());
+    pbkdf2_auth(&context, master_secret)
+}
+
+/// The domain separator of the pre salt derivation, kept only for [`master_auth_legacy`].
+#[cfg(feature = "tpm2")]
+const MASTER_AUTH_V1_CONTEXT: &[u8] = b"rust-iot-tpm2-auth:";
+
+/// The domain separator of the derivation used by [`master_auth`].
+#[cfg(feature = "tpm2")]
+const MASTER_AUTH_V2_CONTEXT: &[u8] = b"rust-iot-tpm2-auth-v2:";
+
+#[cfg(feature = "tpm2")]
+/// Run the stretching both derivations share.
+///
+/// The tpm2 auth value is at most 64 bytes, 32 are produced here.
+fn pbkdf2_auth(context: &[u8], master_secret: &[u8]) -> Result<Auth, Error> {
     let mut derived = vec![0u8; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
         std::num::NonZeroU32::new(MASTER_AUTH_ITERATIONS).unwrap(),
-        &salt,
+        context,
         master_secret,
         &mut derived,
     );
-    // A tpm2 auth value is at most 64 bytes, 32 are used here.
     let auth = Auth::from_bytes(&derived).map_err(|_| Error::MalformedData);
     use zeroize::Zeroize;
     // Auth keeps its own contents zeroized on drop, but the scratch buffer would

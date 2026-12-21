@@ -256,13 +256,10 @@ async fn main() {
             _ => MainConfigurationAnswers::default(),
         };
 
-        // The tpm2 master secret is collected here rather than placed in the web server
-        // environment, where every other process running as the same user could read it out
-        // of /proc.
-        let mut master: Option<zeroize::Zeroizing<String>> = session
-            .as_ref()
-            .and_then(|s| s.master.as_ref())
-            .map(|m| zeroize::Zeroizing::new(m.clone()));
+        // The tpm2 master secret is deliberately not held here. It used to be read back out
+        // of the session, which meant writing it to disk in the clear for the length of the
+        // run; it is asked for again on the page immediately before the sealing instead, so
+        // it only ever exists inside one request.
         match step {
             BuildStep::Beginning => {
                 html.body(|b| {
@@ -726,12 +723,10 @@ async fn main() {
                         f.input(|i| i.name("tpm2_required").type_("checkbox"));
                         f.line_break(|a| a);
                         f.text(concat!(
-                            "Optional master secret. It binds the sealed key to this secret as ",
-                            "well as to the hardware, and will be asked for at every start. ",
-                            "Leave blank to bind to the hardware alone."
+                            "The master secret that binds the sealed key to something besides \
+                             the hardware is asked for on the last page, immediately before the \
+                             configuration is produced, so that it is never stored."
                         ));
-                        f.line_break(|a| a);
-                        f.input(|i| i.name(cgi_security::MASTER_FIELD).type_("password"));
                         f.line_break(|a| a);
                         f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Next"))
@@ -746,13 +741,6 @@ async fn main() {
                     .get("tpm2_required")
                     .map(|a| a.to_string())
                     .unwrap_or("off".to_string());
-                // Held for the rest of the run so the sealing step does not have to be given
-                // the secret again, and never written back out to the browser.
-                if let Some(secret) = take_secret(&mut post_map, cgi_security::MASTER_FIELD) {
-                    if !secret.is_empty() {
-                        master = Some(secret);
-                    }
-                }
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
                     #[cfg(feature = "tpm2")]
                     {
@@ -1229,9 +1217,17 @@ async fn main() {
             // operator is told which tpm the result is bound to before it exists.
             BuildStep::Confirm => {
                 #[cfg(feature = "tpm2")]
-                let fingerprint = match tpm2::Tpm2::open(tpm2::tpm2_path()) {
-                    Some(mut hardware) => hardware.fingerprint().ok(),
-                    None => None,
+                let (fingerprint, tcti_refusal) = match tpm2::tpm2_path() {
+                    Ok(path) => (
+                        match tpm2::Tpm2::open(path) {
+                            Some(mut hardware) => hardware.fingerprint().ok(),
+                            None => None,
+                        },
+                        None,
+                    ),
+                    // Naming the reason here beats reporting a refused tcti as though the
+                    // machine simply had no tpm on it.
+                    Err(e) => (None, Some(e.to_string())),
                 };
                 let mut done = false;
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &toml.pki {
@@ -1264,13 +1260,18 @@ async fn main() {
                                     "configuration again on that machine.<br />\n"
                                 ));
                             }
-                            None => {
-                                b.text(
-                                    "No usable tpm2 was found, so the configuration will be \
-                                        protected by a software key unless it demands hardware.\
-                                        <br />\n",
-                                );
-                            }
+                            None => match &tcti_refusal {
+                                Some(reason) => {
+                                    b.text(format!("The tpm2 hardware was refused: {reason}<br />\n"));
+                                }
+                                None => {
+                                    b.text(
+                                        "No usable tpm2 was found, so the configuration will be \
+                                            protected by a software key unless it demands hardware.\
+                                            <br />\n",
+                                    );
+                                }
+                            },
                         }
                         b.text(
                             "The result is a download containing the encrypted configuration \
@@ -1284,6 +1285,23 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::Finalize as usize))
                             });
+                            #[cfg(feature = "tpm2")]
+                            if fingerprint.is_some() {
+                                // Asked for on the page that leads directly into the sealing, so
+                                // that the secret never has to be written down anywhere between
+                                // two requests.
+                                f.text(concat!(
+                                    "Master secret. The sealed key needs it at every start, and \
+                                     without it any account that can reach the tpm can recover \
+                                     the key that protects this authority. Leave it blank only \
+                                     on a machine whose tpm no other account can use."
+                                ));
+                                f.line_break(|a| a);
+                                f.input(
+                                    |i| i.name(cgi_security::MASTER_FIELD).type_("password"),
+                                );
+                                f.line_break(|a| a);
+                            }
                             f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|btn| btn.type_("submit").text("Produce configuration"))
                         });
@@ -1303,16 +1321,21 @@ async fn main() {
                 let main_config = MainConfiguration::provide_answers(&toml);
                 let config_data = toml::to_string(&main_config).unwrap();
                 #[cfg(feature = "tpm2")]
-                let (pw, econfig, sealed_key) = {
+                let (pw, econfig, sealed_key, master_salt) = {
                     // Probing separates "this machine has no tpm" from "this machine has a tpm
                     // that refused", because the second case must not fall through to writing
                     // the configuration key in the clear. This binary answers a web request, so
                     // it reports a failure rather than panicking the process.
-                    let (mut tpm2, tpm2_probe_error) = match tpm2::Tpm2::probe(tpm2::tpm2_path()) {
-                        Ok(t) => (t, None),
+                    let (mut tpm2, tpm2_probe_error) = match tpm2::tpm2_path() {
+                        Ok(node) => match tpm2::Tpm2::probe(node) {
+                            Ok(t) => (t, None),
+                            Err(e) => (None, Some(e)),
+                        },
+                        // A tcti that was refused is a device that cannot be used, from the
+                        // operator's point of view, and is reported with the reason below.
                         Err(e) => (None, Some(e)),
                     };
-                    let (pw, econfig, sealed_key) = if let Some(tpm2) = &mut tpm2 {
+                    let (pw, econfig, sealed_key, master_salt) = if let Some(tpm2) = &mut tpm2 {
                         let password2: [u8; 32] = rand::random();
 
                         let protected_password = tpm2::Password::build(
@@ -1329,50 +1352,22 @@ async fn main() {
                         );
 
                         let epdata = protected_password.data();
-                        // The master secret is normally the one entered during the run. The
-                        // environment is only a fallback for unattended use, and is reported
-                        // because every other process sharing this uid can read it through
-                        // /proc/<pid>/environ.
-                        let master: Option<zeroize::Zeroizing<Vec<u8>>> = match master.take() {
-                            Some(secret) => {
-                                Some(zeroize::Zeroizing::new(secret.as_bytes().to_vec()))
+                        // The master secret comes from the page immediately before this one, so
+                        // it lives for the length of one request: it is not written into the
+                        // session file, and it is not read out of the web server's environment,
+                        // where every other process sharing this uid could see it.
+                        let supplied = take_secret(&mut post_map, cgi_security::MASTER_FIELD)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| zeroize::Zeroizing::new(s.as_bytes().to_vec()));
+                        let binding = match main_config::master_binding_for_seal(supplied) {
+                            Ok(binding) => binding,
+                            Err(reason) => {
+                                return cgi_security::html_response(500, &reason);
                             }
-                            None => match std::env::var(main_config::MASTER_KEY_ENV_VAR) {
-                                Ok(secret) if !secret.is_empty() => {
-                                    service::log::warn!(
-                                        "Using {} from the web server environment to seal the \
-                                         configuration key. Enter the master secret in the \
-                                         wizard instead, or run the command line configuration \
-                                         tool.",
-                                        main_config::MASTER_KEY_ENV_VAR
-                                    );
-                                    Some(zeroize::Zeroizing::new(secret.into_bytes()))
-                                }
-                                _ => {
-                                    // The wizard showed which hardware the key would be bound
-                                    // to, and reaching here means nobody typed a secret. That
-                                    // leaves the key recoverable by any account able to reach
-                                    // the tpm, so it has to be an explicit choice.
-                                    if !tpm2::master_secret_waived() {
-                                        return cgi_security::html_response(
-                                            500,
-                                            "Refusing to seal the configuration key against tpm2 hardware \
-                                             alone. Enter a master secret in the wizard, or set \
-                                             RUST_IOT_ALLOW_TPM_ONLY_SEAL if this machine's tpm is only \
-                                             reachable by accounts you trust.",
-                                        );
-                                    }
-                                    service::log::warn!(
-                                        "No master secret supplied, the sealed configuration \
-                                         key will be bound to the tpm2 hardware alone"
-                                    );
-                                    None
-                                }
-                            },
                         };
-                        let auth = match &master {
-                            Some(m) => Some(
-                                tpm2::master_auth("default", m)
+                        let auth = match &binding {
+                            Some(b) => Some(
+                                tpm2::master_auth("default", &b.salt, &b.secret)
                                     .expect("Failed to derive the tpm2 authorization value"),
                             ),
                             None => None,
@@ -1387,15 +1382,25 @@ async fn main() {
                             }
                         };
                         let protected_key = tpm2::ProtectedKey::new(blob, auth.is_some());
-                        (Vec::new(), econfig, Some(protected_key.data()))
+                        (
+                            Vec::new(),
+                            econfig,
+                            Some(protected_key.data()),
+                            // The loader needs the salt to stretch the secret the same way, so it
+                            // travels with the sealed key in the download.
+                            binding.map(|b| b.salt.to_vec()),
+                        )
                     } else {
                         if let Some(e) = &tpm2_probe_error {
-                            service::log::error!("TPM2 present but unusable: {e}");
+                            service::log::error!("TPM2 unusable: {e}");
                             return cgi_security::html_response(
                                 500,
-                                "A tpm2 device was found but could not be initialised, and writing an \
-                                 unprotected configuration key instead is not something this tool will do \
-                                 quietly. Repair the device or point RUST_IOT_TPM2_TCTI at the right tcti.",
+                                &format!(
+                                    "The tpm2 hardware could not be used, and writing an unprotected \
+                                     configuration key instead is not something this tool will do \
+                                     quietly. Repair the device or point RUST_IOT_TPM2_TCTI at the \
+                                     right tcti. The reason was: {e}"
+                                ),
                             );
                         }
                         service::log::error!("TPM2 NOT DETECTED!!!");
@@ -1407,16 +1412,21 @@ async fn main() {
                         }
                         let (pw, config_encrypted) =
                             main_config::do_encryption_without_tpm2(config_data, "default").await;
-                        (pw.as_bytes().to_vec(), config_encrypted, None)
+                        (pw.as_bytes().to_vec(), config_encrypted, None, None)
                     };
 
-                    (pw, econfig, sealed_key)
+                    (pw, econfig, sealed_key, master_salt)
                 };
                 #[cfg(not(feature = "tpm2"))]
-                let (pw, econfig, sealed_key): (Vec<u8>, Vec<u8>, Option<Vec<u8>>) = {
+                let (pw, econfig, sealed_key, master_salt): (
+                    Vec<u8>,
+                    Vec<u8>,
+                    Option<Vec<u8>>,
+                    Option<Vec<u8>>,
+                ) = {
                     let (pw, config_encrypted) =
                         main_config::do_encryption_without_tpm2(config_data, "default").await;
-                    (pw.as_bytes().to_vec(), config_encrypted, None)
+                    (pw.as_bytes().to_vec(), config_encrypted, None, None)
                 };
                 use std::io::Write;
                 let mut zip_contents2 = Vec::new();
@@ -1432,6 +1442,18 @@ async fn main() {
                             .unix_permissions(0o600),
                     );
                     zip.write_all(sealed_key);
+                    // Without this the sealed key cannot be opened at all, because the master
+                    // secret is stretched with it. It is not a secret, but the download is the
+                    // only place the operator gets it from.
+                    if let Some(salt) = &master_salt {
+                        zip.start_file(
+                            main_config::salt_file_name("default"),
+                            zip::write::SimpleFileOptions::default()
+                                .compression_method(zip::CompressionMethod::Stored)
+                                .unix_permissions(0o600),
+                        );
+                        zip.write_all(salt);
+                    }
                 } else {
                     zip.start_file(
                         "default-credentials.bin",
@@ -1477,7 +1499,8 @@ async fn main() {
                     );
                 }
             }
-            session.master = master.as_ref().map(|m| m.to_string());
+            // The master secret is never stored with the session. It is asked for again on the
+            // page that leads into the sealing, so the only copy of it lives in one request.
             if let Err(e) = store.save(session) {
                 return cgi_security::refusal(&e);
             }

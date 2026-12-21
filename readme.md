@@ -78,17 +78,48 @@ The configuration holds the hsm pins, the database password and the admin access
 The key that encrypts it is either sealed by tpm2 hardware or, where there is no tpm, kept in a credentials file beside
 it.
 
-- `RUST_IOT_MASTER_KEY` - the master secret the sealed key is bound to. It is required when building a configuration.
+- `RUST_IOT_MASTER_KEY_FILE` - the name of a file holding the master secret the sealed key is bound to. It defaults to
+  `/etc/rust-iot/master.key`, which must be readable only by its owner (mode `0600`); a file any other account could
+  read is refused rather than used, because then the binding protects nothing. Required when building a configuration.
   Without it the key is recoverable by anything that can talk to the tpm, and `/dev/tpmrm0` is readable by every
-  member of the `tss` group. Prefer it over the environment for a running service, because unit files and
-  `/proc/<pid>/environ` are broadly readable.
+  member of the `tss` group.
+
+  There is deliberately no `RUST_IOT_MASTER_KEY` environment variable. An environment variable is readable through
+  `/proc/<pid>/environ` by every other process running as the same uid, is inherited by every child process the service
+  starts, and ends up copied into unit files, container images, `docker inspect` output and support bundles. A path
+  leaks none of that:
+
+  ```sh
+  head -c 32 /dev/urandom | base64 > /etc/rust-iot/master.key
+  chmod 0600 /etc/rust-iot/master.key
+  chown root:rust-iot /etc/rust-iot/master.key
+  ```
+
+  For systemd prefer `LoadCredential=masterkey=/etc/rust-iot/master.key`, which hands the file to the service on an
+  unlinked temporary path in private memory instead of putting even the location in the unit.
 - `RUST_IOT_ALLOW_TPM_ONLY_SEAL` - accept sealing against the hardware alone. Set it deliberately on a single tenant
   host; the build warns loudly when it is used and the sealed file records that no secret is required.
-- `RUST_IOT_TPM2_TCTI` - which tpm to talk to, for a simulator or a non default node.
+- `RUST_IOT_TPM2_TCTI` - which tpm to talk to, for a simulator or a non default node. Because this selects the hardware
+  a sealed key is bound to, naming a tpm on **another machine** also needs `RUST_IOT_ALLOW_REMOTE_TCTI` set. Two
+  reasons: the sealing happens on hardware somebody else runs, and the master secret authorization value is presented
+  in a tpm2 password session, which carries it in the clear. A simulator on the loopback interface needs neither.
 - A machine with **no** tpm can still be built, and says so. A machine where a tpm is **present but fails** to
   initialise now stops the build instead of quietly writing an unprotected key - so a locked owner hierarchy, a tcti
   that will not load, or a resource exhaustion shows up as an error rather than as a configuration that looks tpm
   protected and is not.
+
+**Upgrading an existing tpm protected installation**
+
+Two on disk changes came with the work above. Both leave older installations working, and both are fixed by rebuilding
+the configuration on the machine that hosts the authority.
+
+- New sealed keys are stretched with a random per deployment salt, written beside the sealed key as
+  `<name>-password.salt`. It is not a secret, but the service cannot derive the authorization value without it, so a
+  configuration produced by the wizard now ships that file next to `<name>-password.bin`. An installation with no salt
+  file is still opened the way it was sealed, and says so at start up.
+- The master secret is read from a file, not from `RUST_IOT_MASTER_KEY`, so a unit or script that exported the old
+  variable needs to write its contents to `/etc/rust-iot/master.key` (mode `0600`) and set `RUST_IOT_MASTER_KEY_FILE`
+  instead, or drop the variable and be prompted.
 
 ***Linux***
 
@@ -161,14 +192,20 @@ Helpful openssl commands see [openssl](openssl.md)
 - [x] Make site mobile friendly. `content/css/ca-mobile.css` is loaded under 640px. The
       proxied url `/pki/{name}/css/ca-mobile.css` used to be mapped to the desktop
       stylesheet, which is fixed.
-- [ ] Verify tpm code works as intended. The runners have no tpm2 hardware, and while ci
-      builds with `--all-features`, it runs `cargo test` with the default features, so the
-      hardware bodies in `tests/tpm2.rs` are compiled out and never run. `tpm2_path()` is
-      hardcoded to `/dev/tpmrm0`, so covering this in ci means making the tcti configurable
-      and driving a software tpm (the workflow already installs `libtpms` and
-      `libtss2-tcti-libtpms`), otherwise it has to be verified by hand on a real machine.
-      `src/construct.rs` also has a `todo!()` for the extended configuration that sits in
-      front of the tpm sealing code.
+- [ ] Verify tpm code on real hardware. ci has a job that builds with the `tpm2` feature and
+      drives the sealing and unsealing tests against a software tpm (`swtpm` on the loopback
+      interface, through `scripts/test-tpm2.sh`), so the tcti is no longer hardcoded to
+      `/dev/tpmrm0`. What a simulator cannot show is how the parts behave against a real
+      part: the sealed payload limit, dictionary attack lockout timings, and owner hierarchy
+      behaviour. `src/construct.rs` also has a `todo!()` for the extended configuration that
+      sits in front of the tpm sealing code.
+- [ ] Bind the sealed configuration key to more than an auth value. `Tpm2::seal` builds no
+      auth policy, so nothing ties release of the key to the state the machine booted in, and
+      the parent is a deterministic primary key off the owner hierarchy, which every user of
+      `/dev/tpmrm0` can derive. The master secret is therefore the only thing separating the
+      authority from another account on the host. A policy over a signed assertion (PCR values,
+      or a dedicated auth policy the service alone knows) would make reachability of the tpm
+      insufficient on its own.
 - [ ] Create indexing program for large proxied setups. Probably obsolete: the `/pki`
       landing page already lists every authority, and the `proxy` prefix handling builds
       the correct urls for a reverse proxy. Worth confirming against a real large setup
@@ -224,8 +261,11 @@ Helpful openssl commands see [openssl](openssl.md)
       3. Authenticate the local ipc in `windows::root`. The unprivileged gui binds a listener
          at a `tempfile::NamedTempFile` path that it deletes first, accepts one connection and
          immediately writes the bincode serialized answers to whoever called. The elevated child
-         inherits the caller's environment, including `RUST_IOT_TPM2_TCTI` and
-         `RUST_IOT_MASTER_KEY`. Bind the endpoint inside a private directory, verify the peer
-         sid or pid after accept, and exchange a one time nonce before releasing secrets.
+         inherits the caller's environment, including `RUST_IOT_TPM2_TCTI`, so whoever wins the
+         race to `accept()` also gets the pins and passwords in the answers. Reading them is no
+         longer the same as reading the master secret, which now comes from a file rather than
+         the environment, but the answers alone are enough to deploy an authority. Bind the
+         endpoint inside a private directory, verify the peer sid or pid after accept, and
+         exchange a one time nonce before releasing secrets.
       4. Bound the allocation in `smartcard_windows::smartcard_root`, which sizes a `Vec` from
          a `u32` length prefix read off a local socket.

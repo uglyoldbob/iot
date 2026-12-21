@@ -1423,9 +1423,35 @@ fn build_answers(
 /// Structure for managing the running server
 struct TheServer {
     configpath: tempfile::TempDir,
+    /// Kept alive for the server so its throwaway master secret file stays in place.
+    _master_key: tempfile::TempDir,
+    /// The throwaway master secret file these runs seal and unseal with.
+    master_key: std::path::PathBuf,
     pki_name: String,
     ca_name: String,
     process: Option<std::process::Child>,
+}
+
+/// Write a throwaway tpm2 master secret in a directory of its own, and return it with the
+/// path to it.
+///
+/// On a machine with a tpm, `rust-iot-construct` refuses to seal a configuration key against
+/// the hardware alone, so every run that reaches sealing needs a secret. It is supplied as a
+/// file because that is what the program asks for, and generated rather than fixed because a
+/// constant written into this repository is exactly the kind of published secret that ends up
+/// protecting something real by accident. It is kept out of the configuration directory so
+/// that nothing there has to account for a file it does not own.
+///
+/// The mode matters: a master secret file anybody but its owner can read is refused.
+fn throwaway_master_key() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().expect("Failed to make a directory for the key");
+    let path = dir.path().join("master.key");
+    let secret = hex::encode(rand::random::<[u8; 32]>());
+    std::fs::write(&path, secret).expect("Failed to write the test master secret");
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("Failed to restrict the test master secret");
+    (dir, path)
 }
 
 impl TheServer {
@@ -1436,8 +1462,10 @@ impl TheServer {
         pki_name: String,
         ca_name: String,
     ) -> Self {
+        let (_master_key, master_key) = throwaway_master_key();
         let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
         construct
+            .env("RUST_IOT_MASTER_KEY_FILE", &master_key)
             .arg(format!("--answers={}", pb.display()))
             .arg(format!("--save-answers={}", pb2.display()))
             .arg("--test")
@@ -1447,6 +1475,8 @@ impl TheServer {
 
         Self {
             configpath: configpath,
+            _master_key,
+            master_key,
             pki_name,
             ca_name,
             process: None,
@@ -1459,6 +1489,7 @@ impl TheServer {
             let run = assert_cmd::cargo::cargo_bin!("rust-iot");
             let mut run = std::process::Command::new(run);
             let a = run
+                .env("RUST_IOT_MASTER_KEY_FILE", &self.master_key)
                 .arg("--shutdown")
                 .arg(format!("--config={}", self.configpath.path().display()))
                 .spawn()
@@ -1466,7 +1497,8 @@ impl TheServer {
             self.process = a;
         } else {
             let mut run = assert_cmd::cargo::cargo_bin_cmd!("rust-iot");
-            run.arg("--test")
+            run.env("RUST_IOT_MASTER_KEY_FILE", &self.master_key)
+                .arg("--test")
                 .arg(format!("--config={}", self.configpath.path().display()))
                 .assert()
                 .success();
@@ -1483,7 +1515,8 @@ impl Drop for TheServer {
         }
 
         let mut kill = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-destroy");
-        kill.arg(format!("--config={}", self.configpath.path().display()))
+        kill.env("RUST_IOT_MASTER_KEY_FILE", &self.master_key)
+            .arg(format!("--config={}", self.configpath.path().display()))
             .arg("--name=default")
             .arg("--delete")
             .arg("--test")
@@ -1718,8 +1751,12 @@ async fn existing_answers() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .expect("Failed to write answers file");
 
+    let (_key_dir, key_file) = throwaway_master_key();
     let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
     construct
+        // Supplied even though these runs are expected to stop before sealing, so that the
+        // reason they stop is the one the test is asserting.
+        .env("RUST_IOT_MASTER_KEY_FILE", &key_file)
         .arg(format!("--answers={}", pb.display()))
         .arg(format!("--save-answers={}", pb2.display()))
         .arg("--test")
@@ -1756,8 +1793,10 @@ async fn existing_config() -> Result<(), Box<dyn std::error::Error>> {
     let mut f = tokio::fs::File::create(&pb3).await.unwrap();
     f.write_all("DOESNT MATTER".as_bytes()).await.unwrap();
 
+    let (_key_dir, key_file) = throwaway_master_key();
     let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
     construct
+        .env("RUST_IOT_MASTER_KEY_FILE", &key_file)
         .arg(format!("--answers={}", pb.display()))
         .arg(format!("--save-answers={}", pb2.display()))
         .arg("--test")
@@ -1798,8 +1837,12 @@ async fn existing_password() -> Result<(), Box<dyn std::error::Error>> {
     let mut f = tokio::fs::File::create(&pb3).await.unwrap();
     f.write_all("DOESNT MATTER".as_bytes()).await.unwrap();
 
+    let (_key_dir, key_file) = throwaway_master_key();
     let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
     let a = construct
+        // The sealing has to be reached for the password file check below to be the thing
+        // that stops this run.
+        .env("RUST_IOT_MASTER_KEY_FILE", &key_file)
         .arg(format!("--answers={}", pb.display()))
         .arg(format!("--save-answers={}", pb2.display()))
         .arg("--test")

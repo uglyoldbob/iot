@@ -772,12 +772,46 @@ pub struct MainConfiguration {
     pub pki: crate::ca::PkiConfigurationEnum,
 }
 
-/// The environment variable consulted for the master secret that unlocks a tpm2
-/// protected configuration.
+/// The environment variable naming the file that holds the master secret a tpm2 sealed
+/// configuration key is bound to.
 ///
-/// This exists so that a service can be started unattended. When it is not set the
-/// operator is prompted for the secret.
-pub const MASTER_KEY_ENV_VAR: &str = "RUST_IOT_MASTER_KEY";
+/// This exists so that a service can be started unattended. When neither it nor the default
+/// file exists the operator is prompted for the secret.
+///
+/// It deliberately names a file rather than carrying the secret. An environment variable of
+/// a running process is readable through `/proc/<pid>/environ` by every other process
+/// running as the same uid, it is inherited by every child the service ever starts, and it
+/// gets written into unit files, container images, `docker inspect` output and support
+/// bundles. A path leaks none of that, and it lets the secret keep a file's permissions.
+pub const MASTER_KEY_FILE_ENV_VAR: &str = "RUST_IOT_MASTER_KEY_FILE";
+
+/// The default location of the file holding the tpm2 master secret.
+pub const DEFAULT_MASTER_KEY_FILE: &str = "/etc/rust-iot/master.key";
+
+/// Master secret values published in this repository as throwaway test material.
+///
+/// The derivation of the tpm2 authorization value is public and deterministic, so sealing a
+/// real configuration with one of these is the same as sealing it with no secret at all:
+/// anybody holding the sealed file and reaching the tpm can derive the authorization value
+/// from a string they already have. Sealing with one is refused, see [`public_test_master_key`].
+const PUBLIC_TEST_MASTER_KEYS: &[&str] = &["cargo test only, not a real secret"];
+
+/// Whether `secret` is one of the published throwaway values.
+pub fn public_test_master_key(secret: &[u8]) -> bool {
+    PUBLIC_TEST_MASTER_KEYS
+        .iter()
+        .any(|known| secret == known.as_bytes())
+}
+
+/// The name of the file holding the salt a sealed configuration key is bound to.
+///
+/// The salt is not a secret, it only has to be unique per deployment and stable across
+/// runs, so it lives in a plain file beside (never inside) the sealed key it belongs to.
+/// Whoever can write it can stop the configuration from opening, which is the same property
+/// the sealed key file itself has.
+pub fn salt_file_name(name: &str) -> String {
+    format!("{name}-password.salt")
+}
 
 /// Perform the encryption without the tpm2 hardware
 ///
@@ -844,49 +878,143 @@ fn prompt_for_secret(prompt: &str) -> zeroize::Zeroizing<String> {
     }
 }
 
-/// Retrieve the master secret used to unlock a tpm2 sealed configuration key.
+/// What consulting the master secret file produced.
+#[derive(Debug)]
+pub enum MasterKeyFile {
+    /// No file is configured, or the configured one does not exist.
+    Absent,
+    /// A file exists but must not be used. The string says why, in terms of what the
+    /// operator has to do about it.
+    Unusable(String),
+    /// The secret it holds, with any trailing whitespace removed.
+    Present(zeroize::Zeroizing<Vec<u8>>),
+}
+
+/// Read the master secret from `path`, refusing a file that other accounts can reach.
 ///
-/// The secret is taken from [`MASTER_KEY_ENV_VAR`] when present so that the service can
-/// start unattended, otherwise the operator is prompted for it.
-#[cfg(feature = "tpm2")]
-pub fn resolve_master_secret() -> zeroize::Zeroizing<Vec<u8>> {
-    if let Ok(secret) = std::env::var(MASTER_KEY_ENV_VAR) {
-        if !secret.is_empty() {
-            return zeroize::Zeroizing::new(secret.into_bytes());
+/// `named_by_operator` says whether the path came from [`MASTER_KEY_FILE_ENV_VAR`] rather
+/// than from the default location. A default that is simply not there is the ordinary case
+/// of a machine that prompts its operator; a path somebody asked for by name that resolves
+/// to nothing is a typo, and answering as though it were absent would let a misspelling drop
+/// a build to hardware only binding.
+///
+/// Split out from [`read_master_key_file`] so the rules can be tested without changing the
+/// environment of a whole process.
+pub fn read_master_key_file_at(path: &std::path::Path, named_by_operator: bool) -> MasterKeyFile {
+    let contents = match std::fs::read(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if named_by_operator {
+                MasterKeyFile::Unusable(format!(
+                    "{MASTER_KEY_FILE_ENV_VAR} names {}, which does not exist. Put the master \
+                     secret in it (mode 0600) or unset the variable; it is not treated as \
+                     though no secret was asked for.",
+                    path.display()
+                ))
+            } else {
+                MasterKeyFile::Absent
+            };
+        }
+        Err(e) => {
+            return MasterKeyFile::Unusable(format!("{} cannot be read: {e}", path.display()))
+        }
+    };
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
+        if mode & 0o077 != 0 {
+            return MasterKeyFile::Unusable(format!(
+                "{} is readable or writable by accounts other than its owner (mode {:04o}). \
+                 The master secret is what stands between another account on this machine and \
+                 the certificate authority, so it is not used like this. Fix it with: chmod \
+                 0600 {}",
+                path.display(),
+                mode & 0o7777,
+                path.display()
+            ));
         }
     }
-    let secret = prompt_for_secret(&format!(
-        "This configuration is protected by a tpm2 master key, {MASTER_KEY_ENV_VAR} is not set.\n\
-         Please enter the master key:"
-    ));
-    zeroize::Zeroizing::new(secret.as_bytes().to_vec())
+    let mut secret = zeroize::Zeroizing::new(contents);
+    // A trailing newline is what `echo` and most editors add. Left in, it would silently
+    // change the derived authorization value compared to the same secret typed at a prompt.
+    while matches!(
+        secret.last(),
+        Some(b'\n') | Some(b'\r') | Some(b' ') | Some(b'\t')
+    ) {
+        secret.pop();
+    }
+    if secret.is_empty() {
+        return MasterKeyFile::Unusable(format!(
+            "{} is empty. Put the master secret in it, or remove it to be asked at each \
+             start.",
+            path.display()
+        ));
+    }
+    MasterKeyFile::Present(secret)
+}
+
+/// The master secret from [`MASTER_KEY_FILE_ENV_VAR`], or from [`DEFAULT_MASTER_KEY_FILE`].
+///
+/// An unusable file is never treated as an absent one. Falling back to prompting (or, on a
+/// machine with no terminal, to hardware only binding) because a permission was wrong would
+/// turn a fixable mistake into a configuration that is quietly weaker than the operator
+/// intended.
+pub fn read_master_key_file() -> MasterKeyFile {
+    match std::env::var(MASTER_KEY_FILE_ENV_VAR) {
+        Ok(path) if !path.trim().is_empty() => {
+            read_master_key_file_at(&std::path::PathBuf::from(path), true)
+        }
+        _ => read_master_key_file_at(std::path::Path::new(DEFAULT_MASTER_KEY_FILE), false),
+    }
+}
+
+/// Retrieve the master secret used to unlock a tpm2 sealed configuration key.
+///
+/// The secret is taken from the file named by [`MASTER_KEY_FILE_ENV_VAR`] (defaulting to
+/// [`DEFAULT_MASTER_KEY_FILE`]) so that the service can start unattended, otherwise the
+/// operator is prompted for it.
+#[cfg(feature = "tpm2")]
+pub fn resolve_master_secret() -> zeroize::Zeroizing<Vec<u8>> {
+    match read_master_key_file() {
+        MasterKeyFile::Present(secret) => secret,
+        MasterKeyFile::Unusable(reason) => panic!("{reason}"),
+        MasterKeyFile::Absent => {
+            let secret = prompt_for_secret(&format!(
+                "This configuration is protected by a tpm2 master key, and neither \
+                 {MASTER_KEY_FILE_ENV_VAR} nor {DEFAULT_MASTER_KEY_FILE} supplied one.\n\
+                 Please enter the master key:"
+            ));
+            zeroize::Zeroizing::new(secret.as_bytes().to_vec())
+        }
+    }
 }
 
 /// Prompt for an optional master secret when a configuration is being created.
 ///
 /// `None` means the sealed configuration key will only be bound to the tpm hardware
-/// itself. An empty secret, a non interactive stdin and the absence of
-/// [`MASTER_KEY_ENV_VAR`] all select that weaker mode, but it is reported loudly because
-/// it means anyone able to talk to the tpm can recover the configuration key.
+/// itself. The absence of a secret file on a non interactive stdin selects that weaker
+/// mode, but it is reported loudly because it means anyone able to talk to the tpm can
+/// recover the configuration key.
 #[cfg(feature = "tpm2")]
 pub fn resolve_optional_master_secret() -> Option<zeroize::Zeroizing<Vec<u8>>> {
-    if let Ok(secret) = std::env::var(MASTER_KEY_ENV_VAR) {
-        if !secret.is_empty() {
-            return Some(zeroize::Zeroizing::new(secret.into_bytes()));
-        }
+    match read_master_key_file() {
+        MasterKeyFile::Present(secret) => return Some(secret),
+        MasterKeyFile::Unusable(reason) => panic!("{reason}"),
+        MasterKeyFile::Absent => {}
     }
     if !std::io::stdin().is_terminal() {
         service::log::warn!(
-            "No {MASTER_KEY_ENV_VAR} set, the configuration key will be sealed against the tpm2 \
-             hardware alone. Anyone able to talk to the tpm can then recover it. Set \
-             {MASTER_KEY_ENV_VAR} to bind it to a master secret as well."
+            "No master secret available, the configuration key will be sealed against the tpm2 \
+             hardware alone. Anyone able to talk to the tpm can then recover it. Put the secret \
+             in the file named by {MASTER_KEY_FILE_ENV_VAR} to bind it to a master secret as \
+             well."
         );
         return None;
     }
     print!(
         "Optionally protect the tpm2 sealed key with a master secret. It will be required\n\
-         at every start (via {MASTER_KEY_ENV_VAR} or interactively). Leave blank to skip:\n\
-         Master key:"
+         at every start (from the file named by {MASTER_KEY_FILE_ENV_VAR}, or interactively).\n\
+         Leave blank to skip:\nMaster key:"
     );
     std::io::stdout().flush().unwrap();
     let password = userprompt::Password::prompt(None, None).ok()?;
@@ -896,35 +1024,73 @@ pub fn resolve_optional_master_secret() -> Option<zeroize::Zeroizing<Vec<u8>>> {
     Some(zeroize::Zeroizing::new(password.as_bytes().to_vec()))
 }
 
-/// Resolve the master secret a new sealed configuration key is bound to.
+/// The master secret a new sealed configuration key is bound to, and the salt that makes
+/// that binding unique to this deployment.
+pub struct MasterBinding {
+    /// The secret supplied by the operator.
+    pub secret: zeroize::Zeroizing<Vec<u8>>,
+    /// Freshly generated salt for this configuration. The caller must store it in the file
+    /// named by [`salt_file_name`] beside the sealed key, because the loader cannot derive
+    /// the authorization value without it.
+    pub salt: [u8; tpm2::MASTER_SALT_SIZE],
+}
+
+/// Decide what a newly sealed configuration key is bound to.
 ///
-/// Sealing without one leaves the configuration key recoverable by anything that can talk to
-/// the tpm. `/dev/tpmrm0` is character group readable and on many hosts every privileged
-/// account, and any process running as a member of that group, can reach it, so hardware only
-/// binding does not separate the authority from the rest of the machine. Running that way is a
-/// legitimate choice on a single tenant host, so it remains available, but it now has to be
-/// taken deliberately rather than being what happens when nobody thought about it.
+/// `supplied` is a secret the caller has already collected, from the configuration wizard
+/// for instance; pass `None` to consult the secret file and then the operator. An `Err`
+/// carries a message for the operator and means nothing was sealed; `Ok(None)` is the
+/// hardware only binding, available solely when it has been opted in to with
+/// [`tpm2::ALLOW_NO_MASTER_ENV_VAR`].
+///
+/// Sealing without a master secret leaves the configuration key recoverable by anything that
+/// can talk to the tpm. `/dev/tpmrm0` is character group readable and on many hosts every
+/// privileged account, and any process running as a member of that group, can reach it, so
+/// hardware only binding does not separate the authority from the rest of the machine.
+/// Running that way is a legitimate choice on a single tenant host, so it remains available,
+/// but it has to be taken deliberately rather than being what happens when nobody thought
+/// about it.
 #[cfg(feature = "tpm2")]
-pub fn resolve_master_secret_for_seal() -> Option<zeroize::Zeroizing<Vec<u8>>> {
-    if let Some(master) = resolve_optional_master_secret() {
-        return Some(master);
-    }
-    if tpm2::master_secret_waived() {
-        service::log::warn!(
-            "{} is set, so the configuration key is sealed against the tpm2 hardware alone. \
-             Any account able to talk to the tpm can recover it and then read the hsm pins, \
-             the database password and the admin access password from the configuration.",
+pub fn master_binding_for_seal(
+    supplied: Option<zeroize::Zeroizing<Vec<u8>>>,
+) -> Result<Option<MasterBinding>, String> {
+    let secret = match supplied {
+        Some(secret) => Some(secret),
+        None => resolve_optional_master_secret(),
+    };
+    let Some(secret) = secret else {
+        if tpm2::master_secret_waived() {
+            service::log::warn!(
+                "{} is set, so the configuration key is sealed against the tpm2 hardware alone. \
+                 Any account able to talk to the tpm can recover it and then read the hsm pins, \
+                 the database password and the admin access password from the configuration.",
+                tpm2::ALLOW_NO_MASTER_ENV_VAR
+            );
+            return Ok(None);
+        }
+        return Err(format!(
+            "Refusing to seal the configuration key against tpm2 hardware alone.\n\
+             Supply a master secret through {} or the file it names, or enter it at the prompt, \
+             and it will be required again at every start. If this machine's tpm is only \
+             reachable by accounts you trust, set {} to say so deliberately.",
+            MASTER_KEY_FILE_ENV_VAR,
             tpm2::ALLOW_NO_MASTER_ENV_VAR
+        ));
+    };
+    if public_test_master_key(&secret) {
+        return Err(
+            "The master secret supplied is one published in this repository for tests, so it \
+             protects nothing: anyone with the sealed key file could derive the authorization \
+             value from it. Generate your own, for example:\n\n    \
+             head -c 32 /dev/urandom | base64 > /etc/rust-iot/master.key\n    \
+             chmod 0600 /etc/rust-iot/master.key"
+                .to_string(),
         );
-        return None;
     }
-    panic!(
-        "Refusing to seal the configuration key against tpm2 hardware alone.\n\
-         Supply a master secret through {MASTER_KEY_ENV_VAR}, or enter it at the prompt, and it\n\
-         will be required again at every start. If this machine's tpm is only reachable by\n\
-         accounts you trust, set {} to say so deliberately.",
-        tpm2::ALLOW_NO_MASTER_ENV_VAR
-    )
+    Ok(Some(MasterBinding {
+        secret,
+        salt: tpm2::new_master_salt(),
+    }))
 }
 
 /// Recover the configuration key sealed inside the tpm2 hardware.
@@ -944,8 +1110,12 @@ pub async fn recover_tpm_password(
         Ok(d) => d,
         Err(_) => return None,
     };
+    // The salt is read before the hardware, so that a key sealed with one is never opened
+    // with the derivation that predates it.
+    let salt_path = config_path.join(salt_file_name(name));
+    let salt = tokio::fs::read(&salt_path).await.unwrap_or_default();
 
-    let mut tpm2 = match tpm2::Tpm2::new(tpm2::tpm2_path()) {
+    let mut tpm2 = match tpm2::tpm2_path().and_then(|node| tpm2::Tpm2::new(node)) {
         Ok(t) => t,
         Err(e) => panic!(
             "{} indicates this configuration is protected by tpm2 hardware which is unusable: {e}",
@@ -958,11 +1128,30 @@ pub async fn recover_tpm_password(
 
     let auth = if protected.auth_required() {
         let master = resolve_master_secret();
-        Some(
-            tpm2::master_auth(name, &master)
-                .expect("Failed to derive the tpm2 authorization value"),
-        )
+        let auth = if salt.is_empty() {
+            // Written before the per deployment salt existed. Nothing is broken, but the
+            // derivation is the one anybody can reproduce from the name of the configuration
+            // alone, so say so rather than letting it look current.
+            service::log::warn!(
+                "{} does not exist, so the master secret is stretched the way older releases \
+                 stretched it, which is deterministic across installations. Re-seal this \
+                 configuration to bind it to a random salt.",
+                salt_path.display()
+            );
+            tpm2::master_auth_legacy(name, &master)
+        } else {
+            tpm2::master_auth(name, &salt, &master)
+        };
+        Some(auth.expect("Failed to derive the tpm2 authorization value"))
     } else {
+        if !salt.is_empty() {
+            service::log::warn!(
+                "{} exists but {} records that no authorization value is required, so the \
+                 sealed key is recoverable by any account able to talk to the tpm.",
+                salt_path.display(),
+                sealed_key_path.display()
+            );
+        }
         None
     };
 

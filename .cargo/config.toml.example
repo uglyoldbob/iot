@@ -39,14 +39,20 @@ PKG_CONFIG_PATH = { value = "target/tss-prefix/lib/pkgconfig", relative = true }
 
 # Only needed to run the tests, and only on a machine that has both the tpm2 feature
 # compiled in and a tpm present: rust-iot-construct refuses to seal a configuration key
-# against the hardware alone (main_config::resolve_master_secret_for_seal), and the tests
-# that drive it supply no secret, so they inherit this one.
+# against the hardware alone (main_config::master_binding_for_seal). The tests that drive
+# it write their own throwaway secret into a temporary directory and point
+# RUST_IOT_MASTER_KEY_FILE at it, so there is nothing to set here any more.
 #
-# WARNING this is also set for cargo run, so a real configuration built from this
-# checkout would be bound to this throwaway value. Put a genuine secret here, or export
-# RUST_IOT_MASTER_KEY (an exported variable wins over this entry), before building
-# anything that has to keep something secret.
-RUST_IOT_MASTER_KEY = "cargo test only, not a real secret"
+# The master secret used to be read from a RUST_IOT_MASTER_KEY environment variable, and
+# this file used to carry a throwaway one. That is gone on purpose: an environment variable
+# applies to every cargo run in the checkout, so a real configuration built from here was
+# silently bound to a value published in the repository. Supply a genuine secret as a file
+# that only its owner can read, and name it when the service starts:
+#
+#     head -c 32 /dev/urandom | base64 > /etc/rust-iot/master.key
+#     chmod 0600 /etc/rust-iot/master.key
+#
+# See RUST_IOT_MASTER_KEY_FILE in the readme.
 
 # The runtime search path for the tss libraries. $ORIGIN is the directory holding the
 # running executable and is left for the loader to expand. Three entries because cargo

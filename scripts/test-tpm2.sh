@@ -35,8 +35,10 @@
 #                       in the tests themselves.
 #
 # This script applies the settings to one command. To have them apply to every cargo run
-# in a checkout instead, copy .cargo/config.toml.example to .cargo/config.toml, which also
-# covers the RUST_IOT_MASTER_KEY the wider test suite needs on a machine with a tpm.
+# in a checkout instead, copy .cargo/config.toml.example to .cargo/config.toml. Neither
+# sets a tpm2 master secret: the tests that need one generate it themselves, and a real
+# deployment puts it in a file only its owner can read and names it with
+# RUST_IOT_MASTER_KEY_FILE.
 
 set -euo pipefail
 

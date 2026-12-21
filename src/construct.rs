@@ -200,12 +200,19 @@ pub async fn main() {
     // used. The second case must not end up on the plaintext fallback path, so the reason is
     // kept and re-checked where the fallback happens.
     #[cfg(feature = "tpm2")]
-    let (mut tpm2, tpm2_probe_error) = match tpm2::Tpm2::probe(tpm2::tpm2_path()) {
-        Ok(t) => (t, None),
-        Err(e) => {
-            service::log::error!("TPM2 present but unusable: {e}");
-            (None, Some(e))
-        }
+    let (mut tpm2, tpm2_probe_error) = match tpm2::tpm2_path() {
+        // A tcti that was named explicitly and then refused, because it points at another
+        // machine without the opt in or at something that is not a tpm at all, stops here.
+        // Carrying on would reach the no-tpm path and write a configuration key protected
+        // only by file permissions, which looks like a build the operator chose.
+        Err(e) => panic!("{e}"),
+        Ok(node) => match tpm2::Tpm2::probe(node) {
+            Ok(t) => (t, None),
+            Err(e) => {
+                service::log::error!("TPM2 present but unusable: {e}");
+                (None, Some(e))
+            }
+        },
     };
 
     {
@@ -417,10 +424,11 @@ library.reset_on_fork = false
                 // Without it the tpm alone is enough to recover the key, which only protects
                 // against the disk being copied and not against another account on this
                 // machine that can talk to the tpm.
-                let master = main_config::resolve_master_secret_for_seal();
-                let auth = match &master {
-                    Some(m) => Some(
-                        tpm2::master_auth(&name, m)
+                let binding =
+                    main_config::master_binding_for_seal(None).unwrap_or_else(|e| panic!("{e}"));
+                let auth = match &binding {
+                    Some(b) => Some(
+                        tpm2::master_auth(&name, &b.salt, &b.secret)
                             .expect("Failed to derive the tpm2 authorization value"),
                     ),
                     None => None,
@@ -444,6 +452,26 @@ library.reset_on_fork = false
                     options
                         .set_owner(&p, 0o400)
                         .expect("Failed to set file owner and permissions");
+                }
+                // The salt the authorization value was stretched with. It is not a secret and
+                // the loader cannot derive the value without it, so it is written beside the
+                // sealed key rather than inside it.
+                if let Some(binding) = &binding {
+                    let s = config_path.join(main_config::salt_file_name(&name));
+                    let mut f3 = utility::create_private_file(&s).await.unwrap_or_else(|e| {
+                        panic!(
+                            "{}",
+                            utility::private_file_error(&s, &e, "Salt file already exists")
+                        )
+                    });
+                    f3.write_all(&binding.salt)
+                        .await
+                        .expect("Failed to write the tpm2 authorization salt");
+                    if let Some(options) = &options {
+                        options
+                            .set_owner(&s, 0o400)
+                            .expect("Failed to set file owner and permissions");
+                    }
                 }
             } else {
                 // A tpm exists but could not be initialised. The fallback below writes the
