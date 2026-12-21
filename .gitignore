@@ -194,3 +194,6 @@ softhsm2.conf
 *.exp
 *.jca
 *.opt
+
+# Machine local cargo settings, see .cargo/config.toml.example
+.cargo/config.toml

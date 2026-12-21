@@ -33,6 +33,10 @@
 #   RUST_IOT_TPM2_TCTI  which tcti to talk to, for a simulator or a non default node. When
 #                       it is set the device checks below are skipped, exactly as they are
 #                       in the tests themselves.
+#
+# This script applies the settings to one command. To have them apply to every cargo run
+# in a checkout instead, copy .cargo/config.toml.example to .cargo/config.toml, which also
+# covers the RUST_IOT_MASTER_KEY the wider test suite needs on a machine with a tpm.
 
 set -euo pipefail
 
