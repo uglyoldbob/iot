@@ -80,9 +80,12 @@ it.
 
 - `RUST_IOT_MASTER_KEY_FILE` - the name of a file holding the master secret the sealed key is bound to. It defaults to
   `/etc/rust-iot/master.key`, which must be readable only by its owner (mode `0600`); a file any other account could
-  read is refused rather than used, because then the binding protects nothing. Required when building a configuration.
-  Without it the key is recoverable by anything that can talk to the tpm, and `/dev/tpmrm0` is readable by every
-  member of the `tss` group.
+  read is refused rather than used, because then the binding protects nothing.
+
+  The secret is what stands between the authority and the rest of the machine. Without it the sealed key is recoverable
+  by anything that can talk to the tpm, and `/dev/tpmrm0` is readable by every member of the `tss` group: the parent
+  key is a deterministic primary derived from the owner hierarchy, so it is not a secret, and the authorization value
+  derived from the master secret is the only thing a second account on the host does not already have.
 
   There is deliberately no `RUST_IOT_MASTER_KEY` environment variable. An environment variable is readable through
   `/proc/<pid>/environ` by every other process running as the same uid, is inherited by every child process the service
@@ -95,8 +98,9 @@ it.
   chown root:rust-iot /etc/rust-iot/master.key
   ```
 
-  For systemd prefer `LoadCredential=masterkey=/etc/rust-iot/master.key`, which hands the file to the service on an
-  unlinked temporary path in private memory instead of putting even the location in the unit.
+  For systemd, `LoadCredential=masterkey=/etc/rust-iot/master.key` is better still: it hands the file to the service
+  on an unlinked temporary path in private memory rather than a path on disk.
+
 - `RUST_IOT_ALLOW_TPM_ONLY_SEAL` - accept sealing against the hardware alone. Set it deliberately on a single tenant
   host; the build warns loudly when it is used and the sealed file records that no secret is required.
 - `RUST_IOT_TPM2_TCTI` - which tpm to talk to, for a simulator or a non default node. Because this selects the hardware
@@ -108,6 +112,37 @@ it.
   that will not load, or a resource exhaustion shows up as an error rather than as a configuration that looks tpm
   protected and is not.
 
+**Where the master secret comes from at start up**
+
+In order, and the first one that yields a secret wins:
+
+1. **The file** named by `RUST_IOT_MASTER_KEY_FILE`, defaulting to `/etc/rust-iot/master.key`. This is the unattended
+   route, and the only route that survives a reboot nobody is watching.
+2. **A prompt**, over whichever channel can reach a human:
+   - **The terminal** attached to the process, if it has one. Asked on `/dev/tty` with the echo off, so a service
+     started with `StandardInput=tty` and `TTYPath=/dev/console` is answered at the system console.
+   - **Linux: the systemd password queue** (`systemd-ask-password`). The question is answered at the console by
+     `systemd-ask-password-console.service`, by Plymouth during early boot, or by any operator who logs in and runs
+     `systemd-tty-ask-password-agent --query`. This is what makes a headless machine promptable: nobody needs a shell
+     on it, and nobody needs to be there at the moment it starts.
+   - **macOS: a credential dialog** on the desktop of whoever owns `/dev/console`, shown through `osascript` with
+     `with hidden answer`. A daemon running as root is not in that graphical session, so it is bridged with
+     `launchctl asuser <console uid>`.
+   - **Windows: a credential dialog** through PowerShell's `Get-Credential`, which displays the operating system's own
+     prompt. A Windows **service** runs in session 0, which has no desktop, so there is nothing to show it on: a
+     service on Windows must use the file.
+3. **Otherwise it fails**, naming both routes above. It does not quietly continue with a weaker key, and it does not
+   wait forever - an unanswered dialog or queue is given up on after two minutes.
+
+Requiring the secret with nobody to supply it is a deliberate trade: a machine that cannot reach a human and has no key
+file stays down rather than coming up with the authority unprotected. For a certificate authority this is usually the
+right answer, but remember this is the same process that answers OCSP, so an unattended reboot of a hosted CA will take
+the responder down with it until someone types the secret. Put the key file on the hosts that have to start themselves.
+
+Prompting is only offered while **building** a configuration when a terminal is attached, and never through the console
+queue or a dialog: a script driving the build gets "nobody offered a secret", which the build then refuses unless
+`RUST_IOT_ALLOW_TPM_ONLY_SEAL` was set, rather than hanging waiting for an answer that will never come.
+
 **Upgrading an existing tpm protected installation**
 
 Two on disk changes came with the work above. Both leave older installations working, and both are fixed by rebuilding
@@ -117,13 +152,37 @@ the configuration on the machine that hosts the authority.
   `<name>-password.salt`. It is not a secret, but the service cannot derive the authorization value without it, so a
   configuration produced by the wizard now ships that file next to `<name>-password.bin`. An installation with no salt
   file is still opened the way it was sealed, and says so at start up.
-- The master secret is read from a file, not from `RUST_IOT_MASTER_KEY`, so a unit or script that exported the old
-  variable needs to write its contents to `/etc/rust-iot/master.key` (mode `0600`) and set `RUST_IOT_MASTER_KEY_FILE`
-  instead, or drop the variable and be prompted.
+- The master secret is read from a file or from a prompt, never from `RUST_IOT_MASTER_KEY`, so a unit or script that
+  exported the old variable needs to write its contents to `/etc/rust-iot/master.key` (mode `0600`) and set
+  `RUST_IOT_MASTER_KEY_FILE` instead, or delete the variable and be asked at each start.
 
 ***Linux***
 
-Systemd is used for the service manager. journalctl -u rust-iot-{name} can be used to get the output of the service. systemctl (stop|start|restart) rust-iot-{name} can be used to manage the service.
+Systemd is used for the service manager. journalctl -u rust-iot-{name} can be used to get the output of the service. systemctl (stop|start|restart) can be used to manage the service.
+
+The unit this program writes for itself carries only `User=`, `WorkingDirectory=` and `ExecStart=`, so a service that
+prompts on its console rather than reading a key file needs a drop-in to give it one:
+
+```sh
+systemctl edit rust-iot-{name}
+```
+
+```ini
+[Service]
+# Ask at the system console rather than failing for want of a terminal.
+StandardInput=tty
+TTYPath=/dev/console
+TTYReset=yes
+```
+
+The unit is `Type=simple`, so systemd counts the service as started the moment it execs and will not time out a start
+that is waiting on an operator. The wait is bounded in the program instead: two minutes per attempt, then the start
+fails with both routes named in the log. Prefer the password queue on a headless host, because then the question can
+be answered by whoever is around rather than holding the start open.
+
+Without `StandardInput=tty` the question goes to the systemd password queue instead, which is answered by
+`systemctl start` from a login session running `systemd-tty-ask-password-agent --query`, or at the console if
+`systemd-ask-password-console.service` is running.
 
 ***Windows***
 
