@@ -101,9 +101,10 @@ jobs:
     name: TPM2 tests (swtpm simulator)
     runs-on: ubuntu-latest
 
-    env:
-      TPM2_TSS_PATH: ${{ github.workspace }}/target/tss-prefix
-      PKG_CONFIG_PATH: ${{ github.workspace }}/target/tss-prefix/lib/pkgconfig
+    # The tss paths are deliberately not set here. Both scripts work out the same prefix
+    # from the repository, and scripts/test-tpm2.sh additionally sets LD_LIBRARY_PATH, so
+    # that the test binary uses the build above rather than the older tpm2-tss whose
+    # soname the runner image supplies.
 
     steps:
     - name: Install system dependencies
@@ -131,5 +132,7 @@ jobs:
         # The simulator is bound to the same name used here, so both resolve it the same
         # way whatever `localhost` means on the runner.
         RUST_IOT_TPM2_TCTI: swtpm:host=localhost,port=2321
-      run: cargo test --features tpm2 --test tpm2
+      # Sets TPM2_TSS_PATH, PKG_CONFIG_PATH and LD_LIBRARY_PATH, says which tcti it found,
+      # then runs cargo test --features tpm2 --test tpm2 and passes its status along.
+      run: scripts/test-tpm2.sh
 

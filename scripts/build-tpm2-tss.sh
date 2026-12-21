@@ -19,6 +19,8 @@
 #   TPM2_TSS_PATH=<prefix> PKG_CONFIG_PATH=<prefix>/lib/pkgconfig \
 #       cargo test --features tpm2 --test tpm2
 #
+# or just let scripts/test-tpm2.sh work out all of that for you.
+#
 # The default prefix is target/tss-prefix, which is inside cargo's gitignored output
 # directory. Anything shared between projects should use a prefix outside the source
 # tree instead, for example "$HOME/.local".
@@ -113,7 +115,12 @@ echo "installed tpm2-tss $VERSION in $PREFIX"
 echo "shared libraries:"
 ls "$PREFIX"/lib/libtss2-*.so 2>/dev/null | sed 's/^/  /'
 echo
-echo "now build with:"
+echo "now run the tests with:"
+echo "  TPM2_TSS_PATH=\"$PREFIX\" scripts/test-tpm2.sh"
+echo
+echo "or build by hand (LD_LIBRARY_PATH is needed at run time as well, so that the"
+echo "libraries below are used instead of any older tpm2-tss the distribution installed):"
 echo "  export TPM2_TSS_PATH=\"$PREFIX\""
 echo "  export PKG_CONFIG_PATH=\"$PREFIX/lib/pkgconfig\${PKG_CONFIG_PATH:+:\$PKG_CONFIG_PATH}\""
+echo "  export LD_LIBRARY_PATH=\"$PREFIX/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\""
 echo "  cargo test --features tpm2 --test tpm2"

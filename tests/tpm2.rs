@@ -15,6 +15,9 @@
 //! "tpm2" feature. To exercise the hardware paths without hardware, point
 //! [`tpm2::TCTI_ENV_VAR`] at a simulator, for example
 //! `RUST_IOT_TPM2_TCTI=swtpm:host=localhost,port=2321`.
+//!
+//! `scripts/test-tpm2.sh` runs this suite, setting the tpm2-tss paths the "tpm2" feature
+//! needs at build time and at run time so that they do not have to be configured by hand.
 
 #[path = "../src/tpm2.rs"]
 mod tpm2;
@@ -88,6 +91,21 @@ struct TestMe2 {
 /// Generate some random test data
 fn random_data() -> Vec<u8> {
     let mut data: Vec<u8> = vec![0; 1024];
+    for e in data.iter_mut() {
+        *e = rand::random();
+    }
+    data
+}
+
+/// Generate random data that fits in a single tpm2 sealed object
+///
+/// The payload of a sealed object lives in the sensitive area of a keyed hash object, so
+/// it is capped by [`tpm2::MAX_SEAL_DATA_SIZE`] and by whatever the hardware implements
+/// (128 bytes on common parts). The kilobyte blobs used by the aead tests are far too
+/// large to seal, so the sealing tests use a payload of their own.
+#[cfg(feature = "tpm2")]
+fn random_seal_data() -> Vec<u8> {
+    let mut data: Vec<u8> = vec![0; 64];
     for e in data.iter_mut() {
         *e = rand::random();
     }
@@ -391,7 +409,7 @@ async fn tpm2() {
 #[tokio::test]
 #[cfg(feature = "tpm2")]
 async fn tpm2_auth_required() {
-    let data = random_data();
+    let data = random_seal_data();
     let master = utility::generate_password(32);
 
     // A sealed blob is consumed by `unseal`, so hand out a fresh copy each time.
@@ -446,7 +464,7 @@ async fn tpm2_master_auth_derivation() {
 #[tokio::test]
 #[cfg(feature = "tpm2")]
 async fn tpm2_legacy_protected_key_format() {
-    let data = random_data();
+    let data = random_seal_data();
     let mut tpm = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
     let blob = tpm.seal(&data, None).expect("Failed to seal");
     let legacy = blob.data();
@@ -465,4 +483,47 @@ async fn tpm2_legacy_protected_key_format() {
 async fn tpm2_malformed_protected_key() {
     assert!(tpm2::ProtectedKey::rebuild(&[7, 7, 7]).is_err());
     assert!(tpm2::TpmBlob::rebuild(&[7, 7, 7]).is_err());
+}
+
+/// Test that a payload too large for a tpm2 sealed object is reported as too large
+/// rather than as malformed data, and that a payload which fits survives a round trip.
+#[tokio::test]
+#[cfg(feature = "tpm2")]
+async fn tpm2_seal_data_too_large() {
+    let mut tpm = tpm2::Tpm2::new(tpm2::tpm2_path()).expect("TPM2 hardware not found");
+
+    // Over the limit the request is rejected before the tpm is asked anything, and the
+    // failure must say so rather than blaming the format of data that was never written.
+    let too_big = vec![0u8; tpm2::MAX_SEAL_DATA_SIZE + 1];
+    assert!(matches!(
+        tpm.seal(&too_big, None),
+        Err(tpm2::Error::DataTooLarge)
+    ));
+
+    let data = random_seal_data();
+    let blob = tpm.seal(&data, None).expect("Failed to seal");
+    assert_eq!(
+        tpm.unseal(blob, None).expect("Failed to unseal"),
+        data,
+        "Sealed data did not survive the round trip"
+    );
+}
+
+/// Test that the payload the authority really seals still fits in a tpm2 sealed object
+///
+/// The sealed value is a stretched password, and it is the only thing this code base puts
+/// in a sealed object. `MAX_SYM_DATA` defaults to 128 bytes in the tpm2 specification and
+/// hardware is not required to implement more (the hardware this suite was run against
+/// rejects 129 bytes), so growing the serialized form past that would only fail at
+/// service start with an opaque tpm size error. It is checked here because the check
+/// needs no tpm at all.
+#[tokio::test]
+async fn sealed_password_fits_the_tpm_seal_limit() {
+    let password = tpm2::Password::build(&random_data(), std::num::NonZeroU32::new(2048).unwrap());
+    let sealed = password.data();
+    assert!(
+        sealed.len() <= 128,
+        "A sealed password is {} bytes, which will not fit in a tpm2 sealed object",
+        sealed.len()
+    );
 }

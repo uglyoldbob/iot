@@ -170,6 +170,7 @@ nix = { version = "0.28.0", features = ["user"] }
 #
 # This requires tpm2-tss >= 4.1.3, which is newer than most distributions ship, so set
 # TPM2_TSS_PATH to a suitable install prefix (see scripts/build-tpm2-tss.sh).
+# scripts/test-tpm2.sh sets all of that up and runs the tpm2 test suite.
 tss-esapi = { version = "8.0.0-alpha.4", optional=true, features = ["serde"]}
 
 [target.'cfg(windows)'.dependencies]

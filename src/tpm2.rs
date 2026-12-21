@@ -22,6 +22,19 @@ pub const TCTI_ENV_VAR: &str = "RUST_IOT_TPM2_TCTI";
 /// human may type, so it is stretched aggressively.
 pub const MASTER_AUTH_ITERATIONS: u32 = 600_000;
 
+/// The largest payload [`Tpm2::seal`] can hand to the tpm in a single object.
+///
+/// A sealed object keeps its payload in the sensitive area of a keyed hash object. The
+/// tpm2 specification limits that area to `MAX_SYM_DATA` bytes, and the tss wrapper will
+/// not even build a request for more than this. Real hardware is allowed to implement
+/// less: the default (and the limit measured on the Infineon part this suite is run
+/// against) is 128 bytes, so data intended to be sealed should stay inside 128 bytes for
+/// portability. Anything larger must be split over several objects or, as the
+/// configuration key is, replaced by a small fixed size secret that protects a larger
+/// blob of software encrypted data.
+#[cfg(feature = "tpm2")]
+pub const MAX_SEAL_DATA_SIZE: usize = SensitiveData::MAX_SIZE;
+
 /// Errors that can occur while protecting or recovering configuration data.
 #[derive(Debug)]
 pub enum Error {
@@ -30,6 +43,9 @@ pub enum Error {
     /// The data did not decrypt, the supplied secret was wrong or the data was
     /// modified after it was written.
     AuthenticationFailed,
+    /// The data was too large to fit in a single tpm2 sealed object.
+    #[cfg(feature = "tpm2")]
+    DataTooLarge,
     /// The tpm2 hardware could not be initialised or did not accept the request.
     #[cfg(feature = "tpm2")]
     Tpm(tss_esapi::Error),
@@ -41,6 +57,10 @@ impl std::fmt::Display for Error {
             Error::MalformedData => write!(f, "protected data is not in a recognizable format"),
             Error::AuthenticationFailed => {
                 write!(f, "decryption failed, wrong secret or tampered data")
+            }
+            #[cfg(feature = "tpm2")]
+            Error::DataTooLarge => {
+                write!(f, "data is too large for a single tpm2 sealed object")
             }
             #[cfg(feature = "tpm2")]
             Error::Tpm(e) => write!(f, "tpm2 operation failed: {e}"),
@@ -602,6 +622,12 @@ impl Tpm2 {
     #[allow(dead_code)]
     /// Ecnrypt some data into a blob, optionally binding it to an authorization value.
     ///
+    /// At most [`MAX_SEAL_DATA_SIZE`] bytes can be sealed at a time. Passing more is
+    /// rejected with [`Error::DataTooLarge`] instead of being reported as malformed data.
+    ///
+    /// The tpm may in practice accept less than that limit, see
+    /// [`MAX_SEAL_DATA_SIZE`] for the details.
+    ///
     /// When `auth` is `Some`, unsealing the resulting blob requires both this tpm and
     /// the authorization value.
     pub fn seal(&mut self, data: &[u8], auth: Option<&Auth>) -> Result<TpmBlob, Error> {
@@ -637,7 +663,11 @@ impl Tpm2 {
             .with_keyed_hash_unique_identifier(tss_esapi::structures::Digest::default())
             .build()?;
 
-        let sensitive_data = SensitiveData::from_bytes(data).map_err(|_| Error::MalformedData)?;
+        if data.len() > MAX_SEAL_DATA_SIZE {
+            return Err(Error::DataTooLarge);
+        }
+
+        let sensitive_data = SensitiveData::from_bytes(data).map_err(Error::Tpm)?;
 
         let (enc_private, public) = self.context.execute_with_nullauth_session(|ctx| {
             // Create the sealed data object. The encrypted private component is now encrypted and
