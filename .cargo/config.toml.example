@@ -16,7 +16,9 @@
 # have these settings applied to every cargo run.
 #
 # The problem being solved: the "tpm2" feature needs tpm2-tss >= 4.1.3, which
-# scripts/build-tpm2-tss.sh installs into target/tss-prefix, while most distributions
+# scripts/build-tpm2-tss.sh installs into tss-prefix at the top of the checkout (git
+# ignored, and outside cargo's output directory so `cargo clean` does not take it away),
+# while most distributions
 # still ship an older 4.0.x system wide. Both the build and the finished binaries have to
 # be pointed at the newer one, and getting the second part wrong fails quietly: nothing
 # in a binary records where its libraries came from, so the libtss2-esys.so.0 soname is
@@ -30,12 +32,12 @@
 # Read by the tss-esapi-sys build script, which refuses to use an installation it cannot
 # verify is new enough. `relative` resolves against the parent of the .cargo directory,
 # so these keep working if the checkout moves or lives somewhere else.
-TPM2_TSS_PATH = { value = "target/tss-prefix", relative = true }
+TPM2_TSS_PATH = { value = "tss-prefix", relative = true }
 
 # So pkg-config reports the version above rather than the distribution one. The
 # distribution .pc files stay visible, pkg-config searches its built in directories
 # after this entry.
-PKG_CONFIG_PATH = { value = "target/tss-prefix/lib/pkgconfig", relative = true }
+PKG_CONFIG_PATH = { value = "tss-prefix/lib/pkgconfig", relative = true }
 
 # Only needed to run the tests, and only on a machine that has both the tpm2 feature
 # compiled in and a tpm present: rust-iot-construct refuses to seal a configuration key
@@ -58,9 +60,9 @@ PKG_CONFIG_PATH = { value = "target/tss-prefix/lib/pkgconfig", relative = true }
 # running executable and is left for the loader to expand. Three entries because cargo
 # puts executables in three places, and the loader ignores the ones that do not exist:
 #
-#   target/debug/                          -> $ORIGIN/../tss-prefix/lib
-#   target/debug/deps/                     -> $ORIGIN/../../tss-prefix/lib
-#   target/debug/build/rust-iot/<hash>/out -> $ORIGIN/../../../../../tss-prefix/lib
+#   target/debug/                          -> $ORIGIN/../../tss-prefix/lib
+#   target/debug/deps/                     -> $ORIGIN/../../../tss-prefix/lib
+#   target/debug/build/rust-iot/<hash>/out -> $ORIGIN/../../../../../../tss-prefix/lib
 #
 # That third one is not a typo: this project's build script repoints CARGO_TARGET_DIR, so
 # test binaries end up under build rather than under deps.
@@ -72,5 +74,5 @@ PKG_CONFIG_PATH = { value = "target/tss-prefix/lib/pkgconfig", relative = true }
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
     "-C",
-    "link-arg=-Wl,-rpath,$ORIGIN/../tss-prefix/lib:$ORIGIN/../../tss-prefix/lib:$ORIGIN/../../../../../tss-prefix/lib",
+    "link-arg=-Wl,-rpath,$ORIGIN/../../tss-prefix/lib:$ORIGIN/../../../tss-prefix/lib:$ORIGIN/../../../../../../tss-prefix/lib",
 ]

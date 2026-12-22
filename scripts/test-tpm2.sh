@@ -27,7 +27,8 @@
 #                   resolved environment, then exit without building or running anything
 #
 # Environment:
-#   TPM2_TSS_PATH       the tpm2-tss install prefix to use, default target/tss-prefix. If
+#   TPM2_TSS_PATH       the tpm2-tss install prefix to use, default tss-prefix at the top
+#                       of the checkout. If
 #                       that is not an installation, whatever pkg-config offers is used
 #                       instead, provided it is new enough.
 #   RUST_IOT_TPM2_TCTI  which tcti to talk to, for a simulator or a non default node. When
@@ -75,7 +76,7 @@ system_version="$(pkg_version)"
 
 # realpath -m so that a prefix which does not exist yet still prints as the absolute path
 # the user will recognize.
-PREFIX="$(realpath -m "${TPM2_TSS_PATH:-target/tss-prefix}")"
+PREFIX="$(realpath -m "${TPM2_TSS_PATH:-tss-prefix}")"
 
 using_prefix=false
 if [ -f "$PREFIX/VERSION" ]; then

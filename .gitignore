@@ -197,3 +197,28 @@ softhsm2.conf
 
 # Machine local cargo settings, see .cargo/config.toml.example
 .cargo/config.toml
+# Private tpm2-tss install built by scripts/build-tpm2-tss.sh
+/tss-prefix/
+
+# --- IT hygiene (audit 2026-12): local key material, credentials and build cruft ---
+# These must never be committed. The ignore rules are the guard; the files
+# themselves belong out of the repository entirely where possible.
+*.bin
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+/testing/
+/certs
+*.cgi
+nfc-desfire/nfc_key*.txt
+answers-ca.toml
+answers-pki.txt
+home.uglyoldbob.com.conf
+Cargo.lock.pre-tss
+Cargo.toml.pre-tss
+lcov.info
+/codecov.json
+/tree.txt
+/error.txt
+# Empty stub lockfile at the repo root (real ones live under js/ and are tracked)
+/package-lock.json

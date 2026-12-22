@@ -1,16 +1,19 @@
 [package]
 name = "rust-iot"
 version = "0.1.0"
+license = "MIT"
 authors = ["Thomas Epperson"]
 edition = "2021"
 
 [package.metadata.deb]
-assets = [["content/css/*", "etc/rust-iot/content/css/", "600" ],
+# Static web content is world-readable (644): the service must be able to read it
+# when it runs as a non-root account. Secrets never belong in content/.
+assets = [["content/css/*", "etc/rust-iot/content/css/", "644" ],
         ["target/release/rust-iot", "usr/bin/rust-iot", "755"],
         ["target/release/rust-iot-construct", "usr/bin/rust-iot-construct", "755"],
         ["target/release/rust-iot-construct-gui", "usr/bin/rust-iot-construct-gui", "755"],
         ["target/release/rust-iot-destroy", "usr/bin/rust-iot-destroy", "755"],
-        ["content/js/*", "etc/rust-iot/content/js/", "600"],
+        ["content/js/*", "etc/rust-iot/content/js/", "644"],
         ]
 
 [dependencies]

@@ -2285,7 +2285,10 @@ impl CaCertificateStorage {
             cert.name,
             hsm_label
         );
-        let id = ca.get_new_request_id().await.unwrap();
+        let id = ca
+            .get_new_request_id()
+            .await
+            .ok_or(CertificateSaveError::FailedToSave)?;
         let cert_der = &cert
             .contents()
             .map_err(|_| CertificateSaveError::FailedToParseCertificate)?;
@@ -3361,7 +3364,13 @@ impl PkiConfigurationEnumAnswers {
                 panic!("Invalid empty user specified");
             }
             #[cfg(target_family = "unix")]
-            let user_obj = nix::unistd::User::from_name(&u).unwrap().unwrap();
+            let user_obj = match nix::unistd::User::from_name(&u) {
+                Ok(Some(user)) => user,
+                Ok(None) => panic!(
+                    "Service user {u} does not exist; create the account before installing the service"
+                ),
+                Err(e) => panic!("Could not look up service user {u}: {e}"),
+            };
             #[cfg(target_family = "unix")]
             let user_uid = user_obj.uid;
 
@@ -4124,14 +4133,30 @@ impl PkiInstance {
 
             if let Some(settings) = database {
                 let mysql_conn_s = CaCertificateStorageBuilder::mysql_connection_string(settings);
-                let mysql_opt = mysql::Opts::from_url(mysql_conn_s.as_str()).unwrap();
+                // The url carries the database password, so parse it without logging the
+                // connection string itself, and never panic on a bad one.
+                let mysql_opt = match mysql::Opts::from_url(mysql_conn_s.as_str()) {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        service::log::error!("The mysql configuration is not a valid url: {e}");
+                        return None;
+                    }
+                };
                 let mysql_temp = mysql::Pool::new(mysql_opt);
-                match mysql_temp {
-                    Ok(ref _bla) => service::log::info!("I have a bla"),
-                    Err(ref e) => service::log::error!("Error connecting to mysql: {}", e),
+                if let Err(e) = &mysql_temp {
+                    service::log::error!("Error preparing the mysql pool: {e}");
                 }
                 mysql_pool = mysql_temp.ok();
-                let _mysql_conn_s = mysql_pool.as_mut().map(|s| s.get_conn().unwrap());
+                // Probe once, but a database that is merely down at this instant must not
+                // take the process with it; every query path retries on its own.
+                if let Some(pool) = mysql_pool.as_mut() {
+                    match pool.get_conn() {
+                        Ok(_) => service::log::info!("Connected to the mysql database"),
+                        Err(e) => {
+                            service::log::error!("Mysql is configured but not reachable: {e}")
+                        }
+                    }
+                }
             }
             mysql_pool
         }
@@ -4189,7 +4214,7 @@ impl PkiInstance {
                         name,
                         instance,
                     } => {
-                        let _ = Pki::handle_local_ca_configuration(
+                        if let Err(e) = Pki::handle_local_ca_configuration(
                             &mut pki.all_ca,
                             &name,
                             &instance,
@@ -4198,7 +4223,10 @@ impl PkiInstance {
                             &hsm,
                             None,
                         )
-                        .await;
+                        .await
+                        {
+                            service::log::error!("Extra authority {name} failed to load: {e:?}");
+                        }
                     }
                     crate::main_config::ExtendedConfiguration::ExtraPkiRemoteCaInstance {
                         name: _,
@@ -5050,10 +5078,8 @@ impl Ca {
     pub async fn get_cert_id_with_serial(
         &self,
         serial: &[u8],
-    ) -> Result<
-        MaybeError<(i64, x509_cert::Certificate), ocsp::response::RevokedInfo>,
-        DbError,
-    > {
+    ) -> Result<MaybeError<(i64, x509_cert::Certificate), ocsp::response::RevokedInfo>, DbError>
+    {
         let s_str = crate::utility::encode_hex(serial);
         service::log::info!("Looking for serial number {}", s_str);
         if matches!(self.medium, CaCertificateStorage::Nowhere) {

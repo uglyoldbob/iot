@@ -29,47 +29,14 @@ use zeroize::Zeroizing;
 
 use webserver::*;
 
-/// A test function that produces demo content
-async fn test_func2(s: WebPageContext) -> webserver::WebResponse {
-    let mut html = html::root::Html::builder();
-    html.head(|h| h).body(|b| {
-        b.ordered_list(|ol| {
-            for name in ["I", "am", "groot"] {
-                ol.list_item(|li| li.text(name));
-            }
-            ol
-        })
-    });
-    let html = html.build();
-
+/// Liveness endpoint for monitoring and load balancers.
+///
+/// Deliberately cheap and unauthenticated: it says the web layer accepts and answers.
+/// Database and hsm reachability are listed as roadmap items in readme.md.
+async fn health_check(s: WebPageContext) -> webserver::WebResponse {
     let response = hyper::Response::new("dummy");
     let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
-    webserver::WebResponse {
-        response: hyper::http::Response::from_parts(response, body),
-        cookie: s.logincookie,
-    }
-}
-
-/// Another test function that produces demo content
-async fn test_func(s: WebPageContext) -> webserver::WebResponse {
-    let mut html = html::root::Html::builder();
-    html.head(|h| h).body(|b| {
-        if !s.get.is_empty() {
-            b.ordered_list(|ol| {
-                for (a, b) in s.get.iter() {
-                    ol.list_item(|li| li.text(format!("{}: {}", a, b)));
-                }
-                ol
-            });
-        }
-        b
-    });
-    let html = html.build();
-
-    let response = hyper::Response::new("dummy");
-    let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
+    let body = http_body_util::Full::new(hyper::body::Bytes::from_static(b"ok\n"));
     webserver::WebResponse {
         response: hyper::http::Response::from_parts(response, body),
         cookie: s.logincookie,
@@ -93,28 +60,6 @@ async fn main_redirect(s: WebPageContext) -> webserver::WebResponse {
         .insert("Location", HeaderValue::from_str(&url).unwrap());
 
     let body = http_body_util::Full::new(hyper::body::Bytes::from("I am GRooT?"));
-    webserver::WebResponse {
-        response: hyper::http::Response::from_parts(response, body),
-        cookie: s.logincookie,
-    }
-}
-
-/// A test function that shows some demo content
-async fn test_func3(s: WebPageContext) -> webserver::WebResponse {
-    let mut html = html::root::Html::builder();
-    html.head(|h| h).body(|b| {
-        b.ordered_list(|ol| {
-            for name in ["I", "am", "groot"] {
-                ol.list_item(|li| li.text(name));
-            }
-            ol
-        })
-    });
-    let html = html.build();
-
-    let response = hyper::Response::new("dummy");
-    let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
     webserver::WebResponse {
         response: hyper::http::Response::from_parts(response, body),
         cookie: s.logincookie,
@@ -177,9 +122,7 @@ async fn smain() {
 
     let mut static_map = std::collections::HashMap::new();
     let mut router = webserver::WebRouter::new();
-    router.register("/asdf", test_func);
-    router.register("/groot", test_func2);
-    router.register("/groot2", test_func3);
+    router.register("/health", health_check);
     router.register("", main_redirect);
     router.register("/", main_redirect);
 

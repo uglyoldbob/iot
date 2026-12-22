@@ -620,7 +620,7 @@ async fn handle_ca_main_admin_page(
                                         let csr = x509_cert::request::CertReq::from_pem(&csr.0.cert);
                                         csr
                                     };
-                                    eprintln!("X509 cert is {:?}", x509);
+                                    service::log::debug!("X509 cert is {x509:?}");
                                     let cn_v = x509.as_ref().map(|x| {
                                         let mut v = Some("Unprocessed".to_string());
                                         for a in &x.info.subject.0 {

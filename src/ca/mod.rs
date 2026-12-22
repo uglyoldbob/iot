@@ -79,9 +79,22 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                                         id: newid,
                                         sn: newserial.clone(),
                                     };
-                                    let _ = ca.save_csr(&csrr).await;
+                                    // A serial is only shown to the requester when the request
+                                    // actually reached storage; confirming one that was not saved
+                                    // promises a lookup that will fail.
+                                    if ca.save_csr(&csrr).await.is_err() {
+                                        service::log::error!("Failed to store the submitted csr");
+                                        valid_csr = false;
+                                    }
+                                } else {
+                                    service::log::error!(
+                                        "Could not allocate a request id for the submitted csr"
+                                    );
+                                    valid_csr = false;
                                 }
-                                serial = Some(crate::utility::encode_hex(&newserial));
+                                if valid_csr {
+                                    serial = Some(crate::utility::encode_hex(&newserial));
+                                }
                             }
                             Err(e) => {
                                 service::log::error!("Submitted csr would not parse: {e}");
@@ -122,20 +135,24 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                                 pubkey: pubkey.to_string(),
                                 principals,
                                 usage: u.into(),
-                                comment: form
-                                    .get_first("comment")
-                                    .unwrap_or_default()
-                                    .to_string(),
+                                comment: form.get_first("comment").unwrap_or_default().to_string(),
                                 name: form.get_first("name").unwrap_or_default().to_string(),
                                 email: form.get_first("email").unwrap_or_default().to_string(),
                                 phone: form.get_first("phone").unwrap_or_default().to_string(),
                                 id: newid,
                                 sn: newserial.clone(),
                             };
-                            let _ = ca.save_ssh_request(&sshr).await;
+                            if ca.save_ssh_request(&sshr).await.is_ok() {
+                                valid_csr = true;
+                                serial = Some(crate::utility::encode_hex(&newserial));
+                            } else {
+                                service::log::error!("Failed to store the submitted ssh request");
+                            }
+                        } else {
+                            service::log::error!(
+                                "Could not allocate a request id for the submitted ssh request"
+                            );
                         }
-                        valid_csr = true;
-                        serial = Some(crate::utility::encode_hex(&newserial));
                     }
                     None => {
                         service::log::error!("Submitted ssh usage type is not valid");
@@ -210,6 +227,47 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
     }
 }
 
+/// Minimal plain text response for handler failures that do not have a page of their own.
+fn simple_error(
+    s: &WebPageContext,
+    status: hyper::http::StatusCode,
+    message: &'static str,
+) -> WebResponse {
+    let response = hyper::Response::new("dummy");
+    let (mut response, _dummybody) = response.into_parts();
+    response.status = status;
+    let body = http_body_util::Full::new(hyper::body::Bytes::from(message));
+    WebResponse {
+        response: hyper::http::Response::from_parts(response, body),
+        cookie: s.logincookie.clone(),
+    }
+}
+
+/// The per authority pages read the authority name from a url segment, so the segment is
+/// client supplied. A failed lookup logs and answers 404 instead of panicking on unwrap.
+fn unknown_ca(s: &WebPageContext) -> WebResponse {
+    service::log::warn!("No certificate authority matches page {:?}", s.page);
+    simple_error(
+        s,
+        hyper::http::StatusCode::NOT_FOUND,
+        "No such certificate authority.\n",
+    )
+}
+
+/// Remote authorities are not implemented yet (the roadmap item in readme.md). These arms
+/// used to be `todo!()`, which panicked the request thread; a misconfigured deployment now
+/// answers 501 and says why in the log instead.
+fn remote_not_implemented(s: &WebPageContext, name: &str) -> WebResponse {
+    service::log::error!(
+        "Certificate authority {name} is configured as remote, which is not implemented"
+    );
+    simple_error(
+        s,
+        hyper::http::StatusCode::NOT_IMPLEMENTED,
+        "Remote certificate authorities are not implemented yet.\n",
+    )
+}
+
 /// The page that allows users to submit a signing request.
 pub async fn ca_submit_request(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
@@ -218,12 +276,14 @@ pub async fn ca_submit_request(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_submit_request(ca, &s).await
-            } else {
-                todo!("Handle remote ca here")
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_submit_request(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_submit_request(ca, &s).await,
@@ -475,7 +535,8 @@ async fn handle_ca_add_applet_form(ca: &mut Ca, s: &WebPageContext) -> WebRespon
         let mut html = html::root::Html::builder();
         html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
             .body(|b| {
-                b.text("You are not allowed to create applets").line_break(|a| a)
+                b.text("You are not allowed to create applets")
+                    .line_break(|a| a)
             });
         let html = html.build();
 
@@ -641,12 +702,14 @@ pub async fn ca_add_applet_form(s: WebPageContext) -> WebResponse {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_add_applet_form(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_add_applet_form(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_add_applet_form(ca, &s).await,
@@ -732,12 +795,14 @@ pub async fn ca_view_applet(s: WebPageContext) -> WebResponse {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_view_applet(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_applet(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_view_applet(ca, &s).await,
@@ -776,12 +841,14 @@ async fn ca_test_exit(s: WebPageContext) -> WebResponse {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_test_exit(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_test_exit(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_test_exit(ca, &s).await,
@@ -821,12 +888,14 @@ async fn ca_main_page2(s: WebPageContext) -> WebResponse {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_main_page2(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_main_page2(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_main_page2(ca, &s).await,
@@ -852,6 +921,13 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
 
     let mut revoked = false;
 
+    if !allowed_to_revoke {
+        service::log::warn!(
+            "Refused a revocation request on {} (caller presented no admin certificate)",
+            ca.config.get_pki_name()
+        );
+    }
+
     if allowed_to_revoke {
         let p = &s.post;
         if let Some(form) = p.form() {
@@ -863,6 +939,13 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
                         if let Ok(reason) = reasona.parse::<u8>() {
                             let form_data = ca_common::RevokeFormData { serial, reason };
                             revoked = ca.revoke_certificate(form_data).await.is_ok();
+                            // Audit record for the revoke operation; see the roadmap item on
+                            // structured audit logging for the durable sink.
+                            service::log::info!(
+                                "Revoke reason {reason} on serial {serialhex} on {} {}",
+                                ca.config.get_pki_name(),
+                                if revoked { "succeeded" } else { "FAILED" }
+                            );
                         }
                     }
                 }
@@ -944,7 +1027,8 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
         let mut html = html::root::Html::builder();
         html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
             .body(|b| {
-                b.text("You are not allowed to reject this request").line_break(|a| a)
+                b.text("You are not allowed to reject this request")
+                    .line_break(|a| a)
             });
         let html = html.build();
 
@@ -975,6 +1059,15 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     ca.reject_ssh_request_by_serial(serial, &reject).await
                 }
             };
+            service::log::info!(
+                "Rejection of request serial {serialhex} on {} {}",
+                ca.config.get_pki_name(),
+                if csr_check.is_ok() {
+                    "recorded"
+                } else {
+                    "FAILED"
+                }
+            );
         }
     }
 
@@ -1041,12 +1134,14 @@ pub async fn ca_reject_request(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_reject_request(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_reject_request(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_reject_request(ca, &s).await,
@@ -1061,12 +1156,14 @@ pub async fn ca_revoke_certificate(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_revoke_certificate(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_revoke_certificate(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_revoke_certificate(ca, &s).await,
@@ -1100,9 +1197,8 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                                 Ok(Ok(der)) => {
                                     let csr_der =
                                         rustls_pki_types::CertificateSigningRequestDer::from(der);
-                                    match rcgen::CertificateSigningRequestParams::from_der(
-                                        &csr_der,
-                                    ) {
+                                    match rcgen::CertificateSigningRequestParams::from_der(&csr_der)
+                                    {
                                         Ok(mut csr) => {
                                             // Never hand a customer a certificate that
                                             // outranks the authority that issued it.
@@ -1115,7 +1211,11 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                                                 csr_check =
                                                     Err(CertificateSigningError::UnableToSign);
                                             } else {
-                                                service::log::info!("Ready to sign the csr");
+                                                service::log::info!(
+                                                    "Ready to sign request serial {} on {}",
+                                                    crate::utility::encode_hex(&serial),
+                                                    ca.config.get_pki_name()
+                                                );
                                                 match ca.root_ca_cert() {
                                                     Ok(ca_cert) => {
                                                         if let CertificateSigningMethod::Https(m) =
@@ -1151,11 +1251,10 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                                                                                 .is_ok()
                                                                             {
                                                                                 ca.save_user_cert(
-                                                                                        id, &der, None,
-                                                                                    )
-                                                                                    .await;
-                                                                                csr_check =
-                                                                                    Ok(der);
+                                                                                    id, &der, None,
+                                                                                )
+                                                                                .await;
+                                                                                csr_check = Ok(der);
                                                                             }
                                                                         }
                                                                     }
@@ -1178,9 +1277,9 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                                                              with: {:?}",
                                                             e
                                                         );
-                                                        csr_check =
-                                                            Err(CertificateSigningError::
-                                                                UnableToSign);
+                                                        csr_check = Err(
+                                                            CertificateSigningError::UnableToSign,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1190,8 +1289,7 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                                                 "Error decoding csr to sign: {:?}",
                                                 e
                                             );
-                                            csr_check =
-                                                Err(CertificateSigningError::UnableToSign);
+                                            csr_check = Err(CertificateSigningError::UnableToSign);
                                         }
                                     }
                                 }
@@ -1302,12 +1400,14 @@ pub async fn ca_sign_request(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_sign_request(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_sign_request(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_sign_request(ca, &s).await,
@@ -1634,12 +1734,14 @@ pub async fn ca_list_https_requests(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_list_https_requests(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_list_https_requests(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_list_https_requests(ca, &s).await,
@@ -1839,12 +1941,14 @@ async fn ca_list_ssh_requests(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_list_ssh_requests(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_list_ssh_requests(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_list_ssh_requests(ca, &s).await,
@@ -1999,12 +2103,14 @@ pub async fn ca_view_all_certs(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_view_all_certs(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_all_certs(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_view_all_certs(ca, &s).await,
@@ -2271,12 +2377,14 @@ pub async fn ca_view_user_https_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_view_user_https_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_user_https_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_view_user_https_cert(ca, &s).await,
@@ -2412,12 +2520,14 @@ async fn ca_view_user_ssh_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_view_user_ssh_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_user_ssh_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_view_user_ssh_cert(ca, &s).await,
@@ -2539,12 +2649,14 @@ pub async fn ca_get_user_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_get_user_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_get_user_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_get_user_cert(ca, &s).await,
@@ -2639,12 +2751,14 @@ pub async fn ca_get_admin(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_get_admin(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_get_admin(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_get_admin(ca, &s).await,
@@ -2729,12 +2843,14 @@ pub async fn ca_get_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_get_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_get_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_get_cert(ca, &s).await,
@@ -2985,12 +3101,14 @@ async fn ca_ocsp_responder(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_ocsp_responder(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_ocsp_responder(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_ocsp_responder(ca, &s).await,
@@ -3061,12 +3179,14 @@ pub async fn ca_api(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_api(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_api(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_api(ca, &s).await,
@@ -3172,12 +3292,16 @@ pub async fn ca_refresh_certificate_search(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_refresh_certificate_search(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => {
+                    handle_ca_refresh_certificate_search(ca, &s).await
+                }
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_refresh_certificate_search(ca, &s).await,
@@ -3379,7 +3503,7 @@ impl PkiInstance {
             service::log::info!("Listening http on port {}", http.port);
 
             if let Err(e) = crate::webserver::http_webserver(hc.clone(), http.port, tasks).await {
-                service::log::error!("https web server errored {}", e);
+                service::log::error!("http web server errored {e}");
             }
         }
 

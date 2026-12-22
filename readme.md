@@ -328,3 +328,114 @@ Helpful openssl commands see [openssl](openssl.md)
          exchange a one time nonce before releasing secrets.
       4. Bound the allocation in `smartcard_windows::smartcard_root`, which sizes a `Vec` from
          a `u32` length prefix read off a local socket.
+
+## Production readiness roadmap (it audit, 2026-12)
+
+Findings from reviewing this repository as the operator of a production certificate authority.
+Items marked done were fixed in the audit pass itself; the rest are the punch list, ordered by risk.
+
+**Done in this pass**
+
+- [x] License added: `LICENSE-MIT` plus `license = "MIT"` in `Cargo.toml`. Consider upgrading to
+      dual MIT/Apache-2.0 (patent grant) and generating third-party notices with `cargo-about`
+      before shipping anything.
+- [x] `SECURITY.md` and `.github/dependabot.yml` added.
+- [x] `hsm_ecdsa.sh` and `hsm.md` read PINs from `HSM_PIN` / `HSM_SO_PIN` in the environment
+      instead of embedding them. *The values that were committed still must be rotated, and the
+      android keystore password in `MainActivity.java` too - see next section.*
+- [x] `.gitignore` now covers the files that sat untracked-but-committable: `*.bin`, `/certs`,
+      `*.cgi`, `nfc-desfire/nfc_key*.txt`, `testing/`, `*.sqlite*`, `answers-ca.toml`,
+      `answers-pki.txt`, `home.uglyoldbob.com.conf`, coverage and scratch outputs.
+      Working-tree key stores were `chmod 600`'d.
+- [x] CI triggers on the active `android` branch (it previously fired only on `master`, which
+      is 148 commits behind, so no push ever ran it). A `quality` job gates `cargo fmt`, clippy,
+      and `cargo deny` (new `deny.toml`); clippy and advisories start `continue-on-error: true`
+      until the existing backlog is triaged.
+- [x] The `.deb` installs web content `644` instead of `600`, so a non-root service can read it.
+
+**Secrets and history**
+
+- [ ] Rotate, then history-scrub (`git filter-repo` + force push + fresh clones) every credential
+      that was ever committed: the android keystore password (`MainActivity.java:177,209`), the
+      SoftHSM pins formerly in `hsm_ecdsa.sh` / `hsm.md`, and the throwaway `RUST_IOT_MASTER_KEY`
+      documented in `.cargo/config.toml` - any configuration sealed against that old value must be
+      re-sealed and re-issued, not just edited away.
+- [ ] Move key stores out of the working tree entirely (`https.p12`, `private.ec.key`, `cafiles/`,
+      `testing/tokens/`). Re-export every PKCS#12 with at least 600 000 PBKDF2 iterations; the
+      ones in the tree were written with 2 048.
+
+**CI and releases**
+
+- [ ] Promote `android` to the default branch, merge it to `master`, then prune the stale branches
+      (`asdf`, `pkcs12`, `rustls`, `exp1`/`exp2`, `windows`, …) and re-drop `android` from the
+      workflow triggers. Enable branch protection and required status checks in the GitHub settings
+      (not verifiable from the repository).
+- [ ] Flip `continue-on-error` on clippy and `cargo deny check advisories` once green, and keep
+      Dependabot merges current.
+- [ ] Add a `windows-latest` job: nothing under `#[cfg(windows)]` is even type checked today, which
+      directly undermines the windows items in the list above.
+- [ ] Tag releases and produce actual artifacts: versioned builds, checksums, signing, and a
+      `cargo-deb` job so `[package.metadata.deb]` stops being dead configuration.
+- [ ] CI should offer a MySQL service container or `#[ignore]` the mysql-dependent tests; include
+      `--features tpm2` in the coverage run (uploaded coverage currently excludes it).
+
+**Supply chain**
+
+- [ ] Replace personal git dependencies (`cgi`, `card`, `cert-common`, `html`, `ocsp`, `runas`,
+      and `rcgen` tracking the moving branch `attributes`) with immutable tags or crates.io
+      releases - or `cargo vendor` plus `cargo vet`. None of them carry checksums; today the lock
+      file is the only thing pinning them.
+- [ ] Pin the toolchain (`channel = "nightly"` -> a dated nightly), pin CI apt packages and the
+      `wasm-pack`/`cargo-llvm-cov` versions, and add `distributionSha256Sum` to the gradle wrapper.
+- [ ] Pick one canonical Dockerfile (the tracked one builds nothing and is based on EOL
+      `ubuntu:bionic`; `Dockerfile2`/`Dockerfile3` are untracked experiments) and make it actually
+      build the binaries.
+- [ ] Legal review and re-homing for `nfc-desfire/libs/NxpNfcAndroidLib-release-protected.aar`:
+      an obfuscated closed-source binary in git history. Pin it by SHA-256 in an artifact store.
+- [ ] `build.rs` must fail when `wasm-pack` fails (the `panic!` is commented out) - today a failed
+      build packages whatever `.wasm` the previous run left behind - and use `npm ci` in `js/`.
+
+**Operations**
+
+- [ ] Test hygiene finding (2026-12-22): a killed run of `tests/ca` leaves its
+      `rust-iot --shutdown` child alive (`TheServer::drop` never runs under SIGKILL),
+      and that orphan keeps ports 3000/3001 bound. Every later suite then fails
+      misleadingly (`Address already in use` -> ~9 minute poll timeouts; `build_pki`
+      follows as a `PoisonError` collateral). Worth hardening: give the test server a
+      distinct port per test rather than the fixed 3000/3001 from the answers, and/or a
+      CI step that `pkill -f 'rust-iot --'` between jobs.
+- [ ] Audit trail: state-changing CA actions (issue, reject, revoke, admin download) must emit
+      durable structured records - timestamp, client certificate subject, peer address, action,
+      serial, result. The peer address is discarded (`WebServer::_addr`) and revocation logs
+      nothing at all. This is the single biggest compliance gap.
+- [ ] A `/health` endpoint (liveness, database reachability, TLS certificate days remaining) so
+      load balancers and monitoring have something to poll.
+- [ ] The generated systemd unit has no `Restart=`; one listener failure ends the service. Add
+      `Restart=on-failure` via a drop-in (or upstream in the `service` crate) and fix the log line
+      that reports an **http** listener failure as "https web server errored".
+- [ ] Database: add a `schema_version` table and a migration runner before any future schema
+      change ships; issuance is not wrapped in a transaction today.
+- [ ] `rust-iot-destroy` deletes the database, sealed keys and master-key-adjacent files with no
+      backup step and `let _ =` on failures. Refuse to proceed without a verified dump, and add
+      `--dry-run`.
+- [ ] Runbook sections for: backup/restore (a TPM-sealed configuration is **not** portable to
+      another host - say so next to the backup steps), upgrade procedure, master key rotation,
+      lost-TPM recovery, HSM PIN change, port/firewall list, and NTP requirements.
+- [x] The tpm2 build prefix moved from `target/tss-prefix` to `tss-prefix` at the checkout
+      root (gitignored): it lives outside cargo's output directory now, so `cargo clean`
+      no longer takes it away and kills the next `cargo test --all-features` with the
+      `tss-esapi-sys` probe error (`The tpm2-tss installation path TPM2_TSS_PATH specifies
+      an existing directory (...)`). `.cargo/config.toml(.example)`, both tpm2 scripts and
+      the ci workflow all name the same location; rebuild after loss with
+      `scripts/build-tpm2-tss.sh`. Running the hardware tests needs a tpm or a simulator:
+      `sudo apt-get install swtpm libtpms0`, start `swtpm socket --tpm2` on port 2321 as
+      the tpm2 ci job does, then `RUST_IOT_TPM2_TCTI=swtpm:host=localhost,port=2321
+      scripts/test-tpm2.sh` (or use real hardware, which passes 77/77 as of 2026-12-22).
+- [ ] Do not install the service as root by default; a typo'd service account currently dies on
+      `User::from_name(&u).unwrap().unwrap()` with no useful message.
+
+**Android**
+
+- [ ] Per-install keystore password instead of the compiled-in constant; drop `jcenter()`; replace
+      end-of-life spongycastle with maintained BouncyCastle; add a release `signingConfig` fed from
+      CI secrets; raise `targetSdk`; pin `junit:4.+`.

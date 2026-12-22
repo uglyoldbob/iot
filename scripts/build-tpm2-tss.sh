@@ -21,9 +21,10 @@
 #
 # or just let scripts/test-tpm2.sh work out all of that for you.
 #
-# The default prefix is target/tss-prefix, which is inside cargo's gitignored output
-# directory. Anything shared between projects should use a prefix outside the source
-# tree instead, for example "$HOME/.local".
+# The default prefix is tss-prefix at the top of the checkout: git ignored like the target
+# directory, but outside it, so `cargo clean` does not take the installation away and
+# break the next --all-features build. Anything shared between projects should use a
+# prefix outside the source tree instead, for example "$HOME/.local".
 #
 # Environment:
 #   TSS_VERSION  the tpm2-tss version to build (default 4.1.3)
@@ -33,7 +34,7 @@
 set -euo pipefail
 
 VERSION="${TSS_VERSION:-4.1.3}"
-PREFIX="$(realpath -m "${1:-target/tss-prefix}")"
+PREFIX="$(realpath -m "${1:-tss-prefix}")"
 JOBS="${JOBS:-$(nproc)}"
 
 for tool in autoconf automake libtoolize autoreconf pkg-config make gcc; do

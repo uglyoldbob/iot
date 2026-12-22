@@ -10,15 +10,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Cheap gates first: formatting is blocking; clippy and advisories start
+  # non-blocking so the initial backlog can be triaged without freezing the
+  # pipeline. Flip each continue-on-error to false once it goes green.
+  quality:
+    name: Format, lints & supply chain
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Format check
+      run: cargo fmt --all --check
+    - name: Install build dependencies for clippy
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pkgconf libpcsclite-dev libssl-dev
+    - name: Clippy
+      continue-on-error: true # TODO(roadmap): remove once the warning backlog is cleared
+      run: cargo clippy --all-targets -- -D warnings
+    - name: cargo-deny (bans, licenses, sources)
+      uses: EmbarkStudios/cargo-deny-action@v2
+      with:
+        command: check bans licenses sources
+    - name: cargo-deny (advisories)
+      continue-on-error: true # TODO(roadmap): make blocking after the first advisory triage
+      uses: EmbarkStudios/cargo-deny-action@v2
+      with:
+        command: check advisories
+
   build:
 
     runs-on: ubuntu-latest
 
     # The tpm2 feature probes a tpm2-tss installation (>= 4.1.3, newer than the
-    # runner image provides), so it is built into the target directory below.
+    # runner image provides), so it is built at the top of the checkout below
+    # (gitignored, and outside target/ so it cannot be cargo cleaned away).
     env:
-      TPM2_TSS_PATH: ${{ github.workspace }}/target/tss-prefix
-      PKG_CONFIG_PATH: ${{ github.workspace }}/target/tss-prefix/lib/pkgconfig
+      TPM2_TSS_PATH: ${{ github.workspace }}/tss-prefix
+      PKG_CONFIG_PATH: ${{ github.workspace }}/tss-prefix/lib/pkgconfig
 
     steps:
     - name: Install system dependencies

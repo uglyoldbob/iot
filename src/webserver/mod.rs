@@ -2,14 +2,12 @@
 
 use crate::ca::SimplifiedPkiConfigurationEnum;
 use crate::main_config::PageDelivery;
-use futures::stream::FuturesUnordered;
 use futures::{Future, FutureExt};
 use hyper::{Request, Response, StatusCode};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -413,10 +411,7 @@ async fn handle<'a>(
             header_str(&rparts.headers, "origin"),
             header_str(&rparts.headers, "host"),
         ) {
-            service::log::warn!(
-                "Refusing a cross site request to {}",
-                rparts.uri.path()
-            );
+            service::log::warn!("Refusing a cross site request to {}", rparts.uri.path());
             return Ok(refusal(
                 StatusCode::FORBIDDEN,
                 "cross site requests may not change the state of an authority",
@@ -871,9 +866,6 @@ pub async fn http_webserver(
     tasks.spawn(async move {
         service::log::info!("Rust-iot server is running");
 
-        let mut f: FuturesUnordered<Pin<Box<dyn futures::Future<Output = ()> + Send>>> =
-            FuturesUnordered::new();
-
         let (t, mut r) = tokio::sync::mpsc::channel(50);
 
         let acceptor = async {
@@ -898,20 +890,21 @@ pub async fn http_webserver(
         tokio::pin!(acceptor);
 
         loop {
-            use futures::StreamExt;
             tokio::select! {
                 _ = &mut acceptor => { break; }
                 Some((svc, io)) = r.recv() => {
-                    f.push(Box::pin(async move {
+                    // One task per connection: a panicking request handler takes that
+                    // connection down alone (tokio prints it through the panic hook)
+                    // while the listener and every other connection keep serving.
+                    tokio::spawn(async move {
                         if let Err(err) = hyper::server::conn::http1::Builder::new()
                             .serve_connection(io, svc)
                             .await
                         {
                             service::log::error!("Error serving connection: {:?}", err);
                         }
-                    }));
+                    });
                 }
-                Ok(Some(_)) = AssertUnwindSafe(f.next()).catch_unwind() => { }
                 _ = tokio::signal::ctrl_c() => break,
             }
         }
@@ -970,9 +963,6 @@ pub async fn https_webserver(
     tasks.spawn(async move {
         service::log::info!("Rust-iot https server is running");
 
-        let mut f: FuturesUnordered<Pin<Box<dyn futures::Future<Output = ()> + Send>>> =
-            FuturesUnordered::new();
-
         let (t, mut r) = tokio::sync::mpsc::channel(50);
 
         let acceptor = async {
@@ -1022,20 +1012,21 @@ pub async fn https_webserver(
         tokio::pin!(acceptor);
 
         loop {
-            use futures::StreamExt;
             tokio::select! {
                 _ = &mut acceptor => { break; }
                 Some((svc, io)) = r.recv() => {
-                    f.push(Box::pin(async move {
+                    // One task per connection: a panicking request handler takes that
+                    // connection down alone (tokio prints it through the panic hook)
+                    // while the listener and every other connection keep serving.
+                    tokio::spawn(async move {
                         if let Err(err) = hyper::server::conn::http1::Builder::new()
                             .serve_connection(io, svc)
                             .await
                         {
                             service::log::error!("Error serving connection: {:?}", err);
                         }
-                    }));
+                    });
                 }
-                Ok(Some(_)) = AssertUnwindSafe(f.next()).catch_unwind() => { }
                 _ = tokio::signal::ctrl_c() => break,
                 else => break,
             }
