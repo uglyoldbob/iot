@@ -23,7 +23,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y pkgconf libpcsclite-dev libssl-dev libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libcurl4-openssl-dev
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install wasm-pack
       run: cargo install wasm-pack --version 0.13.1
     - name: Build
