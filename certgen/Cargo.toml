@@ -64,7 +64,7 @@ branch = "attributes"
 features = ["ring", "pem", "x509-parser"]
 
 [dependencies.ssh-key]
-version = "0.6.6"
+version = "0.7.1"
 features = [ "rsa", "ed25519", "encryption" ]
 
 [dependencies.cert-common]
