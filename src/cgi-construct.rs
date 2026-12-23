@@ -79,9 +79,9 @@ fn take_secret(map: &mut HashMap<String, String>, key: &str) -> Option<zeroize::
     map.remove(key).map(zeroize::Zeroizing::new)
 }
 
-#[tokio::main]
-async fn main() {
-    cgi::handle_async(async |request: cgi::Request| -> cgi::Response {
+fn main() {
+    /// Serve the single request this configuration tool was started for.
+    async fn handle_request(request: cgi::Request) -> cgi::Response {
         let mut html = html::root::Html::builder();
 
         // Two gates ahead of anything else. This program produces the key that protects a
@@ -1262,7 +1262,9 @@ async fn main() {
                             }
                             None => match &tcti_refusal {
                                 Some(reason) => {
-                                    b.text(format!("The tpm2 hardware was refused: {reason}<br />\n"));
+                                    b.text(format!(
+                                        "The tpm2 hardware was refused: {reason}<br />\n"
+                                    ));
                                 }
                                 None => {
                                     b.text(
@@ -1297,9 +1299,7 @@ async fn main() {
                                      on a machine whose tpm no other account can use."
                                 ));
                                 f.line_break(|a| a);
-                                f.input(
-                                    |i| i.name(cgi_security::MASTER_FIELD).type_("password"),
-                                );
+                                f.input(|i| i.name(cgi_security::MASTER_FIELD).type_("password"));
                                 f.line_break(|a| a);
                             }
                             f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
@@ -1510,6 +1510,16 @@ async fn main() {
             cgi_security::html_response(200, html.to_string()),
             cookie.as_ref(),
         )
-    })
-    .await
+    }
+
+    // The published `cgi` crate only drives a synchronous request handler, so the runtime is
+    // built here and entered from the closure below. A cgi process exists to serve exactly one
+    // request, so blocking on it gives up nothing the fork's `handle_async` provided. The
+    // multi threaded runtime is the one `#[tokio::main]` used.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to start the async runtime");
+
+    cgi::handle(|request| runtime.block_on(handle_request(request)))
 }

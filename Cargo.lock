@@ -993,7 +993,8 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 [[package]]
 name = "cgi"
 version = "0.8.0"
-source = "git+https://github.com/uglyoldbob/rust-cgi.git#33f9cbac8908e9c15e6ef5c5878681a425411cf1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16040fd2e4dffe2ebea8d64c7ae11309117389970b217222501fb805b013934a"
 dependencies = [
  "http",
 ]

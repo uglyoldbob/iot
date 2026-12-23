@@ -315,9 +315,9 @@ async fn run_command(
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    cgi::handle_async(async |request: cgi::Request| -> cgi::Response {
+fn main() {
+    /// Serve the single request this cgi process was started for.
+    async fn handle_request(request: cgi::Request) -> cgi::Response {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("error")).init();
         let Ok(mut config) = std::fs::File::open("./config.bin") else {
             return cgi::html_response(500, "Invalid configuration 1");
@@ -499,6 +499,16 @@ async fn main() {
             get_map,
         )
         .await
-    })
-    .await
+    }
+
+    // The published `cgi` crate only drives a synchronous request handler, so the runtime is
+    // built here and entered from the closure below. A cgi process exists to serve exactly one
+    // request, so blocking on it gives up nothing the fork's `handle_async` provided. The
+    // single threaded runtime is the one `#[tokio::main(flavor = "current_thread")]` used.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to start the async runtime");
+
+    cgi::handle(|request| runtime.block_on(handle_request(request)))
 }
