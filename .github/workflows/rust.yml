@@ -19,7 +19,7 @@ jobs:
     name: Format, lints & supply chain
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Format check
       run: cargo fmt --all --check
     - name: Install build dependencies for clippy
@@ -88,7 +88,7 @@ jobs:
         sudo apt-get install -y pkgconf libpcsclite-dev softhsm2 libsofthsm2 help2man openjdk-8-jdk maven ant opensc pcscd pcsc-tools libpcsclite-dev libssl-dev libcurl4-openssl-dev swtpm
         sudo apt-get install libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libtpms0 libtss2-tcti-libtpms0t64
         sudo apt-get install libcurl4t64 libcurl3t64-gnutls libcurl4-openssl-dev
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         submodules: recursive
     - name: Build tpm2-tss
@@ -201,7 +201,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y pkgconf libpcsclite-dev libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libssl-dev libcurl4-openssl-dev swtpm libtpms0
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         submodules: recursive
     - name: Build tpm2-tss
@@ -234,7 +234,7 @@ jobs:
     name: Windows type check
     runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install wasm-pack
       # build.rs refuses to produce stale web content, so node and wasm-pack are
       # needed here just as they are on linux. Both ship with the runner image
