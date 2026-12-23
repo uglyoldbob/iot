@@ -172,7 +172,7 @@ jobs:
         # sealing code as well; the simulator started above backs its tests.
         cargo llvm-cov --features tpm2 --codecov --output-path codecov.json
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v5
+      uses: codecov/codecov-action@v7
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: codecov.json
