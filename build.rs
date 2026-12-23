@@ -11,25 +11,47 @@ fn main() {
     }
     #[cfg(not(coverage))]
     {
-        // Build WASM
+        // Build WASM.
+        //
+        // A wasm-pack run that fails must stop the build here. Otherwise whatever
+        // `.wasm` the previous run left in content/js is packaged up and served,
+        // which is worse than a build that visibly breaks. A machine without
+        // wasm-pack installed still gets a warning rather than a hard failure,
+        // mirroring the npm probe below.
+        //
+        // The host rustflags have to be stripped from the nested cargo that
+        // wasm-pack spawns: cargo exports them to build scripts, and an inherited
+        // `RUSTFLAGS` (for instance the tss rpath a local .cargo/config.toml sets
+        // for the *host* target) would otherwise be handed to rust-lld for the
+        // wasm32 link, which rejects them outright. The generated web content must
+        // not depend on how the host binary happens to be linked either.
         let wasm_build = std::process::Command::new("wasm-pack")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .arg("build")
             .arg("--release")
             .arg("--target")
             .arg("no-modules")
             .current_dir("./certgen")
             .output();
-        if let Ok(wasm_build) = wasm_build {
-            if !wasm_build.status.success() {
+        match wasm_build {
+            Ok(wasm_build) => {
+                if !wasm_build.status.success() {
+                    println!(
+                        "WASM build failed {}",
+                        String::from_utf8_lossy(&wasm_build.stdout)
+                    );
+                    eprintln!(
+                        "WASM build failed {}",
+                        String::from_utf8_lossy(&wasm_build.stderr)
+                    );
+                    panic!("wasm-pack build failed");
+                }
+            }
+            Err(e) => {
                 println!(
-                    "WASM build failed {}",
-                    String::from_utf8(wasm_build.stdout).unwrap()
+                    "cargo::warning=wasm-pack could not be run ({e}); the generated web content will not be refreshed"
                 );
-                eprintln!(
-                    "WASM build failed {}",
-                    String::from_utf8(wasm_build.stderr).unwrap()
-                );
-                //panic!("build failed");
             }
         }
     }
@@ -77,13 +99,15 @@ fn main() {
     println!("cargo::rerun-if-changed=js");
 
     if npm_test.is_ok() {
+        // `npm ci` installs exactly what package-lock.json pins instead of
+        // re-resolving, so a build cannot pick up an unpinned dependency change.
         let npm_output = std::process::Command::new("npm")
             .current_dir(&p)
-            .arg("install")
+            .arg("ci")
             .status()
             .expect("Failed to run npm");
         if !npm_output.success() {
-            panic!("Npm install failed");
+            panic!("Npm ci failed");
         }
 
         let nfp = p.join("node_modules");

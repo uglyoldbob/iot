@@ -5,6 +5,7 @@
 
 //! This binary is used to construct the elements necessary to operate an iot instance.
 
+mod applets;
 #[path = "ca/ca_common.rs"]
 /// The ca module, with code used to construct a ca
 mod ca;
@@ -97,27 +98,76 @@ impl service::log::Log for LocalLogging {
     }
 }
 
-/// Save the extendeed configuration object to file, encrypting it without tpm2
+/// Save an extended configuration object to file, encrypting it with the same key that
+/// protects the main configuration.
 /// # Arguments
 /// * object - The object to save, first converted to toml
-/// * config_path - The path for all of the config files
-/// * password - The password to use for the file
-/// * config_file - The path to save the encrypted file to
+/// * new_config - The path of the extended configuration file to create
+/// * config_key - The key the configuration is encrypted with
 /// * options - How the file permissions get set after the file is created
-async fn save_extended_without_tpm2<T: serde::ser::Serialize>(
+async fn save_extended_config<T: serde::ser::Serialize>(
     object: &T,
-    config_path: &std::path::PathBuf,
-    password: &String,
-    config_file: &std::path::PathBuf,
+    new_config: &std::path::PathBuf,
+    config_key: &[u8],
     options: &Option<crate::ca::OwnerOptions>,
 ) {
     let config_data = toml::to_string(object).unwrap();
-    let password_combined = password.as_bytes();
-    let edata = tpm2::encrypt(config_data.as_bytes(), password_combined);
-    let mut f = tokio::fs::File::create(config_file).await.unwrap();
+    // The file name is bound into the ciphertext, so this configuration cannot be renamed
+    // or swapped with another extended configuration.
+    let file_name = main_config::config_aad_name(new_config);
+    let edata = tpm2::encrypt(config_data.as_bytes(), config_key, &file_name);
+    let mut f = utility::create_private_file(new_config)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                utility::private_file_error(
+                    new_config,
+                    &e,
+                    "Extended configuration file already exists"
+                )
+            )
+        });
     f.write_all(&edata)
         .await
         .expect("Failed to write encrypted configuration file");
+    if let Some(options) = &options {
+        options
+            .set_owner(new_config, 0o600)
+            .expect("Failed to set file owner and permissions");
+    }
+}
+
+/// Save the plaintext configuration key to file.
+///
+/// This is only used when no tpm2 hardware protects the key, so the file is created
+/// private from the moment it exists.
+/// # Arguments
+/// * config_path - The path for all of the config files
+/// * name - The name of this configuration
+/// * key - The key to store
+/// * options - How the file permissions get set after the file is created
+async fn save_credentials(
+    config_path: &std::path::PathBuf,
+    name: &str,
+    key: &[u8],
+    options: &Option<crate::ca::OwnerOptions>,
+) {
+    let p = config_path.join(format!("{name}-credentials.bin"));
+    let mut fpw = utility::create_private_file(&p).await.unwrap_or_else(|e| {
+        panic!(
+            "{}",
+            utility::private_file_error(&p, &e, "Credentials file already exists")
+        )
+    });
+    fpw.write_all(key)
+        .await
+        .expect("Failed to write credentials");
+    if let Some(options) = &options {
+        options
+            .set_owner(&p, 0o400)
+            .expect("Failed to set file owner and permissions");
+    }
 }
 
 /// The main entry function for the construct program
@@ -146,8 +196,24 @@ pub async fn main() {
 
     tokio::fs::create_dir_all(&config_path).await.unwrap();
 
+    // Probing distinguishes a machine with no tpm from a machine whose tpm refused to be
+    // used. The second case must not end up on the plaintext fallback path, so the reason is
+    // kept and re-checked where the fallback happens.
     #[cfg(feature = "tpm2")]
-    let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
+    let (mut tpm2, tpm2_probe_error) = match tpm2::tpm2_path() {
+        // A tcti that was named explicitly and then refused, because it points at another
+        // machine without the opt in or at something that is not a tpm at all, stops here.
+        // Carrying on would reach the no-tpm path and write a configuration key protected
+        // only by file permissions, which looks like a build the operator chose.
+        Err(e) => panic!("{e}"),
+        Ok(node) => match tpm2::Tpm2::probe(node) {
+            Ok(t) => (t, None),
+            Err(e) => {
+                service::log::error!("TPM2 present but unusable: {e}");
+                (None, Some(e))
+            }
+        },
+    };
 
     {
         if hsm2::Hsm::check(None).is_err() {
@@ -159,10 +225,12 @@ pub async fn main() {
 
     #[cfg(feature = "tpm2")]
     {
-        if tpm2.is_none() {
-            service::log::error!("TPM2 NOT DETECTED!!!");
-        } else {
-            service::log::info!("TPM2 DETECTED");
+        match (&tpm2, &tpm2_probe_error) {
+            (Some(_), _) => service::log::info!("TPM2 DETECTED"),
+            (None, Some(_)) => {
+                service::log::error!("TPM2 PRESENT BUT UNUSABLE, see the message above")
+            }
+            (None, None) => service::log::error!("TPM2 NOT DETECTED!!!"),
         }
     }
 
@@ -205,7 +273,12 @@ pub async fn main() {
         if pb.exists() {
             panic!("Answers file already exists")
         }
-        let mut f = tokio::fs::File::create(pb).await.unwrap();
+        // The answers hold the HSM SO PIN, the user PIN, the database password, the
+        // service account password and the admin access password, all of which serialize
+        // as cleartext. `File::create` leaves the file at the ambient umask (0644
+        // normally), and the `set_owner` below only ran when a username was given and only
+        // after the secret was already on disk, so the file is created private up front.
+        let mut f = crate::utility::create_private_file(pb).await.unwrap();
         f.write_all(answers.as_bytes())
             .await
             .expect("Failed to write answers file");
@@ -302,7 +375,6 @@ library.reset_on_fork = false
         #[cfg(target_family = "windows")]
         {
             service_config.display = format!("Rust Iot {} Service", name);
-            service_config.user_password = answers.password.clone().map(|a| a.to_string());
         }
     }
 
@@ -327,37 +399,53 @@ library.reset_on_fork = false
         }
 
         let config_data = toml::to_string(&config).unwrap();
-        if config_file.exists() {
-            panic!(
-                "Configuration file {} already exists",
-                config_file.display()
-            );
-        }
-        let mut f: tokio::fs::File = tokio::fs::File::create(config_file).await.unwrap();
-        let password: String;
+        // The key the configuration, and any extended configuration, is encrypted with.
+        let mut config_key: Vec<u8> = Vec::new();
+        let mut econfig: Vec<u8> = Vec::new();
+
         #[cfg(feature = "tpm2")]
         {
-            let econfig = if let Some(tpm2) = &mut tpm2 {
+            if let Some(tpm2) = &mut tpm2 {
                 let password2: [u8; 32] = rand::random();
 
                 let protected_password =
                     tpm2::Password::build(&password2, std::num::NonZeroU32::new(2048).unwrap());
 
-                let password_combined = protected_password.password();
+                config_key = protected_password.password().to_vec();
 
-                let econfig: Vec<u8> = tpm2::encrypt(config_data.as_bytes(), password_combined);
+                econfig = tpm2::encrypt(
+                    config_data.as_bytes(),
+                    &config_key,
+                    &main_config::config_file_name(&name),
+                );
 
                 let epdata = protected_password.data();
-                let tpmblob: tpm2::TpmBlob = tpm2.encrypt(&epdata).unwrap();
+                // Bind the sealed configuration key to an operator supplied master secret.
+                // Without it the tpm alone is enough to recover the key, which only protects
+                // against the disk being copied and not against another account on this
+                // machine that can talk to the tpm.
+                let binding =
+                    main_config::master_binding_for_seal(None).unwrap_or_else(|e| panic!("{e}"));
+                let auth = match &binding {
+                    Some(b) => Some(
+                        tpm2::master_auth(&name, &b.salt, &b.secret)
+                            .expect("Failed to derive the tpm2 authorization value"),
+                    ),
+                    None => None,
+                };
+                let blob = tpm2
+                    .seal(&epdata, auth.as_ref())
+                    .unwrap_or_else(|e| panic!("Failed to seal the configuration key: {e}"));
+                let protected_key = tpm2::ProtectedKey::new(blob, auth.is_some());
 
                 let p = config_path.join(format!("{}-password.bin", name));
-                if p.exists() {
-                    panic!("Password file already exists");
-                }
-                let mut f2 = tokio::fs::File::create(&p)
-                    .await
-                    .expect("Failed to create password file");
-                f2.write_all(&tpmblob.data())
+                let mut f2 = utility::create_private_file(&p).await.unwrap_or_else(|e| {
+                    panic!(
+                        "{}",
+                        utility::private_file_error(&p, &e, "Password file already exists")
+                    )
+                });
+                f2.write_all(&protected_key.data())
                     .await
                     .expect("Failed to write protected password");
                 if let Some(options) = &options {
@@ -365,8 +453,41 @@ library.reset_on_fork = false
                         .set_owner(&p, 0o400)
                         .expect("Failed to set file owner and permissions");
                 }
-                econfig
+                // The salt the authorization value was stretched with. It is not a secret and
+                // the loader cannot derive the value without it, so it is written beside the
+                // sealed key rather than inside it.
+                if let Some(binding) = &binding {
+                    let s = config_path.join(main_config::salt_file_name(&name));
+                    let mut f3 = utility::create_private_file(&s).await.unwrap_or_else(|e| {
+                        panic!(
+                            "{}",
+                            utility::private_file_error(&s, &e, "Salt file already exists")
+                        )
+                    });
+                    f3.write_all(&binding.salt)
+                        .await
+                        .expect("Failed to write the tpm2 authorization salt");
+                    if let Some(options) = &options {
+                        options
+                            .set_owner(&s, 0o400)
+                            .expect("Failed to set file owner and permissions");
+                    }
+                }
             } else {
+                // A tpm exists but could not be initialised. The fallback below writes the
+                // configuration encryption key to disk in the clear, so reaching it because
+                // of a hardware or driver fault would produce a configuration that looks like
+                // a normal tpm protected build and is not one. Only the genuine absence of a
+                // tpm may proceed to that path, and only with `tpm2_required` clear.
+                if let Some(e) = &tpm2_probe_error {
+                    panic!(
+                        "A tpm2 device was found but could not be initialised: {e}\n\
+                         Refusing to write a configuration key that would be protected only by\n\
+                         file permissions. Repair the device, or point {} at the right tcti,\n\
+                         or run this tool on the machine that is to host the authority.",
+                        tpm2::TCTI_ENV_VAR
+                    );
+                }
                 service::log::error!("TPM2 NOT DETECTED!!!");
                 if config.tpm2_required() {
                     panic!(
@@ -374,48 +495,43 @@ library.reset_on_fork = false
                     );
                 }
                 let (pw, config_encrypted) =
-                    main_config::do_encryption_without_tpm2(config_data, &name).await;
-                let p = config_path.join(format!("{}-credentials.bin", name));
-                if p.exists() {
-                    panic!("Credentials file already exists");
-                }
-                let mut fpw = tokio::fs::File::create(&p).await.unwrap();
-                fpw.write_all(pw.as_bytes())
-                    .await
-                    .expect("Failed to write credentials");
-                if let Some(options) = &options {
-                    options
-                        .set_owner(&p, 0o400)
-                        .expect("Failed to set file owner and permissions");
-                }
-                config_encrypted
-            };
-
-            f.write_all(&econfig)
-                .await
-                .expect("Failed to write encrypted configuration file");
+                    main_config::do_encryption_without_tpm2(config_data.clone(), &name).await;
+                config_key = pw.into_bytes();
+                save_credentials(&config_path, &name, &config_key, &options).await;
+                econfig = config_encrypted;
+            }
         }
         #[cfg(not(feature = "tpm2"))]
         {
             let (pw, config_encrypted) =
-                main_config::do_encryption_without_tpm2(config_data, &name).await;
-            password = pw.clone();
-            let p = config_path.join(format!("{}-credentials.bin", name));
-            if p.exists() {
-                panic!("Credentials file already exists");
-            }
-            let mut fpw = tokio::fs::File::create(&p).await.unwrap();
-            fpw.write_all(pw.as_bytes())
-                .await
-                .expect("Failed to write credentials");
-            if let Some(options) = &options {
-                options
-                    .set_owner(&p, 0o400)
-                    .expect("Failed to set file owner and permissions");
-            }
-            f.write_all(&config_encrypted)
-                .await
-                .expect("Failed to write encrypted configuration file");
+                main_config::do_encryption_without_tpm2(config_data.clone(), &name).await;
+            config_key = pw.into_bytes();
+            save_credentials(&config_path, &name, &config_key, &options).await;
+            econfig = config_encrypted;
+        }
+
+        let mut f = utility::create_private_file(&config_file)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}",
+                    utility::private_file_error(
+                        &config_file,
+                        &e,
+                        &format!(
+                            "Configuration file {} already exists",
+                            config_file.display()
+                        )
+                    )
+                )
+            });
+        f.write_all(&econfig)
+            .await
+            .expect("Failed to write encrypted configuration file");
+        if let Some(options) = &options {
+            options
+                .set_owner(&config_file, 0o400)
+                .expect("Failed to set file owner and permissions");
         }
 
         if let Some(config) = answers.make_extended_config() {
@@ -434,53 +550,75 @@ library.reset_on_fork = false
                 "Creating extended configuration at {:?}",
                 new_config.display()
             );
-            todo!();
-
-            #[cfg(feature = "tpm2")]
-            {
-                use tokio::io::AsyncReadExt;
-                let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-
-                if let Some(tpm2) = &mut tpm2 {
-                    let mut tpm_data = Vec::new();
-                    let mut f =
-                        tokio::fs::File::open(config_path.join(format!("{}-password.bin", name)))
-                            .await
-                            .unwrap();
-                    f.read_to_end(&mut tpm_data).await.unwrap();
-
-                    let tpm_data = tpm2::TpmBlob::rebuild(&tpm_data);
-
-                    let epdata = tpm2.decrypt(tpm_data).unwrap();
-                    let protected_password = tpm2::Password::rebuild(&epdata);
-                    let econfig = tpm2::encrypt(
-                        toml::to_string(&config).unwrap().as_bytes(),
-                        protected_password.password(),
-                    );
-                    let mut f2 = tokio::fs::File::open(new_config).await.unwrap();
-                    f2.write_all(&econfig)
-                        .await
-                        .expect("Failed to write encrypted extended configuration file");
-                }
-            }
-            #[cfg(not(feature = "tpm2"))]
-            {
-                save_extended_without_tpm2(
-                    &config,
-                    &config_path,
-                    &password,
-                    &config_file,
-                    &options,
-                )
-                .await;
-            }
+            save_extended_config(&config, &new_config, &config_key, &options).await;
         }
     }
 
     if !args.test {
         if let Some(service_config) = service_config {
             service.create_async(service_config).await.unwrap();
+            #[cfg(target_os = "linux")]
+            install_restart_dropin(&name);
             let _ = service.start();
+        } else {
+            // The unit is only built when a service account was named. Silence
+            // here used to mean the operator was handed no service at all and
+            // fell back to running the authority by hand - as root, which is
+            // exactly what a dedicated account is meant to avoid.
+            service::log::error!(
+                "No service was installed for {name}: installing one requires a dedicated, \
+                 unprivileged service account, and none was configured. Create that account, \
+                 name it in the configuration, and run the construction again; do not fall \
+                 back to running the authority as root."
+            );
         }
+    }
+}
+
+/// Give a newly installed unit its `Restart=` policy through a systemd drop-in.
+///
+/// The unit that the `service` crate writes carries no restart directive (its
+/// `ServiceConfig` exposes no way to set one on linux), so a process that dies
+/// stays dead. This program exits non-zero when a listener task ends, and
+/// `Restart=on-failure` acts on that. A drop-in is used rather than editing the
+/// generated unit so re-running construct and an operator's own `systemctl
+/// edit` never fight over the main file; `rust-iot-destroy` removes it again.
+#[cfg(target_os = "linux")]
+fn install_restart_dropin(name: &str) {
+    // The same probe the prompting code uses: no systemd, nothing to drop into.
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    let dir = std::path::PathBuf::from(format!("/etc/systemd/system/rust-iot-{name}.service.d"));
+    let file = dir.join("restart.conf");
+    match std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&file, "[Service]\nRestart=on-failure\nRestartSec=5s\n"))
+    {
+        Ok(()) => {
+            // `Service::reload` is private in the service crate, so the reload
+            // that picks the drop-in up happens by hand. The service is started
+            // by the caller immediately after this, and a failed reload only
+            // means the policy waits for the next reload, so this warns rather
+            // than aborts an otherwise complete installation.
+            match std::process::Command::new("systemctl")
+                .arg("daemon-reload")
+                .status()
+            {
+                Ok(s) if s.success() => {}
+                Ok(s) => service::log::warn!(
+                    "systemctl daemon-reload after installing {} exited {s}; run it by hand \
+                     or the restart policy will not apply until something else reloads",
+                    file.display()
+                ),
+                Err(e) => service::log::warn!(
+                    "could not run systemctl daemon-reload for {}: {e}",
+                    file.display()
+                ),
+            }
+        }
+        Err(e) => service::log::warn!(
+            "Failed to install the restart drop-in at {}: {e}",
+            file.display()
+        ),
     }
 }

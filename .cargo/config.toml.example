@@ -1,0 +1,78 @@
+# Example cargo configuration for this repository.
+#
+# Copy it and edit nothing:
+#
+#     cp .cargo/config.toml.example .cargo/config.toml
+#
+# The real file is git ignored because it holds machine local settings, the same way
+# android/local.properties is. What it buys you is that the tpm2 feature works from a
+# plain cargo invocation, with nothing to export first:
+#
+#     cargo test --all-features          # includes the tpm2 hardware tests
+#
+# Leaving it out does not break anything, it just means saying the same things by hand.
+# scripts/test-tpm2.sh sets them for one command instead of for every command, which is
+# what ci does, and it is the option to prefer on a machine where you would rather not
+# have these settings applied to every cargo run.
+#
+# The problem being solved: the "tpm2" feature needs tpm2-tss >= 4.1.3, which
+# scripts/build-tpm2-tss.sh installs into tss-prefix at the top of the checkout (git
+# ignored, and outside cargo's output directory so `cargo clean` does not take it away),
+# while most distributions
+# still ship an older 4.0.x system wide. Both the build and the finished binaries have to
+# be pointed at the newer one, and getting the second part wrong fails quietly: nothing
+# in a binary records where its libraries came from, so the libtss2-esys.so.0 soname is
+# happily satisfied by the older distribution library and the binary runs against a
+# version it was not built for.
+#
+# These entries are for linux. Windows builds the tss libraries through the "bundled"
+# feature instead, and the [target] section below only matches linux triples.
+
+[env]
+# Read by the tss-esapi-sys build script, which refuses to use an installation it cannot
+# verify is new enough. `relative` resolves against the parent of the .cargo directory,
+# so these keep working if the checkout moves or lives somewhere else.
+TPM2_TSS_PATH = { value = "tss-prefix", relative = true }
+
+# So pkg-config reports the version above rather than the distribution one. The
+# distribution .pc files stay visible, pkg-config searches its built in directories
+# after this entry.
+PKG_CONFIG_PATH = { value = "tss-prefix/lib/pkgconfig", relative = true }
+
+# Only needed to run the tests, and only on a machine that has both the tpm2 feature
+# compiled in and a tpm present: rust-iot-construct refuses to seal a configuration key
+# against the hardware alone (main_config::master_binding_for_seal). The tests that drive
+# it write their own throwaway secret into a temporary directory and point
+# RUST_IOT_MASTER_KEY_FILE at it, so there is nothing to set here any more.
+#
+# The master secret used to be read from a RUST_IOT_MASTER_KEY environment variable, and
+# this file used to carry a throwaway one. That is gone on purpose: an environment variable
+# applies to every cargo run in the checkout, so a real configuration built from here was
+# silently bound to a value published in the repository. Supply a genuine secret as a file
+# that only its owner can read, and name it when the service starts:
+#
+#     head -c 32 /dev/urandom | base64 > /etc/rust-iot/master.key
+#     chmod 0600 /etc/rust-iot/master.key
+#
+# See RUST_IOT_MASTER_KEY_FILE in the readme.
+
+# The runtime search path for the tss libraries. $ORIGIN is the directory holding the
+# running executable and is left for the loader to expand. Three entries because cargo
+# puts executables in three places, and the loader ignores the ones that do not exist:
+#
+#   target/debug/                          -> $ORIGIN/../../tss-prefix/lib
+#   target/debug/deps/                     -> $ORIGIN/../../../tss-prefix/lib
+#   target/debug/build/rust-iot/<hash>/out -> $ORIGIN/../../../../../../tss-prefix/lib
+#
+# That third one is not a typo: this project's build script repoints CARGO_TARGET_DIR, so
+# test binaries end up under build rather than under deps.
+#
+# Note that a RUSTFLAGS environment variable replaces this entirely rather than adding to
+# it, so coverage or sanitizer runs that set RUSTFLAGS lose the rpath. Either include the
+# link-arg in that RUSTFLAGS, or use scripts/test-tpm2.sh, which reaches the same
+# libraries through LD_LIBRARY_PATH instead.
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "-C",
+    "link-arg=-Wl,-rpath,$ORIGIN/../../tss-prefix/lib:$ORIGIN/../../../tss-prefix/lib:$ORIGIN/../../../../../../tss-prefix/lib",
+]

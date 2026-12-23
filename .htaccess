@@ -1,0 +1,22 @@
+# Only the configuration tool is allowed to execute. Applying +ExecCGI to the whole directory
+# means anything else that ends up here, including a file somebody else placed here, runs as
+# a program.
+<Files "rust-iot-construct.cgi">
+    Options +ExecCGI
+</Files>
+Require all granted
+
+# Protect the config file
+<Files config.ini>
+Order Allow,Deny
+Allow from localhost
+Deny from all
+</Files>
+
+#ssl client configuration
+#php must verify certificate chain
+#user web browser gets no say in who we trust
+SSLVerifyClient optional_no_ca
+SSLVerifyDepth 1
+SSLOptions +StdEnvVars +ExportCertData
+

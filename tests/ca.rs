@@ -1,5 +1,8 @@
 #![warn(missing_docs)]
 #![allow(unused)]
+// Every authority these tests builds is stored in a sqlite file, so the suite only applies
+// to a build that compiles that backend in.
+#![cfg(feature = "sqlite")]
 
 //! Comprehensive Certificate Authority (CA) and SSH key generation testing suite
 //!
@@ -9,7 +12,7 @@
 //! - CA (Certificate Authority) setup and certificate signing workflows
 //! - PKI (Public Key Infrastructure) hierarchical certificate management
 //! - HTTPS certificate generation and validation
-//! - Cryptographic signature testing (RSA-SHA256, ECDSA-SHA256)
+//! - Cryptographic signature testing (RSA-SHA256, ECDSA-SHA384)
 //! - Certificate Signing Request (CSR) processing and validation
 //! - Web interface endpoint testing for certificate management
 //! - Configuration file handling and persistence
@@ -19,6 +22,9 @@
 
 #[path = "../src/hsm2.rs"]
 mod hsm2;
+
+#[path = "../src/applets/mod.rs"]
+mod applets;
 
 #[path = "../src/ca/ca_common.rs"]
 mod ca;
@@ -139,7 +145,7 @@ fn from_certificate_type_answers() {
     }
 }
 
-/// Test HTTPS certificate signing methods (RSA-SHA256 and ECDSA-SHA256)
+/// Test HTTPS certificate signing methods (RSA-SHA256 and ECDSA-SHA384)
 #[test]
 fn https_signing() {
     let ai = x509_cert::spki::AlgorithmIdentifier::<()> {
@@ -157,17 +163,161 @@ fn https_signing() {
     assert_eq!(h, cert_common::HttpsSigningMethod::RsaSha256);
 
     let ai = x509_cert::spki::AlgorithmIdentifier::<()> {
-        oid: x509_cert::spki::ObjectIdentifier::new("1.2.840.10045.4.3.2").unwrap(),
+        oid: x509_cert::spki::ObjectIdentifier::new("1.2.840.10045.4.3.3").unwrap(),
         parameters: None,
     };
     let h: cert_common::HttpsSigningMethod = ai.try_into().unwrap();
-    assert_eq!(h, cert_common::HttpsSigningMethod::EcdsaSha256);
+    assert_eq!(h, cert_common::HttpsSigningMethod::EcdsaSha384);
 
     let y: Result<cert_common::HttpsSigningMethod, ()> = cert_common::oid::OID_AES_256_CBC
         .clone()
         .to_yasna()
         .try_into();
     assert!(y.is_err());
+}
+
+/// Build an ssh certificate authority root certificate for testing
+fn build_ssh_root(
+    method: cert_common::SshSigningMethod,
+) -> (ca::SshCertificate, ssh_key::PrivateKey) {
+    let key = method.generate_keypair(4096).expect("keygen failed");
+    let valid_after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
+        &mut rand::thread_rng(),
+        key.public_key(),
+        valid_after,
+        valid_after + 3600,
+    )
+    .unwrap();
+    builder.serial(0).unwrap();
+    builder.key_id("root").unwrap();
+    builder
+        .cert_type(ssh_key::certificate::CertType::Host)
+        .unwrap();
+    builder.valid_principal("ca").unwrap();
+    builder.comment("test ca").unwrap();
+    let cert = builder.sign(&key).unwrap();
+    (
+        ca::SshCertificate::new(method, Some(key.key_data().to_owned()), cert),
+        key,
+    )
+}
+
+/// Build an ssh signing request for testing
+fn build_ssh_request(pubkey: &str, principals: Vec<String>, sn: Vec<u8>) -> ca::SshRequest {
+    ca::SshRequest {
+        pubkey: pubkey.to_string(),
+        usage: ssh_key::certificate::CertType::User.into(),
+        principals,
+        comment: "alice laptop".to_string(),
+        name: "Alice".to_string(),
+        email: "alice@example.com".to_string(),
+        phone: "555-0100".to_string(),
+        id: 7,
+        sn,
+    }
+}
+
+/// Validate that an ssh certificate authority can sign a user request
+///
+/// This covers the part of the ssh signing flow that was previously unimplemented:
+/// the ca must produce an openssh certificate signed by its own key, carrying the
+/// requested principals, usage and serial, and the stored form must be parseable
+/// back into a certificate.
+#[test]
+fn ssh_sign_request() {
+    let (root, ca_key) = build_ssh_root(cert_common::SshSigningMethod::Ed25519);
+    let user = cert_common::SshSigningMethod::Ed25519
+        .generate_keypair(4096)
+        .unwrap();
+    let sn: Vec<u8> = (1..=20).collect();
+    let request = build_ssh_request(
+        &user.public_key().to_openssh().unwrap(),
+        vec!["alice".to_string()],
+        sn.clone(),
+    );
+
+    let signed = root
+        .sign_ssh_request(&request, &sn, time::Duration::days(30))
+        .expect("signing failed");
+    // Ssh certificates are stored in openssh format rather than der
+    let contents = signed.contents().expect("unable to store certificate");
+    let openssh = String::from_utf8(contents).expect("certificate is not text");
+    let cert = ssh_key::Certificate::from_openssh(&openssh)
+        .expect("the stored certificate is not a valid openssh certificate");
+
+    cert.verify_signature()
+        .expect("the signature does not match the ca key");
+    assert_eq!(cert.cert_type(), ssh_key::certificate::CertType::User);
+    assert_eq!(cert.valid_principals(), vec!["alice".to_string()]);
+    assert_eq!(cert.key_id(), "alice laptop");
+    assert_eq!(cert.comment(), "Alice");
+    assert_eq!(
+        cert.serial(),
+        u64::from_be_bytes(sn[..8].try_into().unwrap())
+    );
+
+    let fingerprint = cert.signature_key().fingerprint(ssh_key::HashAlg::Sha256);
+    assert_eq!(
+        fingerprint,
+        ca_key.public_key().fingerprint(ssh_key::HashAlg::Sha256)
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    cert.validate_at(now, [&fingerprint])
+        .expect("the certificate is not valid for the ca key right now");
+}
+
+/// Validate the edge cases of ssh certificate signing
+///
+/// An empty principal list has to be handled explicitly, otherwise ssh-key refuses to
+/// sign in order to avoid producing a golden ticket certificate.
+#[test]
+fn ssh_sign_request_edge_cases() {
+    let (root, _ca_key) = build_ssh_root(cert_common::SshSigningMethod::Ed25519);
+    let user = cert_common::SshSigningMethod::Ed25519
+        .generate_keypair(4096)
+        .unwrap();
+    let sn: Vec<u8> = (1..=20).collect();
+
+    // No principals requested results in a certificate that is valid for all principals
+    let request = build_ssh_request(
+        &user.public_key().to_openssh().unwrap(),
+        Vec::new(),
+        sn.clone(),
+    );
+    let signed = root
+        .sign_ssh_request(&request, &sn, time::Duration::days(30))
+        .expect("signing failed");
+    let openssh = String::from_utf8(signed.contents().unwrap()).unwrap();
+    let cert = ssh_key::Certificate::from_openssh(&openssh).unwrap();
+    cert.verify_signature().unwrap();
+    assert!(cert.valid_principals().is_empty());
+
+    // A public key that cannot be parsed must be reported instead of panicking
+    let request = build_ssh_request(
+        "not an openssh public key",
+        vec!["alice".to_string()],
+        sn.clone(),
+    );
+    assert!(root
+        .sign_ssh_request(&request, &sn, time::Duration::days(30))
+        .is_err());
+
+    // A short serial must still produce a valid certificate
+    let request = build_ssh_request(
+        &user.public_key().to_openssh().unwrap(),
+        vec!["alice".to_string()],
+        vec![1, 2],
+    );
+    assert!(root
+        .sign_ssh_request(&request, &[1, 2], time::Duration::days(30))
+        .is_ok());
 }
 
 /// Comprehensive SSH key generation test with real SSH server authentication
@@ -762,7 +912,7 @@ async fn run_web_checks(
         .build()
         .unwrap()
         .get(format!(
-            "http://127.0.0.1:3000/{}ca/get_ca.rs?type=der",
+            "http://localhost:3000/{}ca/get_ca.rs?type=der",
             name
         ))
         .send()
@@ -777,7 +927,7 @@ async fn run_web_checks(
         .add_root_certificate(cert.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/get_admin.rs", name))
+        .get(format!("https://localhost:3001/{}ca/get_admin.rs", name))
         .send()
         .await
         .expect("Failed to post")
@@ -791,7 +941,7 @@ async fn run_web_checks(
         .add_root_certificate(cert.clone())
         .build()
         .unwrap()
-        .post(format!("https://127.0.0.1:3001/{}ca/get_admin.rs", name))
+        .post(format!("https://localhost:3001/{}ca/get_admin.rs", name))
         .form(&params)
         .send()
         .await
@@ -807,7 +957,7 @@ async fn run_web_checks(
             .identity(id.clone())
             .build()
             .unwrap()
-            .get(format!("{}://127.0.0.1:{}", prot, port))
+            .get(format!("{}://localhost:{}", prot, port))
             .send()
             .await
             .expect("Failed to query")
@@ -822,13 +972,39 @@ async fn run_web_checks(
             .identity(id.clone())
             .build()
             .unwrap()
-            .get(format!("{}://127.0.0.1:{}/{}ca", prot, port, name))
+            .get(format!("{}://localhost:{}/{}ca", prot, port, name))
             .send()
             .await
             .expect("Failed to query")
             .text()
             .await
             .expect("No content");
+        assert_eq!(false, predicate::str::contains("missing").eval(&t));
+    }
+
+    // The privacy statement is generated, and reports the missing operator details while
+    // none are configured
+    for (prot, port) in [("http", 3000), ("https", 3001)] {
+        let t = reqwest::Client::builder()
+            .add_root_certificate(cert.clone())
+            .identity(id.clone())
+            .build()
+            .unwrap()
+            .get(format!(
+                "{}://localhost:{}/{}ca/privacy.rs",
+                prot, port, name
+            ))
+            .send()
+            .await
+            .expect("Failed to query")
+            .text()
+            .await
+            .expect("No content");
+        assert!(predicate::str::contains("Privacy Statement").eval(&t));
+        assert!(
+            predicate::str::contains("Information this certificate authority collects").eval(&t)
+        );
+        assert!(predicate::str::contains("Operator specific information").eval(&t));
         assert_eq!(false, predicate::str::contains("missing").eval(&t));
     }
 
@@ -839,7 +1015,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs?type=der",
+                "{}://localhost:{}/{}ca/get_ca.rs?type=der",
                 prot, port, name
             ))
             .send()
@@ -859,7 +1035,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs",
+                "{}://localhost:{}/{}ca/get_ca.rs",
                 prot, port, name
             ))
             .send()
@@ -879,7 +1055,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs?type=pem",
+                "{}://localhost:{}/{}ca/get_ca.rs?type=pem",
                 prot, port, name
             ))
             .send()
@@ -899,7 +1075,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/get_ca.rs?type=bla",
+                "{}://localhost:{}/{}ca/get_ca.rs?type=bla",
                 prot, port, name
             ))
             .send()
@@ -918,7 +1094,7 @@ async fn run_web_checks(
             .build()
             .unwrap()
             .get(format!(
-                "{}://127.0.0.1:{}/{}ca/request.rs",
+                "{}://localhost:{}/{}ca/request.rs",
                 prot, port, name
             ))
             .send()
@@ -946,7 +1122,7 @@ async fn run_web_checks(
         .build()
         .unwrap()
         .post(format!(
-            "https://127.0.0.1:3001/{}ca/submit_request.rs",
+            "https://localhost:3001/{}ca/submit_request.rs",
             name
         ))
         .form(&params)
@@ -978,7 +1154,7 @@ async fn run_web_checks(
         .add_root_certificate(cert.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/view_cert.rs", name))
+        .get(format!("https://localhost:3001/{}ca/view_cert.rs", name))
         .query(&params)
         .send()
         .await
@@ -998,7 +1174,7 @@ async fn run_web_checks(
         .build()
         .unwrap()
         .get(format!(
-            "https://127.0.0.1:3001/{}ca/view_all_certs.rs",
+            "https://localhost:3001/{}ca/view_all_certs.rs",
             name
         ))
         .send()
@@ -1020,7 +1196,7 @@ async fn run_web_checks(
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/list.rs", name))
+        .get(format!("https://localhost:3001/{}ca/list.rs", name))
         .query(&params)
         .send()
         .await
@@ -1029,14 +1205,14 @@ async fn run_web_checks(
         .await
         .expect("No content");
     println!("Individual cert is {}", t);
-    assert_eq!(true, predicate::str::contains("Sign this request").eval(&t));
+    assert_eq!(true, predicate::str::contains("Sign This Request").eval(&t));
 
     let t = reqwest::Client::builder()
         .add_root_certificate(cert.clone())
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/request_sign.rs", name))
+        .get(format!("https://localhost:3001/{}ca/request_sign.rs", name))
         .query(&params)
         .send()
         .await
@@ -1055,7 +1231,7 @@ async fn run_web_checks(
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/get_cert.rs", name))
+        .get(format!("https://localhost:3001/{}ca/get_cert.rs", name))
         .query(&params)
         .send()
         .await
@@ -1087,7 +1263,7 @@ async fn run_web_checks(
         .identity(id.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca/get_cert.rs", name))
+        .get(format!("https://localhost:3001/{}ca/get_cert.rs", name))
         .query(&params)
         .send()
         .await
@@ -1104,7 +1280,7 @@ async fn run_web_checks(
         .identity(user_ident.clone())
         .build()
         .unwrap()
-        .get(format!("https://127.0.0.1:3001/{}ca", name))
+        .get(format!("https://localhost:3001/{}ca", name))
         .send()
         .await
         .expect("Failed to query")
@@ -1113,19 +1289,43 @@ async fn run_web_checks(
         .expect("No content");
     println!("User login to main page is {}", t);
 
-    let mut ocsp_request = openssl::ocsp::OcspRequest::new().unwrap();
+    //The android app registers against the deep link shown on the page, so that link
+    //must point at a route that is actually served for this ca
+    let deep_link = t
+        .split("intent://")
+        .nth(1)
+        .and_then(|l| l.split("#Intent").next())
+        .expect("No android deep link on the main page")
+        .to_string();
+    let status = reqwest::Client::builder()
+        .add_root_certificate(cert.clone())
+        .identity(user_ident.clone())
+        .build()
+        .unwrap()
+        .get(format!("https://{}", deep_link))
+        .send()
+        .await
+        .expect("Failed to query")
+        .status();
+    assert!(
+        status.is_success(),
+        "The android deep link {deep_link} returned {status}"
+    );
+
     let subject = {
         use der::Encode;
         openssl::x509::X509::from_der(user_cert.to_der().unwrap().as_ref()).unwrap()
     };
-    {
-        let issuer = openssl::x509::X509::from_der(root_cert_der.as_ref()).unwrap();
-        let ocip = openssl::ocsp::OcspCertId::from_cert(
-            openssl::hash::MessageDigest::sha1(),
-            &subject,
-            &issuer,
-        )
-        .unwrap();
+    let issuer = openssl::x509::X509::from_der(root_cert_der.as_ref()).unwrap();
+    //The responder can check a certificate id hashed with any of the algorithms an
+    //ocsp client is allowed to use
+    for (hash_name, digest) in [
+        ("sha1", openssl::hash::MessageDigest::sha1()),
+        ("sha256", openssl::hash::MessageDigest::sha256()),
+        ("sha384", openssl::hash::MessageDigest::sha384()),
+    ] {
+        let mut ocsp_request = openssl::ocsp::OcspRequest::new().unwrap();
+        let ocip = openssl::ocsp::OcspCertId::from_cert(digest, &subject, &issuer).unwrap();
         ocsp_request.add_id(ocip).unwrap();
         let ocsp_der = ocsp_request.as_ref().to_der().unwrap();
 
@@ -1134,7 +1334,7 @@ async fn run_web_checks(
             .identity(user_ident.clone())
             .build()
             .unwrap()
-            .post(format!("https://127.0.0.1:3001/{}ca/ocsp", name))
+            .post(format!("https://localhost:3001/{}ca/ocsp", name))
             .body(ocsp_der)
             .send()
             .await
@@ -1147,40 +1347,8 @@ async fn run_web_checks(
         let ocsp_response = openssl::ocsp::OcspResponse::from_der(t.as_ref()).unwrap();
         assert_eq!(
             ocsp_response.status(),
-            openssl::ocsp::OcspResponseStatus::SUCCESSFUL
-        );
-    }
-    //TODO sha256 not currently supported for ocsp requests
-    if false {
-        let issuer = openssl::x509::X509::from_der(root_cert_der.as_ref()).unwrap();
-        let ocip = openssl::ocsp::OcspCertId::from_cert(
-            openssl::hash::MessageDigest::sha256(),
-            &subject,
-            &issuer,
-        )
-        .unwrap();
-        ocsp_request.add_id(ocip).unwrap();
-        let ocsp_der = ocsp_request.as_ref().to_der().unwrap();
-
-        let t = reqwest::Client::builder()
-            .add_root_certificate(cert.clone())
-            .identity(user_ident.clone())
-            .build()
-            .unwrap()
-            .post(format!("https://127.0.0.1:3001/{}ca/ocsp", name))
-            .body(ocsp_der)
-            .send()
-            .await
-            .expect("Failed to query")
-            .bytes()
-            .await
-            .expect("No content");
-        println!("OCSP RESPONSE is {:02X?}", t.as_ref());
-
-        let ocsp_response = openssl::ocsp::OcspResponse::from_der(t.as_ref()).unwrap();
-        assert_eq!(
-            ocsp_response.status(),
-            openssl::ocsp::OcspResponseStatus::SUCCESSFUL
+            openssl::ocsp::OcspResponseStatus::SUCCESSFUL,
+            "ocsp request with a {hash_name} certificate id"
         );
     }
 }
@@ -1210,9 +1378,17 @@ fn build_answers(
         general: GeneralSettings {
             cookie: "thecookie".to_string(),
             static_content: "./s".to_string(),
+            privacy: None,
         },
         security_module: main_config::SecurityModuleConfiguration::Software("./ssm".into()),
-        public_names: vec![ComplexName::from_str("127.0.0.1").unwrap()],
+        // Both loopback spellings are named so that the requests in run_web_checks validate
+        // whichever address `localhost` happens to resolve to on the machine running the
+        // tests, since a certificate is checked against the name used to connect, not the
+        // address it reaches.
+        public_names: vec![
+            ComplexName::from_str("127.0.0.1").unwrap(),
+            ComplexName::from_str("localhost").unwrap(),
+        ],
         service: Some(crate::main_config::ServerConfigurationAnswers {
             username: Some(whoami::username()),
             http: Some(HttpSettings { port: 3000 }),
@@ -1247,9 +1423,35 @@ fn build_answers(
 /// Structure for managing the running server
 struct TheServer {
     configpath: tempfile::TempDir,
+    /// Kept alive for the server so its throwaway master secret file stays in place.
+    _master_key: tempfile::TempDir,
+    /// The throwaway master secret file these runs seal and unseal with.
+    master_key: std::path::PathBuf,
     pki_name: String,
     ca_name: String,
     process: Option<std::process::Child>,
+}
+
+/// Write a throwaway tpm2 master secret in a directory of its own, and return it with the
+/// path to it.
+///
+/// On a machine with a tpm, `rust-iot-construct` refuses to seal a configuration key against
+/// the hardware alone, so every run that reaches sealing needs a secret. It is supplied as a
+/// file because that is what the program asks for, and generated rather than fixed because a
+/// constant written into this repository is exactly the kind of published secret that ends up
+/// protecting something real by accident. It is kept out of the configuration directory so
+/// that nothing there has to account for a file it does not own.
+///
+/// The mode matters: a master secret file anybody but its owner can read is refused.
+fn throwaway_master_key() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().expect("Failed to make a directory for the key");
+    let path = dir.path().join("master.key");
+    let secret = hex::encode(rand::random::<[u8; 32]>());
+    std::fs::write(&path, secret).expect("Failed to write the test master secret");
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("Failed to restrict the test master secret");
+    (dir, path)
 }
 
 impl TheServer {
@@ -1260,8 +1462,10 @@ impl TheServer {
         pki_name: String,
         ca_name: String,
     ) -> Self {
+        let (_master_key, master_key) = throwaway_master_key();
         let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
         construct
+            .env("RUST_IOT_MASTER_KEY_FILE", &master_key)
             .arg(format!("--answers={}", pb.display()))
             .arg(format!("--save-answers={}", pb2.display()))
             .arg("--test")
@@ -1271,6 +1475,8 @@ impl TheServer {
 
         Self {
             configpath: configpath,
+            _master_key,
+            master_key,
             pki_name,
             ca_name,
             process: None,
@@ -1283,6 +1489,7 @@ impl TheServer {
             let run = assert_cmd::cargo::cargo_bin!("rust-iot");
             let mut run = std::process::Command::new(run);
             let a = run
+                .env("RUST_IOT_MASTER_KEY_FILE", &self.master_key)
                 .arg("--shutdown")
                 .arg(format!("--config={}", self.configpath.path().display()))
                 .spawn()
@@ -1290,7 +1497,8 @@ impl TheServer {
             self.process = a;
         } else {
             let mut run = assert_cmd::cargo::cargo_bin_cmd!("rust-iot");
-            run.arg("--test")
+            run.env("RUST_IOT_MASTER_KEY_FILE", &self.master_key)
+                .arg("--test")
                 .arg(format!("--config={}", self.configpath.path().display()))
                 .assert()
                 .success();
@@ -1307,7 +1515,8 @@ impl Drop for TheServer {
         }
 
         let mut kill = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-destroy");
-        kill.arg(format!("--config={}", self.configpath.path().display()))
+        kill.env("RUST_IOT_MASTER_KEY_FILE", &self.master_key)
+            .arg(format!("--config={}", self.configpath.path().display()))
             .arg("--name=default")
             .arg("--delete")
             .arg("--test")
@@ -1385,25 +1594,50 @@ where
         {
             use futures::FutureExt;
             use predicates::prelude::*;
-            //Wait until the service is ready by polling it
+            //Wait until the service is ready by polling it. Only a successful
+            //response counts as ready: a transport level response from anything
+            //else (a proxy error page, for example) must not be mistaken for a
+            //started service, otherwise the checks below fail later on with a
+            //confusingly unrelated error.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+            let mut last_attempt = "no attempt made".to_string();
             loop {
                 tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
                 let c = reqwest::Client::new();
                 let d = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    c.get("http://127.0.0.1:3000").send(),
+                    c.get("http://localhost:3000").send(),
                 )
                 .await;
                 match d {
                     Ok(Ok(t)) => {
-                        let t2 = t.text().await.expect("No text?");
-                        break;
+                        let status = t.status();
+                        if status.is_success() {
+                            service::log::debug!("Service ready with status {}", status);
+                            break;
+                        }
+                        let body: String = t
+                            .text()
+                            .await
+                            .unwrap_or_default()
+                            .chars()
+                            .take(200)
+                            .collect();
+                        last_attempt = format!("status {} body {:?}", status, body);
+                        service::log::error!("Service not ready, {}", last_attempt);
                     }
-                    Ok(Err(e)) => {}
-                    Err(e) => {
-                        service::log::error!("Timeout polling the service: {}", e);
-                        panic!("Timeout polling the service: {}", e);
+                    Ok(Err(e)) => {
+                        last_attempt = format!("request error {}", e);
+                        service::log::debug!("Service not accepting requests: {}", last_attempt);
                     }
+                    Err(_) => {
+                        last_attempt = "request timed out after 10 seconds".to_string();
+                        service::log::error!("{}", last_attempt);
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    service::log::error!("Timed out polling the service: {}", last_attempt);
+                    panic!("Timed out polling the service: {}", last_attempt);
                 }
             }
             //now run all the checks
@@ -1424,9 +1658,8 @@ async fn build_ca() -> Result<(), Box<dyn std::error::Error>> {
 
     let methods = vec![
         cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::RsaSha256),
-        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha256),
+        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha384),
     ];
-
 
     run_ca(methods, |config| async { config }).await.unwrap();
 
@@ -1443,7 +1676,7 @@ async fn build_pki() -> Result<(), Box<dyn std::error::Error>> {
 
     let methods = vec![
         cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::RsaSha256),
-        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha256),
+        cert_common::CertificateSigningMethod::Https(cert_common::HttpsSigningMethod::EcdsaSha384),
     ];
 
     run_ca(methods, |mut config| async {
@@ -1518,8 +1751,12 @@ async fn existing_answers() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .expect("Failed to write answers file");
 
+    let (_key_dir, key_file) = throwaway_master_key();
     let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
     construct
+        // Supplied even though these runs are expected to stop before sealing, so that the
+        // reason they stop is the one the test is asserting.
+        .env("RUST_IOT_MASTER_KEY_FILE", &key_file)
         .arg(format!("--answers={}", pb.display()))
         .arg(format!("--save-answers={}", pb2.display()))
         .arg("--test")
@@ -1556,8 +1793,10 @@ async fn existing_config() -> Result<(), Box<dyn std::error::Error>> {
     let mut f = tokio::fs::File::create(&pb3).await.unwrap();
     f.write_all("DOESNT MATTER".as_bytes()).await.unwrap();
 
+    let (_key_dir, key_file) = throwaway_master_key();
     let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
     construct
+        .env("RUST_IOT_MASTER_KEY_FILE", &key_file)
         .arg(format!("--answers={}", pb.display()))
         .arg(format!("--save-answers={}", pb2.display()))
         .arg("--test")
@@ -1598,8 +1837,12 @@ async fn existing_password() -> Result<(), Box<dyn std::error::Error>> {
     let mut f = tokio::fs::File::create(&pb3).await.unwrap();
     f.write_all("DOESNT MATTER".as_bytes()).await.unwrap();
 
+    let (_key_dir, key_file) = throwaway_master_key();
     let mut construct = assert_cmd::cargo::cargo_bin_cmd!("rust-iot-construct");
     let a = construct
+        // The sealing has to be reached for the password file check below to be the thing
+        // that stops this run.
+        .env("RUST_IOT_MASTER_KEY_FILE", &key_file)
         .arg(format!("--answers={}", pb.display()))
         .arg(format!("--save-answers={}", pb2.display()))
         .arg("--test")

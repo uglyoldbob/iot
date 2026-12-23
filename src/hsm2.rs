@@ -6,12 +6,12 @@ use std::{
 };
 
 use cert_common::{
-    oid::{OID_ECDSA_P256_SHA256_SIGNING, OID_PKCS1_SHA256_RSA_ENCRYPTION},
+    oid::{OID_ECDSA_P384_SHA384_SIGNING, OID_PKCS1_SHA256_RSA_ENCRYPTION},
     HttpsSigningMethod,
 };
 use cryptoki::object::Attribute;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
-use rustls_pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
+use rustls_pki_types::{pem::PemObject, PrivatePkcs8KeyDer};
 use zeroize::Zeroizing;
 
 /// The trait that security module implements
@@ -38,10 +38,10 @@ pub enum KeyPair {
     RsaSha256(RsaSha256Keypair),
     /// An rsa sha256 keypair in software
     SoftRsaSha256(SsmRsaSha256Keypair),
-    /// An ecdsa sha256 keypair in software
-    SoftEcdsaSha256(SsmEcdsaSha256Keypair),
-    /// An ecdsa sha256 keypair
-    EcdsaSha256(EcdsaSha256Keypair),
+    /// An ecdsa sha384 keypair in software
+    SoftEcdsaSha384(SsmEcdsaSha384Keypair),
+    /// An ecdsa sha384 keypair
+    EcdsaSha384(EcdsaSha384Keypair),
 }
 
 impl KeyPair {
@@ -67,27 +67,27 @@ impl rcgen::RemoteKeyPair for KeyPair {
     fn public_key(&self) -> &[u8] {
         match self {
             KeyPair::RsaSha256(m) => m.public_key(),
-            KeyPair::EcdsaSha256(m) => m.public_key(),
+            KeyPair::EcdsaSha384(m) => m.public_key(),
             KeyPair::SoftRsaSha256(m) => m.public_key(),
-            KeyPair::SoftEcdsaSha256(m) => m.public_key(),
+            KeyPair::SoftEcdsaSha384(m) => m.public_key(),
         }
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         match self {
             KeyPair::RsaSha256(m) => m.sign(msg),
-            KeyPair::EcdsaSha256(m) => m.sign(msg),
+            KeyPair::EcdsaSha384(m) => m.sign(msg),
             KeyPair::SoftRsaSha256(m) => m.sign(msg),
-            KeyPair::SoftEcdsaSha256(m) => m.sign(msg),
+            KeyPair::SoftEcdsaSha384(m) => m.sign(msg),
         }
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
         match self {
             KeyPair::RsaSha256(m) => m.algorithm(),
-            KeyPair::EcdsaSha256(m) => m.algorithm(),
+            KeyPair::EcdsaSha384(m) => m.algorithm(),
             KeyPair::SoftRsaSha256(m) => m.algorithm(),
-            KeyPair::SoftEcdsaSha256(m) => m.algorithm(),
+            KeyPair::SoftEcdsaSha384(m) => m.algorithm(),
         }
     }
 }
@@ -101,9 +101,9 @@ pub struct EcdsaSignature {
     pub s: der::asn1::Uint,
 }
 
-/// An ecdsa sha-256 ssm keypair
+/// An ecdsa sha-384 ssm keypair
 #[derive(Clone, Debug)]
-pub struct SsmEcdsaSha256Keypair {
+pub struct SsmEcdsaSha384Keypair {
     /// The cert contents
     cert: Vec<u8>,
     /// The actual public key
@@ -112,9 +112,10 @@ pub struct SsmEcdsaSha256Keypair {
     label: String,
 }
 
-impl KeyPairTrait for SsmEcdsaSha256Keypair {
+impl KeyPairTrait for SsmEcdsaSha384Keypair {
     fn keypair(&self) -> rcgen::KeyPair {
-        let alg = rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P256_SHA256_SIGNING.components()).unwrap();
+        let alg = rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components())
+            .unwrap();
         let p = rustls_pki_types::PrivatePkcs8KeyDer::from(self.cert.clone());
         rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&p, alg).unwrap()
     }
@@ -124,18 +125,18 @@ impl KeyPairTrait for SsmEcdsaSha256Keypair {
     }
 
     fn https_algorithm(&self) -> Option<HttpsSigningMethod> {
-        Some(HttpsSigningMethod::EcdsaSha256)
+        Some(HttpsSigningMethod::EcdsaSha384)
     }
 }
 
-impl rcgen::RemoteKeyPair for SsmEcdsaSha256Keypair {
+impl rcgen::RemoteKeyPair for SsmEcdsaSha384Keypair {
     fn public_key(&self) -> &[u8] {
         &self.pubkey
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-        use p256::pkcs8::DecodePrivateKey;
+        use p384::ecdsa::{signature::Signer, Signature, SigningKey};
+        use p384::pkcs8::DecodePrivateKey;
 
         // Parse the private key from PKCS#8 DER format
         let signing_key =
@@ -149,13 +150,13 @@ impl rcgen::RemoteKeyPair for SsmEcdsaSha256Keypair {
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P256_SHA256_SIGNING.components()).unwrap()
+        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
     }
 }
 
-/// An ecdsa sha-256 hsm keypair
+/// An ecdsa sha-384 hsm keypair
 #[derive(Clone, Debug)]
-pub struct EcdsaSha256Keypair {
+pub struct EcdsaSha384Keypair {
     /// The handle for the public key
     _public: cryptoki::object::ObjectHandle,
     /// The handle for the private key
@@ -168,7 +169,7 @@ pub struct EcdsaSha256Keypair {
     hsm: Arc<crate::hsm2::HsmInner>,
 }
 
-impl KeyPairTrait for EcdsaSha256Keypair {
+impl KeyPairTrait for EcdsaSha384Keypair {
     fn keypair(&self) -> rcgen::KeyPair {
         rcgen::KeyPair::from_remote(Box::new(self.clone())).unwrap()
     }
@@ -178,7 +179,7 @@ impl KeyPairTrait for EcdsaSha256Keypair {
     }
 
     fn https_algorithm(&self) -> Option<HttpsSigningMethod> {
-        Some(HttpsSigningMethod::EcdsaSha256)
+        Some(HttpsSigningMethod::EcdsaSha384)
     }
 }
 
@@ -200,7 +201,7 @@ impl rcgen::RemoteKeyPair for SsmRsaSha256Keypair {
     }
 }
 
-impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
+impl rcgen::RemoteKeyPair for EcdsaSha384Keypair {
     fn public_key(&self) -> &[u8] {
         &self.pubkey
     }
@@ -208,7 +209,7 @@ impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         let session = self.hsm.session.lock().unwrap();
         let hash = session
-            .digest(&cryptoki::mechanism::Mechanism::Sha256, &msg)
+            .digest(&cryptoki::mechanism::Mechanism::Sha384, &msg)
             .map_err(|_| rcgen::Error::RemoteKeyError)?;
 
         let r = session.sign(&cryptoki::mechanism::Mechanism::Ecdsa, self.private, &hash);
@@ -218,8 +219,8 @@ impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
         })?;
 
         let sig = EcdsaSignature {
-            r: der::asn1::Uint::new(&raw[0..32]).unwrap(),
-            s: der::asn1::Uint::new(&raw[32..64]).unwrap(),
+            r: der::asn1::Uint::new(&raw[0..48]).unwrap(),
+            s: der::asn1::Uint::new(&raw[48..96]).unwrap(),
         };
 
         use der::Encode;
@@ -229,7 +230,7 @@ impl rcgen::RemoteKeyPair for EcdsaSha256Keypair {
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P256_SHA256_SIGNING.components()).unwrap()
+        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
     }
 }
 
@@ -306,7 +307,7 @@ pub fn hsm2_path() -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub fn hsm2_path() -> tss_esapi::tcti_ldr::TctiNameConf {
+pub fn hsm2_path() -> String {
     "unknown".to_string()
 }
 
@@ -332,10 +333,106 @@ pub struct Hsm {
 }
 
 /// A software security module
-#[derive(Debug)]
 pub struct Ssm {
     /// The path for where to save keypairs
     pub path: std::path::PathBuf,
+    /// The key that private keys are encrypted with at rest.
+    ///
+    /// `None` means this module was created without one and keeps writing private keys in
+    /// the clear, which is what happens in the rare code path that has not unlocked a
+    /// configuration. Keys that were stored in the clear before this existed are still
+    /// read back, so an installation can be upgraded without regenerating its certificate
+    /// authority.
+    key: Option<zeroize::Zeroizing<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for Ssm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ssm")
+            .field("path", &self.path)
+            .field("keys_encrypted", &self.key.is_some())
+            .finish()
+    }
+}
+
+impl Ssm {
+    /// Create a software security module that stores keys under `path` unencrypted.
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self { path, key: None }
+    }
+
+    /// Create a software security module that encrypts the private keys it stores.
+    ///
+    /// `key` should be the key that already protects the configuration, so that the
+    /// private keys on disk are no easier to recover than the configuration is. In a tpm2
+    /// deployment that key never exists on disk at all, it is unsealed from the hardware at
+    /// start up, which makes the stored private keys worthless to anyone who copies the
+    /// directory off a running machine.
+    pub fn with_key(path: std::path::PathBuf, key: zeroize::Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            path,
+            key: Some(key),
+        }
+    }
+
+    /// Store a private key under `name`.
+    ///
+    /// The key is never overwritten, and it is created private to the user, because a
+    /// certificate authority private key that any local account can read is as good as
+    /// stolen.
+    fn write_key(&self, name: &str, der: &[u8]) -> Result<(), std::io::Error> {
+        let data = match &self.key {
+            Some(key) => crate::tpm2::encrypt(der, key, name),
+            None => der.to_vec(),
+        };
+        let path = self.path.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).map_err(|e| {
+            service::log::error!("ERROR making file {}: {}", path.display(), e);
+            e
+        })?;
+        f.write_all(&data)
+    }
+
+    /// Recover the private key stored under `name`.
+    ///
+    /// A file written in the clear by an older version is accepted, because the private key
+    /// itself is self identifying DER. Anything that looks like an encrypted envelope is
+    /// only ever handed back once it authenticates, so a wrong key or tampered file is an
+    /// error rather than a bogus key.
+    fn read_key(&self, name: &str) -> Result<Vec<u8>, std::io::Error> {
+        let path = self.path.join(name);
+        let contents = std::fs::read(&path)?;
+        if !crate::tpm2::is_encrypted(&contents) {
+            return Ok(contents);
+        }
+        match &self.key {
+            Some(key) => crate::tpm2::decrypt(contents, key, name).map_err(|e| {
+                service::log::error!(
+                    "Failed to decrypt the private key in {}: {e}",
+                    path.display()
+                );
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+            }),
+            None => {
+                service::log::error!(
+                    "{} holds an encrypted private key, but no key was available to decrypt \
+                     it with",
+                    path.display()
+                );
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "No key available to decrypt the stored private key",
+                ))
+            }
+        }
+    }
 }
 
 impl KeyPairTrait for SsmRsaSha256Keypair {
@@ -369,13 +466,7 @@ impl SecurityModuleTrait for Ssm {
                     .to_pkcs1_der()
                     .map_err(|e| service::log::error!("ERROR making secret document: {}", e))
                     .ok()?;
-                let newpath = self.path.join(name);
-                let mut f = std::fs::File::create(&newpath)
-                    .map_err(|e| {
-                        service::log::error!("ERROR making file {}: {}", newpath.display(), e)
-                    })
-                    .ok()?;
-                f.write_all(kpd.as_bytes());
+                self.write_key(name, kpd.as_bytes()).ok()?;
                 let pubkey = rsa::RsaPublicKey::from(kp.clone());
                 let pubbytes = rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&pubkey)
                     .expect("Failed to build public key bytes");
@@ -387,31 +478,29 @@ impl SecurityModuleTrait for Ssm {
                 };
                 Some(KeyPair::SoftRsaSha256(k))
             }
-            HttpsSigningMethod::EcdsaSha256 => {
+            HttpsSigningMethod::EcdsaSha384 => {
                 let rand = ring::rand::SystemRandom::new();
                 let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(
-                    &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                    &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
                     &rand,
                 )
                 .ok()?;
                 let keypair = ring::signature::EcdsaKeyPair::from_pkcs8(
-                    &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                    &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
                     doc.as_ref(),
                     &rand,
                 )
                 .ok()?;
                 let cert = doc.as_ref().to_vec();
-                let newpath = self.path.join(name);
-                let mut f = std::fs::File::create(newpath).ok()?;
-                f.write_all(&cert);
-                let k = SsmEcdsaSha256Keypair {
+                self.write_key(name, &cert).ok()?;
+                let k = SsmEcdsaSha384Keypair {
                     cert,
                     pubkey: ring::signature::KeyPair::public_key(&keypair)
                         .as_ref()
                         .to_vec(),
                     label: name.to_string(),
                 };
-                Some(KeyPair::SoftEcdsaSha256(k))
+                Some(KeyPair::SoftEcdsaSha384(k))
             }
         }
     }
@@ -420,21 +509,18 @@ impl SecurityModuleTrait for Ssm {
 
     fn load_with_label(&self, label: &str) -> Option<KeyPair> {
         let rand = ring::rand::SystemRandom::new();
-        let newpath = self.path.join(label);
-        let mut f = std::fs::File::open(newpath).ok()?;
-        let mut contents = Vec::new();
-        f.read_to_end(&mut contents).ok()?;
+        let contents = self.read_key(label).ok()?;
         if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(
-            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
             &contents,
             &rand,
         ) {
-            let k = SsmEcdsaSha256Keypair {
+            let k = SsmEcdsaSha384Keypair {
                 cert: contents,
                 pubkey: ring::signature::KeyPair::public_key(&kp).as_ref().to_vec(),
                 label: label.to_string(),
             };
-            Some(KeyPair::SoftEcdsaSha256(k))
+            Some(KeyPair::SoftEcdsaSha384(k))
         } else if let Ok(kp) = rsa::RsaPrivateKey::from_pkcs1_der(&contents) {
             let pubkey = rsa::RsaPublicKey::from(kp.clone());
             let pubbytes = rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&pubkey)
@@ -573,8 +659,8 @@ impl SecurityModuleTrait for Hsm {
                 }
                 cryptoki::object::KeyType::EC => {
                     let pubkey = get_ecdsa_public_key(&session, public);
-                    //TODO Pick the correct ecdsa keypair instead of assuming sha256
-                    Some(KeyPair::EcdsaSha256(EcdsaSha256Keypair {
+                    //TODO Pick the correct ecdsa keypair instead of assuming sha384
+                    Some(KeyPair::EcdsaSha384(EcdsaSha384Keypair {
                         _public: public,
                         private,
                         pubkey,
@@ -622,7 +708,11 @@ impl SecurityModuleTrait for Hsm {
             HttpsSigningMethod::RsaSha256 => {
                 let mechanism = cryptoki::mechanism::Mechanism::RsaPkcsKeyPairGen;
                 let public_exponent: Vec<u8> = vec![0x01, 0x00, 0x01];
+                #[cfg(target_os = "windows")]
+                let bits: cryptoki::types::Ulong = (keysize as u32).into();
+                #[cfg(not(target_os = "windows"))]
                 let bits: cryptoki::types::Ulong = (keysize as u64).into();
+
                 let pub_key_template = vec![
                     cryptoki::object::Attribute::Token(true),
                     cryptoki::object::Attribute::Private(false),
@@ -670,14 +760,14 @@ impl SecurityModuleTrait for Hsm {
                 };
                 Some(KeyPair::RsaSha256(rkp))
             }
-            HttpsSigningMethod::EcdsaSha256 => {
+            HttpsSigningMethod::EcdsaSha384 => {
                 let mechanism = cryptoki::mechanism::Mechanism::EccKeyPairGen;
 
                 let pub_key_template = vec![
                     cryptoki::object::Attribute::Token(true),
                     cryptoki::object::Attribute::Label(name.as_bytes().to_vec()),
                     cryptoki::object::Attribute::EcParams(vec![
-                        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+                        0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22,
                     ]),
                     cryptoki::object::Attribute::Private(false),
                     cryptoki::object::Attribute::Encrypt(true),
@@ -695,14 +785,14 @@ impl SecurityModuleTrait for Hsm {
                     .expect("Failed to generate keypair");
                 let pubvec = get_ecdsa_public_key(&session, public);
 
-                let rkp = EcdsaSha256Keypair {
+                let rkp = EcdsaSha384Keypair {
                     _public: public,
                     private,
                     pubkey: pubvec,
                     hsm: self.inner.clone(),
                     label: name.to_string(),
                 };
-                Some(KeyPair::EcdsaSha256(rkp))
+                Some(KeyPair::EcdsaSha384(rkp))
             }
         }
     }
@@ -739,7 +829,24 @@ impl Hsm {
             .unwrap();
         let so_slot = pkcs11.get_slots_with_token().unwrap().remove(0);
         let so_pin = cryptoki::types::AuthPin::new(admin_pin.as_str().into());
-        pkcs11.init_token(so_slot, &so_pin, "InitialToken").unwrap();
+        // C_InitToken destroys every key object on the token. This path is reached from
+        // service start up (`PkiInstance::init_hsm`) whenever the `{name}-initialized`
+        // marker file is missing, so initializing unconditionally would wipe the CA
+        // signing key and generate a replacement pair under the same subject name.
+        let Ok(token_info) = pkcs11.get_token_info(so_slot) else {
+            service::log::error!(
+                "Failed to read the token info; refusing to initialize the PKCS#11 token"
+            );
+            return None;
+        };
+        if token_info.token_initialized() {
+            service::log::info!(
+                "Token \"{}\" is already initialized, using the existing token",
+                token_info.label()
+            );
+        } else {
+            pkcs11.init_token(so_slot, &so_pin, "InitialToken").unwrap();
+        }
         {
             // open a session
             let session = pkcs11.open_rw_session(so_slot).unwrap();
@@ -785,7 +892,9 @@ impl Hsm {
             .initialize(cryptoki::context::CInitializeArgs::OsThreads)
             .unwrap();
         let slots = pkcs11.get_slots_with_token().unwrap();
-        if slots.len() < slot_num {
+        // `slot_num` is an index, so it has to be strictly less than the number of slots;
+        // `slots.len() < slot_num` let `slot_num == slots.len()` through and panicked.
+        if slot_num >= slots.len() {
             return None;
         }
         let so_slot = slots[slot_num];

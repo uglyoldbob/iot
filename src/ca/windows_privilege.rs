@@ -142,7 +142,11 @@ impl TokenPrivilegesEnabled {
                 &mut len_required as *mut winapi::shared::minwindef::DWORD,
             )
         };
-        if r != 0 {
+        // `AdjustTokenPrivileges` returns nonzero on success. The test used to be inverted,
+        // which reported an error every time the call worked and said nothing when it did
+        // not, leaving a run that silently failed to gain (or to later drop) the privileges
+        // it believes it holds.
+        if r == 0 {
             service::log::error!("Error enabling token privileges is {}", unsafe {
                 winapi::um::errhandlingapi::GetLastError()
             });

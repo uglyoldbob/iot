@@ -1,0 +1,68 @@
+android:
+  aars: [libs/NxpNfcAndroidLib-release-protected]
+  java_code_dir: java
+  dependencies: [
+    com.google.firebase:firebase-core:21.1.1
+  ]
+  gradle: true
+  manifest:
+    package: "com.uglyoldbob.RustIotNfc"
+    uses_permission: [
+      name: android.permission.NFC,
+      name: android.permission.INTERNET,
+      name: android.permission.WRITE_EXTERNAL_STORAGE,
+      name: android.permission.ACCESS_NETWORK_STATE,
+      name: android.permission.READ_DEVICE_CONFIG,
+    ]
+    uses_feature: [
+        { name: android.hardware.nfc, required: true }
+    ]
+    xmlns_tools: 'http://schemas.android.com/tools'
+    application:
+      tools_replace: 'android:label'
+      theme: '@android:style/Theme.NoTitleBar.Fullscreen'
+      label: "Rust Iot NFC"
+      has_code: true
+      meta_data: [
+        { name: android:name, value: android.app.lib_name},
+        { name: android:value, value: rust_iot_nfc},
+      ]
+      activities: [
+        { 
+          name: .ModdedActivity,
+          config_changes: 'orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode',
+          intent_filters: [
+            {
+              categories: [
+                android.intent.category.DEFAULT,
+              ]
+            }
+          ],
+          launch_mode: singleTop,
+          window_soft_input_mode: adjustResize,
+          hardware_accelerated: true,
+        },
+        { 
+          name: .RegisterActivity,
+          config_changes: 'orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode',
+          exported: true,
+          intent_filters: [
+            {
+              actions: [
+                android.intent.action.VIEW,
+              ],
+              categories: [
+                android.intent.category.BROWSABLE,
+                android.intent.category.DEFAULT,
+              ],
+              data: [ {
+                  scheme: registerscheme,
+              },
+              ]
+            }
+          ],
+          launch_mode: singleTop,
+          window_soft_input_mode: adjustResize,
+          hardware_accelerated: true,
+        },
+      ]

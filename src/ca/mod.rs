@@ -3,14 +3,34 @@
 use std::sync::Arc;
 
 use hyper::header::HeaderValue;
+use strum::IntoEnumIterator;
 
-use crate::webserver::{WebPageContext, WebResponse, WebRouter};
+use crate::{
+    applets::{self, AppletTrait},
+    utility::WebPageContext,
+    webserver::{WebResponse, WebRouter},
+};
+
+mod main_page;
+pub use main_page::*;
+mod generate_csr;
+pub use generate_csr::*;
+mod privacy;
+pub use privacy::*;
 
 use cert_common::{oid::*, CertificateSigningMethod, HttpsSigningMethod};
 
 /// The module for using a certificate authority
 pub mod ca_common;
 pub use ca_common::*;
+
+#[derive(strum::FromRepr, Debug, PartialEq)]
+#[repr(usize)]
+enum AppletBuildStep {
+    ListApplets,
+    GetAppletElements,
+    FinishAppletElement,
+}
 
 /// Handle a request submission for a certificate authority
 async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
@@ -34,50 +54,110 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     valid_csr = raw_csr.verify_request().is_ok();
                     if valid_csr {
                         use der::DecodePem;
-                        let _cert = x509_cert::request::CertReq::from_pem(pem).unwrap();
-                        let newid = ca.get_new_request_id().await;
-                        let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
-                        if let Some(newid) = newid {
-                            let csrr = CsrRequest {
-                                cert: pem.to_string(),
-                                name: form.get_first("name").unwrap().to_string(),
-                                email: form.get_first("email").unwrap().to_string(),
-                                phone: form.get_first("phone").unwrap().to_string(),
-                                id: newid,
-                                sn: newserial.clone(),
-                            };
-                            let _ = ca.save_csr(&csrr).await;
+                        // The request was just verified, but a certificate signing request
+                        // that parses one way and not another is a customer's problem to be
+                        // told about, not a reason to panic on the public submission page.
+                        match x509_cert::request::CertReq::from_pem(pem) {
+                            Ok(_cert) => {
+                                let newid = ca.get_new_request_id().await;
+                                let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
+                                if let Some(newid) = newid {
+                                    let csrr = CsrRequest {
+                                        cert: pem.to_string(),
+                                        name: form
+                                            .get_first("name")
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        email: form
+                                            .get_first("email")
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        phone: form
+                                            .get_first("phone")
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        id: newid,
+                                        sn: newserial.clone(),
+                                    };
+                                    // A serial is only shown to the requester when the request
+                                    // actually reached storage; confirming one that was not saved
+                                    // promises a lookup that will fail.
+                                    if ca.save_csr(&csrr).await.is_err() {
+                                        service::log::error!("Failed to store the submitted csr");
+                                        valid_csr = false;
+                                    }
+                                } else {
+                                    service::log::error!(
+                                        "Could not allocate a request id for the submitted csr"
+                                    );
+                                    valid_csr = false;
+                                }
+                                if valid_csr {
+                                    serial = Some(crate::utility::encode_hex(&newserial));
+                                }
+                            }
+                            Err(e) => {
+                                service::log::error!("Submitted csr would not parse: {e}");
+                                valid_csr = false;
+                            }
                         }
-                        serial = Some(crate::utility::encode_hex(&newserial));
                     }
                 }
             }
             CertificateSigningMethod::Ssh(_) => {
-                let pub_string = form.get_first("pubkey").unwrap();
-                let u: u32 = form.get_first("usage-type").unwrap().parse().unwrap();
-                let u: ssh_key::certificate::CertType = u.try_into().unwrap();
-                let principals = form
-                    .get_first("principals")
-                    .unwrap()
-                    .lines()
-                    .map(|a| a.to_string())
-                    .collect();
-                let newid = ca.get_new_request_id().await;
-                if let Some(newid) = newid {
-                    let sshr = SshRequest {
-                        pubkey: pub_string.to_string(),
-                        principals,
-                        usage: u.into(),
-                        comment: form.get_first("comment").unwrap().to_string(),
-                        name: form.get_first("name").unwrap().to_string(),
-                        email: form.get_first("email").unwrap().to_string(),
-                        phone: form.get_first("phone").unwrap().to_string(),
-                        id: newid,
-                    };
-                    let _ = ca.save_ssh_request(&sshr).await;
+                // Every one of these fields comes from the request. A missing field or a
+                // usage type outside the range of the enumeration used to panic here, which
+                // made the public ssh submission page trivially unstable.
+                let pubkey = form.get_first("pubkey").unwrap_or_default();
+                let usage = match form
+                    .get_first("usage-type")
+                    .unwrap_or_default()
+                    .parse::<u32>()
+                {
+                    Ok(u) => match ssh_key::certificate::CertType::try_from(u) {
+                        Ok(t) => Some(t),
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
+                };
+                match usage {
+                    Some(u) => {
+                        let principals = form
+                            .get_first("principals")
+                            .unwrap_or_default()
+                            .lines()
+                            .map(|a| a.to_string())
+                            .collect();
+                        let newid = ca.get_new_request_id().await;
+                        let newserial = CaCertificateToBeSigned::calc_sn().0.to_vec();
+                        if let Some(newid) = newid {
+                            let sshr = SshRequest {
+                                pubkey: pubkey.to_string(),
+                                principals,
+                                usage: u.into(),
+                                comment: form.get_first("comment").unwrap_or_default().to_string(),
+                                name: form.get_first("name").unwrap_or_default().to_string(),
+                                email: form.get_first("email").unwrap_or_default().to_string(),
+                                phone: form.get_first("phone").unwrap_or_default().to_string(),
+                                id: newid,
+                                sn: newserial.clone(),
+                            };
+                            if ca.save_ssh_request(&sshr).await.is_ok() {
+                                valid_csr = true;
+                                serial = Some(crate::utility::encode_hex(&newserial));
+                            } else {
+                                service::log::error!("Failed to store the submitted ssh request");
+                            }
+                        } else {
+                            service::log::error!(
+                                "Could not allocate a request id for the submitted ssh request"
+                            );
+                        }
+                    }
+                    None => {
+                        service::log::error!("Submitted ssh usage type is not valid");
+                    }
                 }
-                valid_csr = true;
-                serial = todo!();
             }
         }
     }
@@ -105,7 +185,11 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     b.text("Your request was considered invalid")
                         .line_break(|f| f);
                     if let Some(pem) = mycsr_pem {
-                        b.preformatted_text(|c| c.text(pem)).line_break(|a| a);
+                        // Echoed straight back to an anonymous caller. The renderer writes
+                        // element text verbatim, so anything in here would execute in the
+                        // submitter's own browser context.
+                        b.preformatted_text(|c| c.text(crate::utility::escape_html(&pem)))
+                            .line_break(|a| a);
                     }
                 }
                 b
@@ -143,6 +227,47 @@ async fn handle_ca_submit_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
     }
 }
 
+/// Minimal plain text response for handler failures that do not have a page of their own.
+fn simple_error(
+    s: &WebPageContext,
+    status: hyper::http::StatusCode,
+    message: &'static str,
+) -> WebResponse {
+    let response = hyper::Response::new("dummy");
+    let (mut response, _dummybody) = response.into_parts();
+    response.status = status;
+    let body = http_body_util::Full::new(hyper::body::Bytes::from(message));
+    WebResponse {
+        response: hyper::http::Response::from_parts(response, body),
+        cookie: s.logincookie.clone(),
+    }
+}
+
+/// The per authority pages read the authority name from a url segment, so the segment is
+/// client supplied. A failed lookup logs and answers 404 instead of panicking on unwrap.
+fn unknown_ca(s: &WebPageContext) -> WebResponse {
+    service::log::warn!("No certificate authority matches page {:?}", s.page);
+    simple_error(
+        s,
+        hyper::http::StatusCode::NOT_FOUND,
+        "No such certificate authority.\n",
+    )
+}
+
+/// Remote authorities are not implemented yet (the roadmap item in readme.md). These arms
+/// used to be `todo!()`, which panicked the request thread; a misconfigured deployment now
+/// answers 501 and says why in the log instead.
+fn remote_not_implemented(s: &WebPageContext, name: &str) -> WebResponse {
+    service::log::error!(
+        "Certificate authority {name} is configured as remote, which is not implemented"
+    );
+    simple_error(
+        s,
+        hyper::http::StatusCode::NOT_IMPLEMENTED,
+        "Remote certificate authorities are not implemented yet.\n",
+    )
+}
+
 /// The page that allows users to submit a signing request.
 pub async fn ca_submit_request(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
@@ -151,267 +276,30 @@ pub async fn ca_submit_request(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_submit_request(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_submit_request(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_submit_request(ca, &s).await,
     }
 }
 
-/// Page for a user to generate a request for a certificate authority
-async fn handle_ca_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
-    let pki = ca.config.get_pki_name();
-    let mut html = html::root::Html::builder();
-    html.head(|h| {
-        generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned()))
-            .script(|sb| {
-                sb.src(s.get_absolute_url(pki, "js/certgen.js"));
-                sb
-            })
-    })
-    .body(|b| {
-        b.script(|s| {
-            s.text("async function run() {\n")
-                .text("await wasm_bindgen();\n")
-                .text("}\n")
-                .text("run();\n")
-        });
-        b.division(|div| {
-            div.class("cert-gen-stuff");
-            div.text("This page is used to generate a certificate. The generate button generates a private key and certificate signing request on your local device, protecting the private key with the password specified.").line_break(|a|a);
-            div.anchor(|ab| {
-                ab.text("Back to main page");
-                ab.href("?");
-                ab
-            }).line_break(|a|a);
-            match ca.config.sign_method {
-                CertificateSigningMethod::Https(m) => match m {
-                    HttpsSigningMethod::RsaSha256 => {
-                        div.button(|b| b.text("Generate a certificate").onclick("wasm_bindgen.generate_csr_rsa_sha256()"));
-                    }
-                    HttpsSigningMethod::EcdsaSha256 => {
-                        div.button(|b| b.text("Generate a certificate").onclick("wasm_bindgen.generate_csr_ecdsa_sha256()"));
-                    }
-                }
-                CertificateSigningMethod::Ssh(m) => {
-                    match m {
-                        cert_common::SshSigningMethod::Rsa => {
-                            div.button(|b| b.text("Generate a certificate").onclick("wasm_bindgen.generate_ssh_rsa()"));
-                        }
-                        cert_common::SshSigningMethod::Ed25519 => {
-                            div.button(|b| b.text("Generate a certificate").onclick("wasm_bindgen.generate_ed25519_rsa()"));
-                        }
-                    }
-                }
-            }
-            div.line_break(|lb| lb);
-            match ca.config.sign_method {
-                CertificateSigningMethod::Https(_m) => {
-                    div.division(|div| {
-                        div.class("advanced");
-                        div.button(|b| b.text("Simple").onclick("wasm_bindgen.show_regular()")).line_break(|a|a);
-                        div
-                    });
-                    div.division(|div| {
-                        div.class("regular");
-                        div.button(|b| b.text("Advanced").onclick("wasm_bindgen.show_advanced()")).line_break(|a|a);
-                        div
-                    });
-                    div.division(|div| {
-                        div.form(|f| {
-                            f.name("request");
-                            match s.delivery {
-                                crate::main_config::PageDelivery::Cgi => f.action("?action=submit_request"),
-                                crate::main_config::PageDelivery::DedicatedServer => f.action("submit_request.rs"),
-                            };
-                            f.method("post");
-                            f.text("Your Name")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("name").name("name"))
-                                .line_break(|a| a);
-                            f.text("Email")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("email").id("email").name("email"))
-                                .line_break(|a| a);
-                            f.text("Phone Number")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("tel").id("phone").name("phone"))
-                                .line_break(|a| a);
-                            f.text("Password for private key")
-                                .line_break(|a|a)
-                                .input(|i| i.type_("password").id("password"))
-                                .line_break(|a|a);
-                            f.heading_1(|h| {
-                                h.text("Certificate Usage").line_break(|a|a)
-                            });
-                            f.input(|i| { i.type_("checkbox").id("usage-client").name("usage-client").value("client") });
-                            f.label(|l| l.for_("usage-client").text("Client certification")).line_break(|a|a);
-                            f.input(|i| { i.type_("checkbox").id("usage-code").name("usage-code").value("code") });
-                            f.label(|l| l.for_("usage-code").text("Code signing")).line_break(|a|a);
-                            f.input(|i| { i.type_("checkbox").id("usage-server").name("usage-server").value("server") });
-                            f.label(|l| l.for_("usage-server").text("Server certification")).line_break(|a|a);
-                            f.heading_1(|h| {
-                                h.text("Certificate Information").line_break(|a|a)
-                            });
-                            f.text("Certificate Name")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("cname").name("cname"))
-                                .line_break(|a| a);
-                            f.text("Country")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("country").name("country"))
-                                .line_break(|a| a);
-                            f.text("State")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("state").name("state"))
-                                .line_break(|a| a);
-                            f.text("Locality")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("locality").name("locality"))
-                                .line_break(|a| a);
-                            f.text("Organization Name")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("organization").name("organization"))
-                                .line_break(|a| a);
-                            f.text("Organization Unit")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("organization-unit").name("organization-unit"))
-                                .line_break(|a| a);
-                            f.text("Challenge password")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("password").id("challenge-pass").name("challenge-pass"))
-                                .line_break(|a| a);
-                            f.text("Challenge name")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("challenge-name").name("challenge-name"))
-                                .line_break(|a| a);
-                            f.division(|div| {
-                                div.class("advanced");
-                                div.emphasis(|e| e.text("Advanced")).line_break(|a|a);
-                                div.text("CSR")
-                                    .line_break(|a| a)
-                                    .text_area(|i| i.id("csr").name("csr"))
-                                    .line_break(|a| a);
-                                div
-                            });
-                            f.division(|div| {
-                                div.class("hidden");
-                                div.input(|i| i.type_("submit").id("submit").value("Submit"))
-                                .line_break(|a| a);
-                                div
-                            });
-                            f
-                        });
-                        div
-                    });
-                }
-                CertificateSigningMethod::Ssh(_m) => {
-                    div.division(|div| {
-                        div.text("SSH STUFF").line_break(|a|a);
-                        div.form(|f| {
-                            f.name("request");
-                            f.action("ca/submit_request.rs");
-                            f.method("post");
-                            f.text("Your Name")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("name").name("name"))
-                                .line_break(|a| a);
-                            f.text("Email")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("email").id("email").name("email"))
-                                .line_break(|a| a);
-                            f.text("Phone Number")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("tel").id("phone").name("phone"))
-                                .line_break(|a| a);
-                            f.text("Password for private key")
-                                .line_break(|a|a)
-                                .input(|i| i.type_("password").id("password"))
-                                .line_break(|a|a);
-                            f.heading_1(|h| {
-                                h.text("Certificate Usage").line_break(|a|a)
-                            });
-                            f.select(|i| {
-                                i.name("usage-type").id("usage-type")
-                                    .option(|o|o.value("1").text("User"))
-                                    .option(|o|o.value("2").text("Host"))
-                                }).line_break(|a|a);
-                            f.heading_1(|h| {
-                                h.text("Certificate Information").line_break(|a|a)
-                            });
-                            f.text("Principals")
-                                    .line_break(|a| a)
-                                    .text_area(|i| i.id("principals").name("principals"))
-                                    .line_break(|a| a);
-                            f.text("Certificate comment")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("comment").name("comment"))
-                                .line_break(|a| a);
-                            f.text("Challenge password")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("password").id("challenge-pass").name("challenge-pass"))
-                                .line_break(|a| a);
-                            f.text("Challenge name")
-                                .line_break(|a| a)
-                                .input(|i| i.type_("text").id("challenge-name").name("challenge-name"))
-                                .line_break(|a| a);
-                            f.division(|div| {
-                                div.class("hidden");
-                                div.text_area(|i| i.id("pubkey").name("pubkey"))
-                                    .line_break(|a|a)
-                                    .input(|i| i.type_("submit").id("submit").value("Submit"))
-                                    .line_break(|a| a);
-                                div
-                            });
-                            f
-                        });
-                        div
-                    });
-                }
-            }
-            div
-        });
-        b.division(|div| {
-            div.class("cert_generating");
-            div.text("Generating request...");
-            div.line_break(|a| a);
-            div
-        });
-        b
-    });
-    let html = html.build();
-
-    let response = hyper::Response::new("dummy");
-    let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
-    WebResponse {
-        response: hyper::http::Response::from_parts(response, body),
-        cookie: s.logincookie.clone(),
-    }
-}
-
-/// The page that allows a user to generate a signing request.
-pub async fn ca_request(s: WebPageContext) -> WebResponse {
-    let mut pki = s.pki.lock().await;
-    match std::ops::DerefMut::deref_mut(&mut pki) {
-        PkiInstance::Pki(pki) => {
-            let mut pb = s.page.clone();
-            pb.pop();
-            pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_request(ca, &s).await
-            } else {
-                todo!()
-            }
-        }
-        PkiInstance::Ca(ca) => handle_ca_request(ca, &s).await,
+/// Handle the registration of the android app
+///
+/// The app posts its certificate signing request to this url, then polls the same url
+/// with the serial number until the request is approved. The cgi binary provides the
+/// same flow through the register_android action, see src/cgi.rs
+async fn ca_register_android(s: WebPageContext) -> WebResponse {
+    if s.get.contains_key("check") {
+        ca_get_user_cert(s).await
+    } else {
+        ca_submit_request(s).await
     }
 }
 
@@ -475,6 +363,12 @@ async fn pki_main_page(s: WebPageContext) -> WebResponse {
                 })
                 .line_break(|lb| lb);
             }
+            b.anchor(|ab| {
+                ab.text("Privacy Statement");
+                ab.href(format!("{}pki/privacy.rs", s.proxy));
+                ab
+            })
+            .line_break(|lb| lb);
             b
         });
         let html = html.build();
@@ -519,172 +413,277 @@ async fn pki_main_page2(s: WebPageContext) -> WebResponse {
     }
 }
 
-/// The main page for a certificate authority
-async fn handle_ca_main_page(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
+/// Parse the public key and return a string that describes the key
+fn public_key_readable(pk: x509_cert::spki::SubjectPublicKeyInfoOwned) -> String {
+    use der::referenced::OwnedToRef;
+    use der::Encode;
+    let oid = pk.algorithm.oid;
+    let oid = cert_common::oid::Oid::from(oid);
+    if oid == *cert_common::oid::OID_PKCS1_RSA_ENCRYPTION {
+        let rsa = rsa::RsaPublicKey::try_from(pk.owned_to_ref()).ok();
+        if let Some(rsa) = rsa {
+            use rsa::traits::PublicKeyParts;
+            let rsa: rsa::RsaPublicKey = rsa;
+            format!("RSA {}-bit", rsa.n().bits())
+        } else {
+            "Unknown".to_string()
+        }
+    } else {
+        "Unknown".to_string()
+    }
+}
+
+/// Describe the signature algorithm in human readable fashion
+/// Check a parsed certificate signing request against what this authority is willing to
+/// issue to a customer.
+///
+/// The request is honored almost verbatim downstream: the subject, the subject alternative
+/// names and the extended key usages all come out of the request itself. Two of the usages a
+/// requester can ask for are not merely a policy question, they damage the authority that
+/// issues them:
+///
+/// * `anyExtendedKeyUsage` makes the key usage extension a no-op, so the certificate is
+///   accepted for every purpose the relying party knows about, including ones this
+///   authority never intended to vouch for.
+/// * `ocspSigning` makes the holder a delegated responder for this authority. Anyone holding
+///   such a certificate can sign assertions that a revoked certificate is still good.
+///
+/// Basic constraints cannot be smuggled through here, the request parser rejects any
+/// extension it does not specifically understand, but `is_ca` is pinned anyway so that a
+/// change upstream cannot quietly turn customer issuance into sub-certificate-authority
+/// minting.
+fn csr_policy_check(csr: &mut rcgen::CertificateSigningRequestParams) -> Result<(), String> {
+    csr.params.is_ca = rcgen::IsCa::NoCa;
+    for eku in &csr.params.extended_key_usages {
+        match eku {
+            rcgen::ExtendedKeyUsagePurpose::Any => {
+                return Err("the request asked for anyExtendedKeyUsage".to_string());
+            }
+            rcgen::ExtendedKeyUsagePurpose::OcspSigning => {
+                return Err("the request asked for ocspSigning".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn signature_readable(sig: &x509_cert::spki::AlgorithmIdentifierOwned) -> String {
+    let oid = sig.oid;
+    let oid = cert_common::oid::Oid::from(oid);
+    if oid == *cert_common::oid::OID_PKCS1_SHA1_RSA_ENCRYPTION {
+        "SHA1 with RSA".to_string()
+    } else if oid == *cert_common::oid::OID_PKCS1_SHA256_RSA_ENCRYPTION {
+        "SHA256 with RSA".to_string()
+    } else {
+        "Unknown".to_string()
+    }
+}
+
+fn general_name_to_string(n: &x509_cert::ext::pkix::name::GeneralName) -> Option<String> {
+    match n {
+        x509_cert::ext::pkix::name::GeneralName::OtherName(_a) => {
+            Some("OtherName unparsed".to_string())
+            //return Err(());
+        }
+        x509_cert::ext::pkix::name::GeneralName::Rfc822Name(_a) => {
+            Some("Rfc822Name unparsed".to_string())
+            //return Err(());
+        }
+        x509_cert::ext::pkix::name::GeneralName::DnsName(a) => {
+            let s: &str = a.as_ref();
+            Some(s.to_string())
+        }
+        x509_cert::ext::pkix::name::GeneralName::DirectoryName(_a) => {
+            Some("DirectoryName unparsed".to_string())
+            //return Err(());
+        }
+        x509_cert::ext::pkix::name::GeneralName::EdiPartyName(_a) => {
+            Some("EdiPartyName unparsed".to_string())
+            //return Err(());
+        }
+        x509_cert::ext::pkix::name::GeneralName::UniformResourceIdentifier(a) => {
+            let s: &str = a.as_ref();
+            Some(s.to_string())
+        }
+        x509_cert::ext::pkix::name::GeneralName::IpAddress(a) => {
+            String::from_utf8(a.as_bytes().to_vec())
+                .map_err(|_| ())
+                .ok()
+        }
+        x509_cert::ext::pkix::name::GeneralName::RegisteredId(_a) => {
+            Some("RegisteredId unparsed".to_string())
+            //return Err(());
+        }
+    }
+}
+
+/// The actual page function for the add applet form
+async fn handle_ca_add_applet_form(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
+    // Creating an applet allocates storage in the authority's database and defines a key
+    // and access-control policy that later card operations trust. None of the three steps
+    // carried an authorization check, so an unauthenticated request could insert applets
+    // without limit and pre-seed the state the card subsystem reads.
     let mut admin = false;
-    let mut user = None;
     let cs = s.user_certs.all_certs();
     for cert in cs {
-        if user.is_none() {
-            let a: Vec<String> = cert
-                .tbs_certificate
-                .subject
-                .0
-                .iter()
-                .map(|l| l.to_string())
-                .collect();
-            let a = a.join(",");
-            user = Some(a);
-        }
         if ca.is_admin(cert).await {
             admin = true;
         }
     }
+    if !admin {
+        let mut html = html::root::Html::builder();
+        html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
+            .body(|b| {
+                b.text("You are not allowed to create applets")
+                    .line_break(|a| a)
+            });
+        let html = html.build();
 
+        let response = hyper::Response::new("dummy");
+        let (mut response, _dummybody) = response.into_parts();
+        response.status = hyper::http::StatusCode::FORBIDDEN;
+        let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
+        return WebResponse {
+            response: hyper::http::Response::from_parts(response, body),
+            cookie: s.logincookie.clone(),
+        };
+    }
+
+    let mut step = 0;
+    let f = s.post.form();
+    if let Some(form) = f {
+        if let Some(a) = form.get_first("step") {
+            if let Ok(v) = a.parse::<usize>() {
+                step = v;
+            }
+        }
+    }
+    let Some(step) = AppletBuildStep::from_repr(step) else {
+        let response = hyper::Response::new("dummy");
+        let (response, _dummybody) = response.into_parts();
+        let body = http_body_util::Full::new(hyper::body::Bytes::from("Invalid step"));
+        return WebResponse {
+            response: hyper::http::Response::from_parts(response, body),
+            cookie: s.logincookie.clone(),
+        };
+    };
     let mut html = html::root::Html::builder();
-    html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
-        .body(|b| {
-            if admin {
-                b.text("You are admin").line_break(|a| a);
+    html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())));
+    match step {
+        AppletBuildStep::ListApplets => {
+            let mut applets = Vec::new();
+            for a in crate::applets::AppletInstance::iter() {
+                applets.push(a);
             }
-            if let Some(u) = &user {
-                b.text(format!("Welcome {}", u)).line_break(|a| a);
-            }
-            match &ca.config.sign_method {
-                CertificateSigningMethod::Https(_m) => {
-                    match s.delivery {
-                        crate::main_config::PageDelivery::Cgi => {
-                            b.anchor(|ab| {
-                                ab.text("Download CA certificate as der");
-                                ab.href("?action=download_ca&type=der");
-                                ab.target("_blank");
-                                ab
-                            });
-                        }
-                        crate::main_config::PageDelivery::DedicatedServer => {
-                            b.anchor(|ab| {
-                                ab.text("Download CA certificate as der");
-                                ab.href("ca/get_ca.rs?type=der");
-                                ab.target("_blank");
-                                ab
-                            });
-                        }
-                    }
-                    b.line_break(|lb| lb);
-                    match s.delivery {
-                        crate::main_config::PageDelivery::Cgi => {
-                            b.anchor(|ab| {
-                                ab.text("Download CA certificate as pem");
-                                ab.href("?action=download_ca&type=pem");
-                                ab.target("_blank");
-                                ab
-                            });
-                        }
-                        crate::main_config::PageDelivery::DedicatedServer => {
-                            b.anchor(|ab| {
-                                ab.text("Download CA certificate as pem");
-                                ab.href("ca/get_ca.rs?type=pem");
-                                ab.target("_blank");
-                                ab
-                            });
-                        }
-                    }
-                    b.line_break(|lb| lb);
-                }
-                CertificateSigningMethod::Ssh(_m) => {
-                    match s.delivery {
-                        crate::main_config::PageDelivery::Cgi => {
-                            b.anchor(|ab| {
-                                ab.text("Download SSH CA certificate");
-                                ab.href("?action=download_ca");
-                                ab.target("_blank");
-                                ab
-                            });
-                        }
-                        crate::main_config::PageDelivery::DedicatedServer => {
-                            b.anchor(|ab| {
-                                ab.text("Download SSH CA certificate");
-                                ab.href("ca/get_ca.rs");
-                                ab.target("_blank");
-                                ab
-                            });
-                        }
-                    }
-                    b.line_break(|lb| lb);
-                }
-            }
-            match s.delivery {
-                crate::main_config::PageDelivery::Cgi => {
-                    b.anchor(|ab| {
-                        ab.text("Request a signature on a certificate");
-                        ab.href("?action=request_signature");
-                        ab
+            html.body(|b| {
+                b.text("Select applet type");
+                b.line_break(|a| a);
+                for a in applets {
+                    b.form(|f| {
+                        f.method("POST");
+                        f.input(|i| {
+                            i.type_("hidden")
+                                .name("step")
+                                .value(format!("{}", AppletBuildStep::GetAppletElements as usize))
+                        });
+                        f.input(|i| {
+                            i.type_("hidden")
+                                .name("applet_config")
+                                .value(crate::utility::build_toml_string(&a))
+                        });
+                        f.button(|b| b.text(format!("{}", a.name())));
+                        f
                     });
+                    b.line_break(|lb| lb);
                 }
-                crate::main_config::PageDelivery::DedicatedServer => {
-                    b.anchor(|ab| {
-                        ab.text("Request a signature on a certificate");
-                        ab.href("ca/request.rs");
-                        ab
-                    });
+                b
+            });
+        }
+        AppletBuildStep::GetAppletElements => {
+            let f = s.post.form();
+            if let Some(form) = f {
+                if let Some(a) = form.get_first("applet_config") {
+                    if let Some(applet) = crate::utility::decode_toml_string(a) {
+                        let mut applet: crate::applets::AppletInstance = applet;
+                        applet.html_form(&mut html, |fb| {
+                            fb.method("POST");
+                            fb.input(|i| {
+                                i.type_("hidden").name("step").value(format!(
+                                    "{}",
+                                    AppletBuildStep::FinishAppletElement as usize
+                                ))
+                            });
+                            fb.input(|i| {
+                                i.type_("hidden")
+                                    .name("applet_config")
+                                    .value(crate::utility::build_toml_string(&applet))
+                            });
+                            match s.delivery {
+                                crate::main_config::PageDelivery::Cgi => {
+                                    fb.input(|ib| {
+                                        ib.type_("hidden").name("action").value("add_applet")
+                                    });
+                                }
+                                crate::main_config::PageDelivery::DedicatedServer => {
+                                    fb.action("ca/add_applet.rs");
+                                }
+                            }
+                        });
+                    } else {
+                        html.body(|b| b.text("Invalid form data"));
+                    }
+                } else {
+                    html.body(|b| b.text("Invalid form data"));
                 }
+            } else {
+                html.body(|b| b.text("Invalid form data"));
             }
-            b.line_break(|lb| lb);
-            if admin {
-                match s.delivery {
-                    crate::main_config::PageDelivery::Cgi => {
-                        b.anchor(|ab| {
-                            ab.text("List pending requests");
-                            ab.href("?action=list_pending_requests");
-                            ab
-                        });
+        }
+        AppletBuildStep::FinishAppletElement => {
+            let f = s.post.form();
+            if let Some(form) = f {
+                if let Some(a) = form.get_first("applet_config") {
+                    if let Some(applet) = crate::utility::decode_toml_string(a) {
+                        let mut applet: crate::applets::AppletInstance = applet;
+                        applet.apply_form_data(form);
+                        match ca.insert_new_applet(applet).await {
+                            Ok(_) => {
+                                html.body(|b| {
+                                    b.text("Applet created");
+                                    b.line_break(|a| a);
+                                    b.anchor(|ab| {
+                                        ab.text("Back to main page");
+                                        ab.href("?");
+                                        ab
+                                    });
+                                    b
+                                });
+                            }
+                            Err(_) => {
+                                html.body(|b| {
+                                    b.text("Failed to create applet");
+                                    b.line_break(|a| a);
+                                    b.anchor(|ab| {
+                                        ab.text("Back to main page");
+                                        ab.href("?");
+                                        ab
+                                    });
+                                    b
+                                });
+                            }
+                        }
+                    } else {
+                        html.body(|b| b.text("Invalid form data"));
                     }
-                    crate::main_config::PageDelivery::DedicatedServer => {
-                        b.anchor(|ab| {
-                            ab.text("List pending requests");
-                            ab.href("ca/list.rs");
-                            ab
-                        });
-                    }
+                } else {
+                    html.body(|b| b.text("Invalid form data"));
                 }
-                b.line_break(|lb| lb);
-                match s.delivery {
-                    crate::main_config::PageDelivery::Cgi => {
-                        b.anchor(|ab| {
-                            ab.text("List all certificates");
-                            ab.href("?action=view_all_certs");
-                            ab
-                        });
-                    }
-                    crate::main_config::PageDelivery::DedicatedServer => {
-                        b.anchor(|ab| {
-                            ab.text("List all certificates");
-                            ab.href("ca/view_all_certs.rs");
-                            ab
-                        });
-                    }
-                }
-                b.line_break(|lb| lb);
-                match s.delivery {
-                    crate::main_config::PageDelivery::Cgi => {
-                        b.anchor(|ab| {
-                            ab.text("Refresh certificate search");
-                            ab.href("?action=refresh_certificate_search");
-                            ab
-                        });
-                    }
-                    crate::main_config::PageDelivery::DedicatedServer => {
-                        b.anchor(|ab| {
-                            ab.text("Refresh certificate search");
-                            ab.href("ca/refresh_certificate_search.rs");
-                            ab
-                        });
-                    }
-                }
-                b.line_break(|lb| lb);
+            } else {
+                html.body(|b| b.text("Invalid form data"));
             }
-            b
-        });
+        }
+    }
     let html = html.build();
 
     let response = hyper::Response::new("dummy");
@@ -696,22 +695,117 @@ async fn handle_ca_main_page(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
     }
 }
 
-///The main landing page for the certificate authority
-pub async fn ca_main_page(s: WebPageContext) -> WebResponse {
+///The page for showing an add applet form
+pub async fn ca_add_applet_form(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
     match std::ops::DerefMut::deref_mut(&mut pki) {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_main_page(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_add_applet_form(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
-        PkiInstance::Ca(ca) => handle_ca_main_page(ca, &s).await,
+        PkiInstance::Ca(ca) => handle_ca_add_applet_form(ca, &s).await,
+    }
+}
+
+/// The actual page function for the add applet form
+async fn handle_ca_view_applet(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
+    let mut applet_id = 0;
+    if let Some(applet_id_s) = s.get.get("id") {
+        if let Ok(v) = applet_id_s.parse::<i64>() {
+            applet_id = v;
+        } else {
+            let response = hyper::Response::new("dummy");
+            let (response, _dummybody) = response.into_parts();
+            let body = http_body_util::Full::new(hyper::body::Bytes::from("Invalid applet 1"));
+            return WebResponse {
+                response: hyper::http::Response::from_parts(response, body),
+                cookie: s.logincookie.clone(),
+            };
+        }
+    } else {
+        let response = hyper::Response::new("dummy");
+        let (response, _dummybody) = response.into_parts();
+        let body = http_body_util::Full::new(hyper::body::Bytes::from("Invalid applet 2"));
+        return WebResponse {
+            response: hyper::http::Response::from_parts(response, body),
+            cookie: s.logincookie.clone(),
+        };
+    }
+    let mut html = html::root::Html::builder();
+    html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())));
+    if let Some(userid) = ca.get_current_user(&s.user_certs).await {
+        if let Some(mut applet) = ca.medium.retrieve_applet(applet_id).await {
+            applet
+                .run_applet(&mut html, applet_id, userid, ca, s, |fb| {
+                    fb.method("POST");
+                    fb.input(|i| i.type_("hidden").name("id").value(format!("{applet_id}")));
+                    match s.delivery {
+                        crate::main_config::PageDelivery::Cgi => {
+                            fb.input(|i| i.type_("hidden").name("action").value("view_applet"));
+                        }
+                        crate::main_config::PageDelivery::DedicatedServer => {
+                            fb.action("ca/view_applet.rs");
+                        }
+                    }
+                })
+                .await;
+        } else {
+            let response = hyper::Response::new("dummy");
+            let (response, _dummybody) = response.into_parts();
+            let body = http_body_util::Full::new(hyper::body::Bytes::from("Invalid applet 3"));
+            return WebResponse {
+                response: hyper::http::Response::from_parts(response, body),
+                cookie: s.logincookie.clone(),
+            };
+        }
+    } else {
+        let response = hyper::Response::new("dummy");
+        let (response, _dummybody) = response.into_parts();
+        let body = http_body_util::Full::new(hyper::body::Bytes::from("Invalid applet 4"));
+        return WebResponse {
+            response: hyper::http::Response::from_parts(response, body),
+            cookie: s.logincookie.clone(),
+        };
+    }
+
+    let html = html.build();
+
+    let response = hyper::Response::new("dummy");
+    let (response, _dummybody) = response.into_parts();
+    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
+    WebResponse {
+        response: hyper::http::Response::from_parts(response, body),
+        cookie: s.logincookie.clone(),
+    }
+}
+
+///The page for showing an add applet form
+pub async fn ca_view_applet(s: WebPageContext) -> WebResponse {
+    let mut pki = s.pki.lock().await;
+    match std::ops::DerefMut::deref_mut(&mut pki) {
+        PkiInstance::Pki(pki) => {
+            let mut pb = s.page.clone();
+            pb.pop();
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_applet(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
+            }
+        }
+        PkiInstance::Ca(ca) => handle_ca_view_applet(ca, &s).await,
     }
 }
 
@@ -747,12 +841,14 @@ async fn ca_test_exit(s: WebPageContext) -> WebResponse {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_test_exit(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_test_exit(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_test_exit(ca, &s).await,
@@ -792,15 +888,37 @@ async fn ca_main_page2(s: WebPageContext) -> WebResponse {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_main_page2(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_main_page2(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_main_page2(ca, &s).await,
+    }
+}
+
+/// The subject of the client certificate presented for this request. Used as the
+/// actor field of an audit record; authorization has already happened against the
+/// whole certificate, so any presented certificate identifies the caller well
+/// enough to record.
+fn caller_identity(s: &WebPageContext) -> String {
+    match s.user_certs.all_certs().first() {
+        Some(cert) => {
+            let rdn: Vec<String> = cert
+                .tbs_certificate
+                .subject
+                .0
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            rdn.join(",")
+        }
+        None => "no client certificate".to_string(),
     }
 }
 
@@ -814,6 +932,7 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
             admin = true;
         }
     }
+    let actor = caller_identity(s);
 
     let mut allowed_to_revoke = false;
 
@@ -823,15 +942,51 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
 
     let mut revoked = false;
 
+    if !allowed_to_revoke {
+        service::log::warn!(
+            "Refused a revocation request on {} (caller presented no admin certificate)",
+            ca.config.get_pki_name()
+        );
+        // The serial the caller was reaching for, if the form carried one; `form`
+        // hands out borrowed text, so it is owned before the audit write.
+        let refused_serial = s
+            .post
+            .form()
+            .and_then(|f| f.get_first("serial").map(|serial| serial.to_string()));
+        ca.audit_record(
+            s,
+            &actor,
+            "revoke",
+            refused_serial.as_deref(),
+            "refused: no admin certificate",
+        )
+        .await;
+    }
+
     if allowed_to_revoke {
         let p = &s.post;
         if let Some(form) = p.form() {
-            if let Some(ids) = form.get_first("id") {
-                if let Ok(id) = ids.parse::<usize>() {
+            if let Some(serialhex) = form.get_first("serial") {
+                let serial: Result<Vec<u8>, std::num::ParseIntError> =
+                    crate::utility::decode_hex(serialhex);
+                if let Ok(serial) = serial {
                     if let Some(reasona) = form.get_first("reason") {
                         if let Ok(reason) = reasona.parse::<u8>() {
-                            let form_data = ca_common::RevokeFormData { id, reason };
+                            let form_data = ca_common::RevokeFormData { serial, reason };
                             revoked = ca.revoke_certificate(form_data).await.is_ok();
+                            service::log::info!(
+                                "Revoke reason {reason} on serial {serialhex} on {} {}",
+                                ca.config.get_pki_name(),
+                                if revoked { "succeeded" } else { "FAILED" }
+                            );
+                            ca.audit_record(
+                                s,
+                                &actor,
+                                "revoke",
+                                Some(serialhex),
+                                if revoked { "ok" } else { "failed" },
+                            )
+                            .await;
                         }
                     }
                 }
@@ -852,12 +1007,25 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
                 } else {
                     b.text("Failed to revoke certificate").line_break(|a| a);
                 }
-                b.anchor(|ab| {
-                    ab.text("Back to all certificates");
-                    ab.href("./view_all_certs.rs");
-                    ab
-                })
-                .line_break(|a| a);
+                match s.delivery {
+                    crate::main_config::PageDelivery::Cgi => {
+                        b.anchor(|ab| {
+                            ab.text("Back to all certificates");
+                            ab.href("?action=view_all_certs");
+                            ab
+                        })
+                        .line_break(|a| a);
+                    }
+                    crate::main_config::PageDelivery::DedicatedServer => {
+                        b.anchor(|ab| {
+                            ab.text("Back to all certificates");
+                            ab.href("./view_all_certs.rs");
+                            ab
+                        })
+                        .line_break(|a| a);
+                    }
+                }
+
                 b.anchor(|ab| {
                     ab.text("Back to main page");
                     ab.href("?");
@@ -885,12 +1053,78 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
 
     let mut myserial = String::new();
 
+    // Rejecting a request is an operator action. Without this check anyone who learns a
+    // pending request's serial could destroy that customer's request and replace the
+    // reason text the customer is shown.
+    let mut admin = false;
+    let cs = s.user_certs.all_certs();
+    for cert in cs {
+        if ca.is_admin(cert).await {
+            admin = true;
+        }
+    }
+
+    if !admin {
+        ca.audit_record(
+            s,
+            &caller_identity(s),
+            "reject",
+            s.get.get("serial").map(String::as_str),
+            "refused: no admin certificate",
+        )
+        .await;
+        let mut html = html::root::Html::builder();
+        html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
+            .body(|b| {
+                b.text("You are not allowed to reject this request")
+                    .line_break(|a| a)
+            });
+        let html = html.build();
+
+        let response = hyper::Response::new("dummy");
+        let (mut response, _dummybody) = response.into_parts();
+        response.status = hyper::http::StatusCode::FORBIDDEN;
+        let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
+        return WebResponse {
+            response: hyper::http::Response::from_parts(response, body),
+            cookie: s.logincookie.clone(),
+        };
+    }
+
     if let Some(serialhex) = s.get.get("serial") {
         let serial: Result<Vec<u8>, std::num::ParseIntError> =
             crate::utility::decode_hex(serialhex.as_str());
         if let Ok(serial) = serial {
-            let reject = s.get.get("rejection").unwrap();
-            csr_check = ca.reject_csr_by_serial(serial, reject).await;
+            let reject = s
+                .get
+                .get("rejection")
+                .cloned()
+                .unwrap_or_else(|| "No reason given".to_string());
+            csr_check = match &ca.config.sign_method {
+                CertificateSigningMethod::Https(_) => {
+                    ca.reject_csr_by_serial(serial, &reject).await
+                }
+                CertificateSigningMethod::Ssh(_) => {
+                    ca.reject_ssh_request_by_serial(serial, &reject).await
+                }
+            };
+            service::log::info!(
+                "Rejection of request serial {serialhex} on {} {}",
+                ca.config.get_pki_name(),
+                if csr_check.is_ok() {
+                    "recorded"
+                } else {
+                    "FAILED"
+                }
+            );
+            ca.audit_record(
+                s,
+                &caller_identity(s),
+                "reject",
+                Some(serialhex.as_str()),
+                if csr_check.is_ok() { "ok" } else { "failed" },
+            )
+            .await;
         }
     }
 
@@ -950,19 +1184,21 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
 }
 
 /// Reject a csr with a specified reason
-async fn ca_reject_request(s: WebPageContext) -> WebResponse {
+pub async fn ca_reject_request(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
     match std::ops::DerefMut::deref_mut(&mut pki) {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_reject_request(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_reject_request(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_reject_request(ca, &s).await,
@@ -970,19 +1206,21 @@ async fn ca_reject_request(s: WebPageContext) -> WebResponse {
 }
 
 /// Revoke a certificate
-async fn ca_revoke_certificate(s: WebPageContext) -> WebResponse {
+pub async fn ca_revoke_certificate(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
     match std::ops::DerefMut::deref_mut(&mut pki) {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_revoke_certificate(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_revoke_certificate(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_revoke_certificate(ca, &s).await,
@@ -1009,54 +1247,174 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                     CertificateSigningMethod::Https(_) => {
                         if let Some(csrr) = ca.get_csr_by_serial(serial.clone()).await {
                             use der::Encode;
-                            let (_, der) = der::Document::from_pem(&csrr.cert).unwrap();
-                            let der = der.to_der().unwrap();
-                            let csr_der = rustls_pki_types::CertificateSigningRequestDer::from(der);
-                            let a = rcgen::CertificateSigningRequestParams::from_der(&csr_der);
-                            match a {
-                                Ok(csr) => {
-                                    service::log::info!("Ready to sign the csr");
-                                    let ca_cert = ca.root_ca_cert().unwrap();
-                                    if let CertificateSigningMethod::Https(m) =
-                                        ca.config.sign_method
+                            let parsed = der::Document::from_pem(&csrr.cert)
+                                .map(|(_label, doc)| doc.to_der())
+                                .map_err(|_| ());
+                            match parsed {
+                                Ok(Ok(der)) => {
+                                    let csr_der =
+                                        rustls_pki_types::CertificateSigningRequestDer::from(der);
+                                    match rcgen::CertificateSigningRequestParams::from_der(&csr_der)
                                     {
-                                        let cert_to_sign = CaCertificateToBeSigned {
-                                            algorithm: m,
-                                            medium: ca.medium.clone(),
-                                            csr,
-                                            keypair: None,
-                                            name: "".into(),
-                                            serial: serial.clone(),
-                                        };
-                                        let cert = ca_cert
-                                            .sign_csr(
-                                                cert_to_sign,
-                                                ca,
-                                                serial.clone(),
-                                                time::Duration::days(365),
-                                            )
-                                            .unwrap();
-                                        let id =
-                                            ca.get_id_from_serial(serial.clone()).await.unwrap();
-                                        let der = cert.contents();
-                                        if let Ok(der) = der {
-                                            if ca.mark_csr_done(id).await.is_ok() {
-                                                ca.save_user_cert(id, &der, None).await;
-                                                csr_check = Ok(der);
+                                        Ok(mut csr) => {
+                                            // Never hand a customer a certificate that
+                                            // outranks the authority that issued it.
+                                            if let Err(e) = csr_policy_check(&mut csr) {
+                                                service::log::error!(
+                                                    "Refusing to sign a request that violates \
+                                                     the issuance policy: {}",
+                                                    e
+                                                );
+                                                csr_check =
+                                                    Err(CertificateSigningError::UnableToSign);
+                                            } else {
+                                                service::log::info!(
+                                                    "Ready to sign request serial {} on {}",
+                                                    crate::utility::encode_hex(&serial),
+                                                    ca.config.get_pki_name()
+                                                );
+                                                match ca.root_ca_cert() {
+                                                    Ok(ca_cert) => {
+                                                        if let CertificateSigningMethod::Https(m) =
+                                                            ca.config.sign_method
+                                                        {
+                                                            let cert_to_sign =
+                                                                CaCertificateToBeSigned {
+                                                                    algorithm: m,
+                                                                    medium: ca.medium.clone(),
+                                                                    csr,
+                                                                    keypair: None,
+                                                                    name: "".into(),
+                                                                    serial: serial.clone(),
+                                                                };
+                                                            match ca_cert.sign_csr(
+                                                                cert_to_sign,
+                                                                ca,
+                                                                serial.clone(),
+                                                                time::Duration::days(365),
+                                                            ) {
+                                                                Some(cert) => {
+                                                                    let der = cert.contents();
+                                                                    if let Ok(der) = der {
+                                                                        if let Some(id) = ca
+                                                                            .get_id_from_serial(
+                                                                                serial.clone(),
+                                                                            )
+                                                                            .await
+                                                                        {
+                                                                            if ca
+                                                                                .issue_certificate(
+                                                                                    id, &der,
+                                                                                )
+                                                                                .await
+                                                                                .is_ok()
+                                                                            {
+                                                                                csr_check = Ok(der);
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                None => {
+                                                                    service::log::error!(
+                                                                        "Unable to sign the csr"
+                                                                    );
+                                                                    csr_check = Err(
+                                                                        CertificateSigningError::
+                                                                            UnableToSign,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        service::log::error!(
+                                                            "No ca certificate available to sign \
+                                                             with: {:?}",
+                                                            e
+                                                        );
+                                                        csr_check = Err(
+                                                            CertificateSigningError::UnableToSign,
+                                                        );
+                                                    }
+                                                }
                                             }
+                                        }
+                                        Err(e) => {
+                                            service::log::error!(
+                                                "Error decoding csr to sign: {:?}",
+                                                e
+                                            );
+                                            csr_check = Err(CertificateSigningError::UnableToSign);
                                         }
                                     }
                                 }
-                                Err(e) => {
-                                    service::log::error!("Error decoding csr to sign: {:?}", e);
+                                _ => {
+                                    service::log::error!("Stored csr could not be read as pem");
+                                    csr_check = Err(CertificateSigningError::UnableToSign);
                                 }
                             }
                         }
                     }
-                    CertificateSigningMethod::Ssh(_) => todo!(),
+                    CertificateSigningMethod::Ssh(_) => {
+                        if let Some(sshr) = ca.get_ssh_request_by_serial(serial.clone()).await {
+                            let signed = ca.root_ca_cert().ok().and_then(|ca_cert| {
+                                ca_cert.sign_ssh_request(
+                                    &sshr,
+                                    &serial,
+                                    time::Duration::days(ca.config.days as i64),
+                                )
+                            });
+                            match signed {
+                                Some(cert) => {
+                                    service::log::info!("Ready to save the signed ssh certificate");
+                                    // Ssh certificates are stored in openssh format, not der
+                                    let contents = cert.contents();
+                                    if let Ok(contents) = contents {
+                                        if let Some(id) =
+                                            ca.get_id_from_serial(serial.clone()).await
+                                        {
+                                            if ca.issue_ssh_certificate(id, &contents).await.is_ok()
+                                            {
+                                                csr_check = Ok(contents);
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    service::log::error!("Error signing ssh request");
+                                    csr_check = Err(CertificateSigningError::UnableToSign);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // One audit record for every trip through this endpoint, whether the signing
+    // succeeded, was refused, or failed halfway. `csr_check` is the final word on
+    // the outcome at this point.
+    {
+        let action = match &ca.config.sign_method {
+            CertificateSigningMethod::Https(_) => "issue",
+            CertificateSigningMethod::Ssh(_) => "issue-ssh",
+        };
+        let result = if !admin {
+            "refused: no admin certificate"
+        } else if csr_check.is_ok() {
+            "ok"
+        } else {
+            "failed"
+        };
+        ca.audit_record(
+            s,
+            &caller_identity(s),
+            action,
+            s.get.get("serial").map(String::as_str),
+            result,
+        )
+        .await;
     }
 
     let mut html = html::root::Html::builder();
@@ -1084,11 +1442,22 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                     }
                 },
             }
-            b.anchor(|ab| {
-                ab.text("List pending requests");
-                ab.href("list.rs");
-                ab
-            });
+            match s.delivery {
+                crate::main_config::PageDelivery::Cgi => {
+                    b.anchor(|ab| {
+                        ab.text("List pending requests");
+                        ab.href("?action=list_pending_requests");
+                        ab
+                    });
+                }
+                crate::main_config::PageDelivery::DedicatedServer => {
+                    b.anchor(|ab| {
+                        ab.text("List pending requests");
+                        ab.href("ca/list.rs");
+                        ab
+                    });
+                }
+            }
             b.line_break(|lb| lb);
             b
         });
@@ -1111,12 +1480,14 @@ pub async fn ca_sign_request(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_sign_request(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_sign_request(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_sign_request(ca, &s).await,
@@ -1145,166 +1516,285 @@ async fn handle_ca_list_https_requests(ca: &mut Ca, s: &WebPageContext) -> WebRe
         None
     };
 
+    // Reading every pending request is operator work. This page is reachable without a
+    // certificate, and the scan loads the pem of every request in the system while holding
+    // the one lock that serialises the whole authority, so it only runs for an operator now.
     let mut csr_list: Vec<(CsrRequest, Vec<u8>)> = Vec::new();
-    ca.csr_processing(|_index, csr, serial| {
-        csr_list.push((csr, serial));
-    })
-    .await;
+    if admin {
+        ca.csr_processing(|_index, csr, serial| {
+            csr_list.push((csr, serial));
+        })
+        .await;
+    }
 
     let mut html = html::root::Html::builder();
-    html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
-        .body(|b| {
-            if let Some(serial) = s.get.get("serial") {
-                if let Some(csrr) = csrr {
-                    let serials = crate::utility::encode_hex(&csrr.sn);
-                    use der::DecodePem;
-                    let csr = x509_cert::request::CertReq::from_pem(&csrr.cert);
-                    if let Ok(csr) = csr {
-                        let csr_names: Vec<String> = csr
-                            .info
-                            .subject
-                            .0
-                            .iter()
-                            .map(|n| format!("{}", n))
-                            .collect();
-                        let t = csr_names.join(", ");
-                        b.anchor(|ab| {
-                            ab.text("Back to all requests");
-                            match s.delivery {
-                                crate::main_config::PageDelivery::Cgi => {
-                                    ab.href("?action=list_pending_requests")
-                                }
-                                crate::main_config::PageDelivery::DedicatedServer => {
-                                    ab.href("list.rs")
-                                }
-                            };
-                            ab
-                        })
-                        .line_break(|a| a);
-                        b.text(t).line_break(|a| a);
-                        b.text(format!("Name: {}", csrr.name)).line_break(|a| a);
-                        b.text(format!("Email: {}", csrr.email)).line_break(|a| a);
-                        b.text(format!("Phone: {}", csrr.phone)).line_break(|a| a);
-                        for attr in csr.info.attributes.iter() {
-                            for p in attr.values.iter() {
-                                let pa = cert_common::CsrAttribute::with_oid_and_any(
-                                    Oid::from_const(attr.oid),
-                                    p.to_owned(),
-                                );
-                                if let Some(pa) = pa {
-                                    match pa {
-                                        cert_common::CsrAttribute::ExtendedKeyUsage(ek) => {
-                                            for key_use in ek {
-                                                b.text(format!("\tUsage: {:?}", key_use))
-                                                    .line_break(|a| a);
+    html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())));
+    html.body(|b| {
+        b.division(|d| {
+            d.class("container");
+
+            d.header(|h| {
+                h.division(|logo_div| {
+                    logo_div.class("logo");
+                    logo_div.division(|d| d.class("logo-icon").text("🔐"));
+                    logo_div.division(|d| d.class("logo-text")
+                        .heading_1(|h|h.text("Certificate Authority"))
+                        .paragraph(|p|p.text("Admin Portal")));
+                    logo_div
+                });
+                h.division(|header_actions| {
+                    header_actions.class("header-actions");
+                    header_actions.division(|user_profile| {
+                        user_profile.class("user-profile")
+                            .division(|user_avatar| {
+                                user_avatar.class("user-avatar").text("AD")
+                            })
+                            .division(|div| {
+                                div.division(|div| div.style("font-weight: 600; font-size: 14px;").text("Admin User"))
+                                    .division(|div|div.style("font-size: 12px; color: #718096;").text("Super Admin"))
+                            })
+                    });
+                    header_actions
+                });
+                h
+            });
+
+            // Main content area
+            d.division(|content| {
+                content.class("content-area");
+
+                if admin {
+                    if let Some(serial) = s.get.get("serial") {
+                        // Single CSR Detail View
+                        if let Some(csrr) = csrr {
+                            let serials = crate::utility::encode_hex(&csrr.sn);
+                            use der::DecodePem;
+                            let csr = x509_cert::request::CertReq::from_pem(&csrr.cert);
+                            if let Ok(csr) = csr {
+                                let csr_names: Vec<String> = csr
+                                    .info
+                                    .subject
+                                    .0
+                                    .iter()
+                                    .map(|n| format!("{}", n))
+                                    .collect();
+                                let t = csr_names.join(", ");
+
+                                // Page header
+                                content.division(|header| {
+                                    header.class("page-header");
+                                    header.heading_2(|h2| {
+                                        h2.class("page-title").text("Review Certificate Request")
+                                    });
+                                    header.anchor(|a| {
+                                        a.class("btn btn-secondary").text("← Back to All Requests");
+                                        match s.delivery {
+                                            crate::main_config::PageDelivery::Cgi => {
+                                                a.href("?")
                                             }
-                                        }
-                                        cert_common::CsrAttribute::ChallengePassword(p) => {
-                                            b.text(format!("\tChallenge password: {}", p))
-                                                .line_break(|a| a);
-                                        }
-                                        cert_common::CsrAttribute::UnstructuredName(n) => {
-                                            b.text(format!("\tChallenge name: {}", n))
-                                                .line_break(|a| a);
-                                        }
-                                        cert_common::CsrAttribute::Unrecognized(oid, _a) => {
-                                            b.text(format!("\tUnrecognized: {:?}", oid))
-                                                .line_break(|a| a);
-                                        }
+                                            crate::main_config::PageDelivery::DedicatedServer => {
+                                                a.href("list.rs")
+                                            }
+                                        };
+                                        a
+                                    });
+                                    header
+                                });
+
+                                // CSR Card
+                                content.division(|card| {
+                                    card.class("csr-card");
+
+                                    // Header section
+                                    card.division(|header| {
+                                        header.class("csr-header");
+                                        header.division(|subject| {
+                                            subject
+                                                .class("csr-subject")
+                                                .text(crate::utility::escape_html(&t))
+                                        });
+                                        header
+                                    });
+
+                                    // Requestor Information
+                                    card.division(|info| {
+                                        info.class("section-title").text("Requestor Information")
+                                    });
+
+                                    card.division(|row| {
+                                        row.class("info-row");
+                                        row.division(|label| label.class("info-label").text("Name:"));
+                                        row.division(|value| {
+                                            value
+                                                .class("info-value")
+                                                .text(crate::utility::escape_html(&csrr.name))
+                                        });
+                                        row
+                                    });
+
+                                    card.division(|row| {
+                                        row.class("info-row");
+                                        row.division(|label| label.class("info-label").text("Email:"));
+                                        row.division(|value| {
+                                            value
+                                                .class("info-value")
+                                                .text(crate::utility::escape_html(&csrr.email))
+                                        });
+                                        row
+                                    });
+
+                                    card.division(|row| {
+                                        row.class("info-row");
+                                        row.division(|label| label.class("info-label").text("Phone:"));
+                                        row.division(|value| {
+                                            value
+                                                .class("info-value")
+                                                .text(crate::utility::escape_html(&csrr.phone))
+                                        });
+                                        row
+                                    });
+
+                                    // Certificate Attributes
+                                    let has_attributes = !csr.info.attributes.is_empty();
+                                    if has_attributes {
+                                        card.division(|title| {
+                                            title.class("section-title").text("Certificate Attributes")
+                                        });
+
+                                        card.division(|attr_container| {
+                                            attr_container.class("attribute-list");
+
+                                            for attr in csr.info.attributes.iter() {
+                                                for p in attr.values.iter() {
+                                                    let pa = cert_common::CsrAttribute::with_oid_and_any(
+                                                        Oid::from_const(attr.oid),
+                                                        p.to_owned(),
+                                                    );
+                                                    if let Some(pa) = pa {
+                                                        match pa {
+                                                            cert_common::CsrAttribute::ExtendedKeyUsage(ek) => {
+                                                                for key_use in ek {
+                                                                    attr_container.division(|item| {
+                                                                        item.class("attribute-item")
+                                                                            .text(format!("Usage: {:?}", key_use))
+                                                                    });
+                                                                }
+                                                            }
+                                                            cert_common::CsrAttribute::ChallengePassword(p) => {
+                                                                attr_container.division(|item| {
+                                                                    item.class("attribute-item")
+                                                                        .text(format!("Challenge Password: {}", p))
+                                                                });
+                                                            }
+                                                            cert_common::CsrAttribute::UnstructuredName(n) => {
+                                                                attr_container.division(|item| {
+                                                                    item.class("attribute-item")
+                                                                        .text(format!("Challenge Name: {}", n))
+                                                                });
+                                                            }
+                                                            cert_common::CsrAttribute::Unrecognized(oid, _a) => {
+                                                                attr_container.division(|item| {
+                                                                    item.class("attribute-item")
+                                                                        .text(format!("Unrecognized Attribute: {:?}", oid))
+                                                                });
+                                                            }
+                                                        }
+                                                    } else {
+                                                        attr_container.division(|item| {
+                                                            item.class("attribute-item")
+                                                                .text(format!("Attribute {} not processed", attr.oid))
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            attr_container
+                                        });
                                     }
-                                } else {
-                                    b.text(format!(
-                                        "Attribute {} {:02x?} not processed",
-                                        attr.oid, p
-                                    ))
-                                    .line_break(|a| a);
-                                }
+
+                                    // Action buttons
+                                    card.division(|actions| {
+                                        actions.class("action-section");
+                                        actions.anchor(|a| {
+                                            a.class("btn btn-primary").text("✅ Sign This Request");
+                                            match s.delivery {
+                                                crate::main_config::PageDelivery::Cgi => {
+                                                    a.href(format!("?action=request_sign&serial={}", serials))
+                                                }
+                                                crate::main_config::PageDelivery::DedicatedServer => {
+                                                    a.href(format!("request_sign.rs?serial={}", serials))
+                                                }
+                                            };
+                                            a
+                                        });
+                                        actions
+                                    });
+
+                                    card
+                                });
+
+                                // Rejection Form
+                                content.division(|reject_container| {
+                                    reject_container.class("reject-form");
+                                    reject_container.division(|title| {
+                                        title.class("section-title").text("Reject Request")
+                                    });
+                                    reject_container.form(|f| {
+                                        match s.delivery {
+                                            crate::main_config::PageDelivery::Cgi => {
+                                                f.input(|i| {
+                                                    i.type_("hidden")
+                                                        .id("action")
+                                                        .name("action")
+                                                        .value("request_reject")
+                                                });
+                                            }
+                                            crate::main_config::PageDelivery::DedicatedServer => {
+                                                f.action("request_reject.rs");
+                                            }
+                                        };
+
+                                        f.input(|i| {
+                                            i.type_("hidden").id("serial").name("serial").value(serials)
+                                        });
+
+                                        f.division(|form_group| {
+                                            form_group.class("form-group");
+                                            form_group.label(|label| {
+                                                label.for_("rejection").text("Rejection Reason")
+                                            });
+                                            form_group.input(|i| {
+                                                i.type_("text")
+                                                    .id("rejection")
+                                                    .name("rejection")
+                                                    .placeholder("Provide a reason for rejection")
+                                                    .required("")
+                                            });
+                                            form_group
+                                        });
+
+                                        f.input(|i| {
+                                            i.type_("submit")
+                                                .value("❌ Reject This Request")
+                                                .class("btn btn-danger")
+                                        });
+
+                                        f
+                                    });
+
+                                    reject_container
+                                });
                             }
                         }
-                        b.anchor(|ab| {
-                            ab.text("Sign this request");
-                            match s.delivery {
-                                crate::main_config::PageDelivery::Cgi => {
-                                    ab.href(format!("?action=request_sign&serial={}", serials))
-                                }
-                                crate::main_config::PageDelivery::DedicatedServer => {
-                                    ab.href(format!("request_sign.rs?serial={}", serials))
-                                }
-                            };
-                            ab
-                        })
-                        .line_break(|a| a);
-                        b.form(|f| {
-                            match s.delivery {
-                                crate::main_config::PageDelivery::Cgi => {
-                                    f.action("?action=request_reject")
-                                }
-                                crate::main_config::PageDelivery::DedicatedServer => {
-                                    f.action("request_reject.rs")
-                                }
-                            };
-                            f.text("Reject reason")
-                                .line_break(|a| a)
-                                .input(|i| {
-                                    i.type_("hidden").id("serial").name("serial").value(serials)
-                                })
-                                .input(|i| i.type_("text").id("rejection").name("rejection"))
-                                .line_break(|a| a);
-                            f.input(|i| i.type_("submit").value("Reject this request"))
-                                .line_break(|a| a);
-                            f
-                        });
                     }
                 }
-            } else if admin {
-                b.text("List all pending requests");
-                b.line_break(|a| a);
-                let mut index_shown = 0;
-                for (csrr, serial) in csr_list {
-                    use der::DecodePem;
-                    let csr = x509_cert::request::CertReq::from_pem(&csrr.cert);
-                    if let Ok(csr) = csr {
-                        if index_shown > 0 {
-                            b.thematic_break(|a| a);
-                        }
-                        index_shown += 1;
-                        let csr_names: Vec<String> = csr
-                            .info
-                            .subject
-                            .0
-                            .iter()
-                            .map(|n| format!("{}", n))
-                            .collect();
-                        let t = csr_names.join(", ");
-                        let serials = crate::utility::encode_hex(&serial);
-                        b.anchor(|ab| {
-                            ab.text("View this request");
-                            match s.delivery {
-                                crate::main_config::PageDelivery::Cgi => ab.href(format!(
-                                    "?action=list_pending_requests&serial={}",
-                                    serials
-                                )),
-                                crate::main_config::PageDelivery::DedicatedServer => {
-                                    ab.href(format!("list.rs?serial={}", serials))
-                                }
-                            };
-                            ab
-                        })
-                        .line_break(|a| a);
-                        b.text(t).line_break(|a| a);
-                        b.text(format!("Name: {}", csrr.name)).line_break(|a| a);
-                        b.text(format!("Email: {}", csrr.email)).line_break(|a| a);
-                        b.text(format!("Phone: {}", csrr.phone)).line_break(|a| a);
-                    }
-                }
-                b.anchor(|ab| {
-                    ab.text("Back to main page");
-                    ab.href("?");
-                    ab
-                });
-            }
-            b
+
+                content
+            });
+
+            d
         });
+        b
+    });
     let html = html.build();
 
     let response = hyper::Response::new("dummy");
@@ -1324,12 +1814,14 @@ pub async fn ca_list_https_requests(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_list_https_requests(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_list_https_requests(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_list_https_requests(ca, &s).await,
@@ -1359,17 +1851,26 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
         None
     };
 
-    let mut csr_list: Vec<(SshRequest, u64)> = Vec::new();
-    ca.ssh_processing(|_index, csr, id| {
-        csr_list.push((csr, id));
-    })
-    .await;
+    // Same as the https list: enumerating every request is operator work and must not be
+    // triggered by an unauthenticated request.
+    let mut csr_list: Vec<(SshRequest, i64)> = Vec::new();
+    if admin {
+        ca.ssh_processing(|_index, csr, id| {
+            csr_list.push((csr, id));
+        })
+        .await;
+    }
 
     let mut html = html::root::Html::builder();
     html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
         .body(|b| {
-            if let Some(id) = s.get.get("id") {
+            // This is the operator's request queue. The https equivalent already required an
+            // operator here; without it anyone who knew a serial could read another
+            // customer's name, email, phone and principals. Customers follow up on their own
+            // request through view_cert.rs instead.
+            if admin && s.get.contains_key("serial") {
                 if let Some(csrr) = csrr {
+                    let serials = crate::utility::encode_hex(&csrr.sn);
                     b.anchor(|ab| {
                         ab.text("Back to all requests");
                         match s.delivery {
@@ -1383,9 +1884,18 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         ab
                     })
                     .line_break(|a| a);
-                    b.text(format!("Name: {}", csrr.name)).line_break(|a| a);
-                    b.text(format!("Email: {}", csrr.email)).line_break(|a| a);
-                    b.text(format!("Phone: {}", csrr.phone)).line_break(|a| a);
+                    b.text(format!("Name: {}", crate::utility::escape_html(&csrr.name)))
+                        .line_break(|a| a);
+                    b.text(format!(
+                        "Email: {}",
+                        crate::utility::escape_html(&csrr.email)
+                    ))
+                    .line_break(|a| a);
+                    b.text(format!(
+                        "Phone: {}",
+                        crate::utility::escape_html(&csrr.phone)
+                    ))
+                    .line_break(|a| a);
                     if let Ok(u) = csrr.usage.try_into() {
                         let u: ssh_key::certificate::CertType = u;
                         b.text(format!("Certificate Usage: {:?}", u))
@@ -1394,21 +1904,52 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
                         b.text("Certificate Usage is invalid!").line_break(|a| a);
                     }
                     for p in &csrr.principals {
-                        b.text(format!("Principal: {}", p)).line_break(|a| a);
+                        b.text(format!("Principal: {}", crate::utility::escape_html(p)))
+                            .line_break(|a| a);
                     }
-                    b.text(format!("Comment: {}", csrr.comment))
-                        .line_break(|a| a);
-                    b.anchor(|ab| {
-                        ab.text("Sign this request");
-                        ab.href(format!("{}{}ca/request_sign.rs?id={}", s.proxy, pki, id));
-                        ab
-                    })
+                    b.text(format!(
+                        "Comment: {}",
+                        crate::utility::escape_html(&csrr.comment)
+                    ))
                     .line_break(|a| a);
+                    match s.delivery {
+                        crate::main_config::PageDelivery::Cgi => {
+                            b.anchor(|ab| {
+                                ab.text("Sign this request");
+                                ab.href(format!("?action=request_sign&serial={serials}"));
+                                ab
+                            })
+                            .line_break(|a| a);
+                        }
+                        crate::main_config::PageDelivery::DedicatedServer => {
+                            b.anchor(|ab| {
+                                ab.text("Sign this request");
+                                ab.href(format!(
+                                    "{}{}ca/request_sign.rs?serial={}",
+                                    s.proxy, pki, serials
+                                ));
+                                ab
+                            })
+                            .line_break(|a| a);
+                        }
+                    }
                     b.form(|f| {
-                        f.action(format!("{}{}ca/request_reject.rs", s.proxy, pki));
+                        match s.delivery {
+                            crate::main_config::PageDelivery::Cgi => {
+                                f.action("?action=request_reject")
+                            }
+                            crate::main_config::PageDelivery::DedicatedServer => {
+                                f.action("request_reject.rs")
+                            }
+                        };
                         f.text("Reject reason")
                             .line_break(|a| a)
-                            .input(|i| i.type_("hidden").id("id").name("id").value(id.to_string()))
+                            .input(|i| {
+                                i.type_("hidden")
+                                    .id("serial")
+                                    .name("serial")
+                                    .value(serials.clone())
+                            })
                             .input(|i| i.type_("text").id("rejection").name("rejection"))
                             .line_break(|a| a);
                         f.input(|i| i.type_("submit").value("Reject this request"))
@@ -1419,19 +1960,39 @@ async fn handle_ca_list_ssh_requests(ca: &mut Ca, s: &WebPageContext) -> WebResp
             } else if admin {
                 b.text("List all pending requests");
                 b.line_break(|a| a);
-                for (index_shown, (csrr, id)) in csr_list.into_iter().enumerate() {
+                for (index_shown, (csrr, _id)) in csr_list.into_iter().enumerate() {
                     if index_shown > 0 {
                         b.thematic_break(|a| a);
                     }
+                    let serials = crate::utility::encode_hex(&csrr.sn);
                     b.anchor(|ab| {
                         ab.text("View this request");
-                        ab.href(format!("{}{}ca/list.rs?id={}", s.proxy, pki, id));
+                        match s.delivery {
+                            crate::main_config::PageDelivery::Cgi => {
+                                ab.href(format!(
+                                    "?action=list_pending_requests&serial={}",
+                                    serials
+                                ));
+                            }
+                            crate::main_config::PageDelivery::DedicatedServer => {
+                                ab.href(format!("list.rs?serial={}", serials));
+                            }
+                        };
                         ab
                     })
                     .line_break(|a| a);
-                    b.text(format!("Name: {}", csrr.name)).line_break(|a| a);
-                    b.text(format!("Email: {}", csrr.email)).line_break(|a| a);
-                    b.text(format!("Phone: {}", csrr.phone)).line_break(|a| a);
+                    b.text(format!("Name: {}", crate::utility::escape_html(&csrr.name)))
+                        .line_break(|a| a);
+                    b.text(format!(
+                        "Email: {}",
+                        crate::utility::escape_html(&csrr.email)
+                    ))
+                    .line_break(|a| a);
+                    b.text(format!(
+                        "Phone: {}",
+                        crate::utility::escape_html(&csrr.phone)
+                    ))
+                    .line_break(|a| a);
                 }
                 b.anchor(|ab| {
                     ab.text("Back to main page");
@@ -1460,55 +2021,17 @@ async fn ca_list_ssh_requests(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_list_ssh_requests(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_list_ssh_requests(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_list_ssh_requests(ca, &s).await,
-    }
-}
-
-fn do_show_revoked(
-    b: &mut html::root::builders::BodyBuilder,
-    r: Option<ocsp::response::CrlReason>,
-) {
-    if let Some(r) = r {
-        match r {
-            ocsp::response::CrlReason::OcspRevokeUnspecified => {
-                b.text("REVOKED: Unspecified reason").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeKeyCompromise => {
-                b.text("REVOKED: Key compromised").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeCaCompromise => {
-                b.text("REVOKED: Ca compromised").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeAffChanged => {
-                b.text("REVOKED: Affinity changed").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeSuperseded => {
-                b.text("REVOKED: Superseded").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeCessOperation => {
-                b.text("REVOKED: Cessation of operations").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeCertHold => {
-                b.text("REVOKED: Certificate hold").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeRemoveFromCrl => {
-                b.text("REVOKED: Removed from crl").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokePrivWithdrawn => {
-                b.text("REVOKED: Privilege withdrawn").line_break(|a| a);
-            }
-            ocsp::response::CrlReason::OcspRevokeAaCompromise => {
-                b.text("REVOKED: AA Compromised").line_break(|a| a);
-            }
-        }
     }
 }
 
@@ -1522,10 +2045,10 @@ async fn handle_ca_view_all_certs(ca: &mut Ca, s: &WebPageContext) -> WebRespons
         }
     }
 
-    const RESULTS_PER_PAGE: usize = 10;
+    const RESULTS_PER_PAGE: i64 = 10;
 
     let page = if let Some(p) = s.get.get("page") {
-        if let Ok(p) = p.parse::<usize>() {
+        if let Ok(p) = p.parse::<i64>() {
             p
         } else {
             0
@@ -1568,11 +2091,22 @@ async fn handle_ca_view_all_certs(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     b.text(format!("Subject: {}", c.cert.tbs_certificate.subject))
                         .line_break(|a| a);
                     let serial = crate::utility::encode_hex(&c.serial);
-                    b.anchor(|ab| {
-                        ab.text("View details");
-                        ab.href(format!("view_cert.rs?serial={}", serial));
-                        ab
-                    });
+                    match s.delivery {
+                        crate::main_config::PageDelivery::Cgi => {
+                            b.anchor(|ab| {
+                                ab.text("View details");
+                                ab.href(format!("?action=view_cert&serial={}", serial));
+                                ab
+                            });
+                        }
+                        crate::main_config::PageDelivery::DedicatedServer => {
+                            b.anchor(|ab| {
+                                ab.text("View details");
+                                ab.href(format!("view_cert.rs?serial={}", serial));
+                                ab
+                            });
+                        }
+                    }
                     b.line_break(|lb| lb);
                     do_show_revoked(b, c.revoked);
                     b.text(format!(
@@ -1584,20 +2118,44 @@ async fn handle_ca_view_all_certs(ca: &mut Ca, s: &WebPageContext) -> WebRespons
             }
             b.thematic_break(|a| a);
             if page > 0 {
-                b.anchor(|ab| {
-                    ab.text("Prev page");
-                    ab.href(format!("./view_all_certs.rs?page={}", page - 1));
-                    ab
-                })
-                .line_break(|a| a);
+                match s.delivery {
+                    crate::main_config::PageDelivery::Cgi => {
+                        b.anchor(|ab| {
+                            ab.text("Prev page");
+                            ab.href(format!("?action=view_all_certs&page={}", page - 1));
+                            ab
+                        })
+                        .line_break(|a| a);
+                    }
+                    crate::main_config::PageDelivery::DedicatedServer => {
+                        b.anchor(|ab| {
+                            ab.text("Prev page");
+                            ab.href(format!("./view_all_certs.rs?page={}", page - 1));
+                            ab
+                        })
+                        .line_break(|a| a);
+                    }
+                }
             }
             if ((page + 1) * RESULTS_PER_PAGE) < cert_count {
-                b.anchor(|ab| {
-                    ab.text("Next page");
-                    ab.href(format!("./view_all_certs.rs?page={}", page + 1));
-                    ab
-                })
-                .line_break(|a| a);
+                match s.delivery {
+                    crate::main_config::PageDelivery::Cgi => {
+                        b.anchor(|ab| {
+                            ab.text("Next page");
+                            ab.href(format!("?action=view_all_certs&page={}", page + 1));
+                            ab
+                        })
+                        .line_break(|a| a);
+                    }
+                    crate::main_config::PageDelivery::DedicatedServer => {
+                        b.anchor(|ab| {
+                            ab.text("Next page");
+                            ab.href(format!("./view_all_certs.rs?page={}", page + 1));
+                            ab
+                        })
+                        .line_break(|a| a);
+                    }
+                }
             }
             b.line_break(|lb| lb);
             b.anchor(|ab| {
@@ -1625,12 +2183,14 @@ pub async fn ca_view_all_certs(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_view_all_certs(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_all_certs(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_view_all_certs(ca, &s).await,
@@ -1664,9 +2224,7 @@ async fn handle_ca_view_user_https_cert(ca: &mut Ca, s: &WebPageContext) -> WebR
             if cert.is_none() {
                 csr = ca.get_csr_by_serial(serial.clone()).await;
             }
-            if csr.is_none() {
-                rejection = Some(ca.get_rejection_reason_by_serial(serial.clone()).await);
-            }
+            rejection = ca.get_rejection_reason_by_serial(serial.clone()).await;
             myserial = crate::utility::encode_hex(&serial);
         }
     }
@@ -1804,7 +2362,14 @@ async fn handle_ca_view_user_https_cert(ca: &mut Ca, s: &WebPageContext) -> WebR
                         f.input(|i| i.type_("hidden").id("id").name("serial").value(myserial2));
                         f.input(|i| i.type_("submit").value("REVOKE"))
                             .line_break(|a| a);
-                        f.action("./revoke_cert.rs");
+                        match s.delivery {
+                            crate::main_config::PageDelivery::Cgi => {
+                                f.action("?action=revoke_cert")
+                            }
+                            crate::main_config::PageDelivery::DedicatedServer => {
+                                f.action("revoke_cert.rs")
+                            }
+                        };
                         f
                     })
                     .line_break(|a| a);
@@ -1844,32 +2409,28 @@ async fn handle_ca_view_user_https_cert(ca: &mut Ca, s: &WebPageContext) -> WebR
                     service::log::error!("Error reading certificate {:?}", e);
                 }
             }
+        } else if let Some(reason) = rejection {
+            if reason.is_empty() {
+                b.text("Your request is rejected: No reason given")
+                    .line_break(|a| a);
+            } else {
+                // The reason is text an operator typed into a form and it is rendered back
+                // to the customer who submitted the request, so it is attacker-influenced
+                // content on a customer page.
+                b.text(format!(
+                    "Your request is rejected: {}",
+                    crate::utility::escape_html(&reason)
+                ))
+                .line_break(|a| a);
+            }
+            b.text(format!("{}", time::OffsetDateTime::now_utc()))
+                .line_break(|a| a);
         } else if csr.is_some() {
             b.text(format!(
                 "Your request is pending at {}",
                 time::OffsetDateTime::now_utc()
             ))
             .line_break(|a| a);
-        } else if let Some(reason) = rejection {
-            match reason {
-                Some(reason) => {
-                    if reason.is_empty() {
-                        b.text("Your request is rejected: No reason given")
-                            .line_break(|a| a);
-                    } else {
-                        b.text(format!("Your request is rejected: {}", reason))
-                            .line_break(|a| a);
-                    }
-                    b.text(format!("{}", time::OffsetDateTime::now_utc()))
-                        .line_break(|a| a);
-                }
-                None => {
-                    b.text("Your request is rejected: No reason given")
-                        .line_break(|a| a);
-                    b.text(format!("{}", time::OffsetDateTime::now_utc()))
-                        .line_break(|a| a);
-                }
-            }
         }
         b.anchor(|ab| {
             ab.text("Back to main page");
@@ -1896,12 +2457,14 @@ pub async fn ca_view_user_https_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_view_user_https_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_user_https_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_view_user_https_cert(ca, &s).await,
@@ -1935,9 +2498,9 @@ async fn handle_ca_view_user_ssh_cert(ca: &mut Ca, s: &WebPageContext) -> WebRes
             if cert.is_none() {
                 csr = ca.get_ssh_request_by_serial(serial.clone()).await;
             }
-            if csr.is_none() {
-                rejection = Some(ca.get_rejection_reason_by_serial(serial.clone()).await);
-            }
+            // A rejected request keeps its row, so the rejection has to be looked up even
+            // when the request is still present.
+            rejection = Some(ca.get_rejection_reason_by_serial(serial.clone()).await);
             myserial = serial;
         }
     }
@@ -1990,32 +2553,27 @@ async fn handle_ca_view_user_ssh_cert(ca: &mut Ca, s: &WebPageContext) -> WebRes
                 div
             });
             b.line_break(|lb| lb);
+        } else if let Some(Some(reason)) = rejection {
+            if reason.is_empty() {
+                b.text("Your request is rejected: No reason given")
+                    .line_break(|a| a);
+            } else {
+                // Same sink as the https view above: operator supplied text rendered back to
+                // the customer, so it cannot be interpolated raw.
+                b.text(format!(
+                    "Your request is rejected: {}",
+                    crate::utility::escape_html(&reason)
+                ))
+                .line_break(|a| a);
+            }
+            b.text(format!("{}", time::OffsetDateTime::now_utc()))
+                .line_break(|a| a);
         } else if csr.is_some() {
             b.text(format!(
                 "Your request is pending at {}",
                 time::OffsetDateTime::now_utc()
             ))
             .line_break(|a| a);
-        } else if let Some(reason) = rejection {
-            match reason {
-                Some(reason) => {
-                    if reason.is_empty() {
-                        b.text("Your request is rejected: No reason given")
-                            .line_break(|a| a);
-                    } else {
-                        b.text(format!("Your request is rejected: {}", reason))
-                            .line_break(|a| a);
-                    }
-                    b.text(format!("{}", time::OffsetDateTime::now_utc()))
-                        .line_break(|a| a);
-                }
-                None => {
-                    b.text("Your request is rejected: No reason given")
-                        .line_break(|a| a);
-                    b.text(format!("{}", time::OffsetDateTime::now_utc()))
-                        .line_break(|a| a);
-                }
-            }
         }
         b.anchor(|ab| {
             ab.text("Back to main page");
@@ -2042,12 +2600,14 @@ async fn ca_view_user_ssh_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_view_user_ssh_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_view_user_ssh_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_view_user_ssh_cert(ca, &s).await,
@@ -2092,14 +2652,19 @@ async fn handle_ca_get_user_cert(ca: &mut Ca, s: &WebPageContext) -> WebResponse
                             HeaderValue::from_static("application/x-pem-file"),
                         );
                         let name = format!("attachment; filename={}.pem", serials);
-                        response
-                            .headers
-                            .append("Content-Disposition", HeaderValue::from_str(&name).unwrap());
-                        let pem = der::Document::from_der(&cert_der)
-                            .unwrap()
-                            .to_pem("CERTIFICATE", pkcs8::LineEnding::CRLF)
-                            .unwrap();
-                        cert = Some(pem.as_bytes().to_vec());
+                        if let Ok(name) = HeaderValue::from_str(&name) {
+                            response.headers.append("Content-Disposition", name);
+                        }
+                        match der::Document::from_der(&cert_der)
+                            .and_then(|d| d.to_pem("CERTIFICATE", pkcs8::LineEnding::CRLF))
+                        {
+                            Ok(pem) => cert = Some(pem.as_bytes().to_vec()),
+                            Err(e) => {
+                                // Stored data that will not parse is a data problem, not a
+                                // reason to take the connection down.
+                                service::log::error!("Stored certificate would not encode: {e}");
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2110,7 +2675,24 @@ async fn handle_ca_get_user_cert(ca: &mut Ca, s: &WebPageContext) -> WebResponse
     if let Some(_sc) = s.get.get("smartcard") {
         let mut bm = Vec::new();
         if let Some(cert) = cert {
-            bm.push(("cert", String::from_utf8(cert).unwrap()));
+            // The card tooling parses a url encoded form, which cannot carry the binary der
+            // the default `type` produces, and unwrapping the conversion here let any client
+            // that asked for `smartcard` without `type=pem` panic the handler. Fall back to
+            // encoding the der as pem rather than answering with bytes that cannot be
+            // represented.
+            let text = match String::from_utf8(cert.clone()) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    use der::Decode;
+                    der::Document::from_der(&cert)
+                        .and_then(|d| d.to_pem("CERTIFICATE", pkcs8::LineEnding::CRLF))
+                        .map(|p| p.as_str().to_string())
+                        .ok()
+                }
+            };
+            if let Some(text) = text {
+                bm.push(("cert", text));
+            }
         }
         let bm2: Vec<(&str, &str)> = bm
             .as_slice()
@@ -2147,12 +2729,14 @@ pub async fn ca_get_user_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_get_user_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_get_user_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_get_user_cert(ca, &s).await,
@@ -2169,7 +2753,11 @@ async fn handle_ca_get_admin(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
     let p = s.post.form();
     if let Some(p) = p {
         if let Some(token) = p.get_first("token") {
-            if token == ca.admin_access.as_str() {
+            // This comparison guards the download of the admin pkcs#12, which for a soft
+            // authority contains the admin private key. A plain `==` gives up the position
+            // of the first differing byte through timing, and there is no other gate on
+            // this endpoint, so the comparison has to be the constant time one.
+            if crate::utility::constant_time_eq(ca.admin_access.as_str(), token) {
                 if let Ok(c) = ca.get_admin_cert().await {
                     match &ca.config.admin_cert {
                         CertificateType::Soft(p) => {
@@ -2200,6 +2788,26 @@ async fn handle_ca_get_admin(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
                         }
                     }
                 }
+                // This endpoint hands out the admin certificate, which for a soft
+                // authority includes its private key. Both halves of the outcome
+                // belong in the audit trail.
+                ca.audit_record(
+                    s,
+                    "admin access token",
+                    "admin download",
+                    None,
+                    if cert.is_some() { "ok" } else { "failed" },
+                )
+                .await;
+            } else {
+                ca.audit_record(
+                    s,
+                    "admin access token",
+                    "admin download",
+                    None,
+                    "refused: bad token",
+                )
+                .await;
             }
         }
     }
@@ -2243,12 +2851,14 @@ pub async fn ca_get_admin(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_get_admin(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_get_admin(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_get_admin(ca, &s).await,
@@ -2333,12 +2943,14 @@ pub async fn ca_get_cert(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_get_cert(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_get_cert(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_get_cert(ca, &s).await,
@@ -2386,17 +2998,33 @@ async fn build_ocsp_response(
     for r in req.tbs_request.request_list {
         service::log::info!("Looking up a certificate");
         let stat = ca.get_cert_status(&root_x509_cert, &r.certid).await;
-        if let Ok(stat) = stat {
-            let resp = ocsp::response::OneResp {
-                cid: r.certid,
-                cert_status: stat,
-                this_update: ocsp::common::asn1::GeneralizedTime::now(),
-                next_update: None,
-                one_resp_ext: None,
-            };
-            responses.push(resp);
-        } else {
-            todo!();
+        match stat {
+            Ok(stat) => {
+                let resp = ocsp::response::OneResp {
+                    cid: r.certid,
+                    cert_status: stat,
+                    this_update: ocsp::common::asn1::GeneralizedTime::now(),
+                    next_update: None,
+                    one_resp_ext: None,
+                };
+                responses.push(resp);
+            }
+            Err(e) => {
+                match e {
+                    // The certid asked for something that cannot be computed here, such as a
+                    // hash algorithm that is not supported
+                    crate::ca::OcspStatusError::Malformed => {
+                        service::log::error!("Unable to determine the status of a certificate");
+                        return Err(ocsp::response::OcspRespStatus::MalformedReq);
+                    }
+                    // The revocation store did not answer. Answering "good" here would let a
+                    // revoked certificate pass, so the response has to be an error.
+                    crate::ca::OcspStatusError::Internal => {
+                        service::log::error!("Revocation lookup failed, unable to answer");
+                        return Err(ocsp::response::OcspRespStatus::InternalError);
+                    }
+                }
+            }
         }
     }
     if let Some(extensions) = req.tbs_request.request_ext {
@@ -2405,6 +3033,13 @@ async fn build_ocsp_response(
                 ocsp::common::ocsp::OcspExt::Nonce { nonce: n } => nonce = Some(n),
                 ocsp::common::ocsp::OcspExt::CrlRef { url, num, time } => {
                     crl = Some((url, num, time));
+                }
+                // RFC 6960 4.1.2, an extension that the responder does not act on is
+                // ignored. This responder only produces basic responses signed with the
+                // certificate authority key, so none of the remaining extensions change
+                // the response
+                other => {
+                    service::log::info!("Ignoring ocsp request extension {other:?}");
                 }
             }
         }
@@ -2437,7 +3072,12 @@ async fn build_ocsp_response(
     }
 
     if crl.is_some() {
-        panic!("Unsure what to do with crl");
+        // RFC 6960 4.1.2.1, the crl reference is a request for the responder to use a
+        // particular crl. This responder answers from its own revocation store, so the
+        // reference is noted and otherwise ignored. It must never be fatal: this handler is
+        // reachable without credentials, and panicking on a request extension lets anyone
+        // drop connections to the responder.
+        service::log::info!("Ignoring ocsp crl reference");
     }
 
     let extensions = if extensions.is_empty() {
@@ -2502,8 +3142,18 @@ async fn handle_ca_ocsp_responder(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                 .unwrap()),
                 Some(s) => {
                     service::log::info!("Signature is {:?}", s);
-                    todo!("Verify signature");
-                    //build_ocsp_response(&mut ca, ocsp).await
+                    // The signature on the request has not been verified, and this
+                    // responder will not answer as though it had. RFC 6960 offers
+                    // `sigRequired` and `malformedRequest` for exactly this case; answering
+                    // is preferable to the whole endpoint failing.
+                    //
+                    // TODO: verify `s` against a certificate this authority trusts for ocsp
+                    // request signing, then fall through to `build_ocsp_response`.
+                    service::log::error!(
+                        "ocsp request signature verification is not implemented, refusing the \
+                         request"
+                    );
+                    Err(ocsp::response::OcspRespStatus::SigRequired)
                 }
             }
         } else {
@@ -2551,15 +3201,95 @@ async fn ca_ocsp_responder(s: WebPageContext) -> WebResponse {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_ocsp_responder(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_ocsp_responder(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_ocsp_responder(ca, &s).await,
+    }
+}
+
+async fn handle_ca_api(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
+    let call = s.get.get("call").map(|a| a.to_owned()).or(s
+        .post
+        .form()
+        .and_then(|f| f.get_first("call").map(|a| a.to_string())));
+    let contents: String = match call.as_deref() {
+        Some("applet") => {
+            let appletid: Option<i64> = s.get.get("id").and_then(|a| a.parse().ok());
+            if let Some(appletid) = appletid {
+                if let Some(applet) = ca.medium.retrieve_applet(appletid).await {
+                    let call2 = s.get.get("call2").map(|a| a.as_str());
+                    match call2 {
+                        Some(call2) => {
+                            if let Some(userid) = ca.get_current_user(&s.user_certs).await {
+                                applet.api_call(call2, appletid, userid, ca, s).await
+                            } else {
+                                String::new()
+                            }
+                        }
+                        None => toml::to_string(&applet.api_calls()).unwrap(),
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        }
+        _ => {
+            let mut applets_list = Vec::new();
+            if let Some(applets) = ca.medium.retrieve_all_applets().await {
+                for applet in applets {
+                    applets_list.push(applet.0 as i64);
+                }
+            }
+            let v = cert_common::api::AppletList {
+                applet_ids: applets_list,
+            };
+            toml::to_string(&v).unwrap()
+        }
+    };
+
+    let response = hyper::Response::new("dummy");
+    let (mut response, _dummybody) = response.into_parts();
+
+    response.headers.append(
+        "Content-Type",
+        HeaderValue::from_static("application/ocsp-response"),
+    );
+    let body = http_body_util::Full::new(hyper::body::Bytes::from(contents));
+    WebResponse {
+        response: hyper::http::Response::from_parts(response, body),
+        cookie: s.logincookie.clone(),
+    }
+}
+
+/// Run the ocsp responder
+pub async fn ca_api(s: WebPageContext) -> WebResponse {
+    let mut pki = s.pki.lock().await;
+    match std::ops::DerefMut::deref_mut(&mut pki) {
+        PkiInstance::Pki(pki) => {
+            let mut pb = s.page.clone();
+            pb.pop();
+            pb.pop();
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => handle_ca_api(ca, &s).await,
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
+            }
+        }
+        PkiInstance::Ca(ca) => handle_ca_api(ca, &s).await,
     }
 }
 
@@ -2573,10 +3303,10 @@ async fn handle_ca_refresh_certificate_search(ca: &mut Ca, s: &WebPageContext) -
         }
     }
 
-    const RESULTS_PER_PAGE: usize = 100;
+    const RESULTS_PER_PAGE: i64 = 100;
 
     let page = if let Some(p) = s.get.get("page") {
-        if let Ok(p) = p.parse::<usize>() {
+        if let Ok(p) = p.parse::<i64>() {
             p
         } else {
             0
@@ -2619,12 +3349,30 @@ async fn handle_ca_refresh_certificate_search(ca: &mut Ca, s: &WebPageContext) -
                 ))
                 .line_break(|a| a);
                 if count_worked > 0 {
-                    b.anchor(|ab| {
-                        ab.text("Process next page");
-                        ab.href(format!("./refresh_certificate_search.rs?page={}", page + 1));
-                        ab
-                    })
-                    .line_break(|a| a);
+                    match s.delivery {
+                        crate::main_config::PageDelivery::Cgi => {
+                            b.anchor(|ab| {
+                                ab.text("Process next page");
+                                ab.href(format!(
+                                    "?action=refresh_certificate_search&page={}",
+                                    page + 1
+                                ));
+                                ab
+                            })
+                            .line_break(|a| a);
+                        }
+                        crate::main_config::PageDelivery::DedicatedServer => {
+                            b.anchor(|ab| {
+                                ab.text("Process next page");
+                                ab.href(format!(
+                                    "./refresh_certificate_search.rs?page={}",
+                                    page + 1
+                                ));
+                                ab
+                            })
+                            .line_break(|a| a);
+                        }
+                    }
                 }
             }
             b
@@ -2637,19 +3385,23 @@ async fn handle_ca_refresh_certificate_search(ca: &mut Ca, s: &WebPageContext) -
 }
 
 /// Run the refresh process that rebuilds the search table
-async fn ca_refresh_certificate_search(s: WebPageContext) -> WebResponse {
+pub async fn ca_refresh_certificate_search(s: WebPageContext) -> WebResponse {
     let mut pki = s.pki.lock().await;
     match std::ops::DerefMut::deref_mut(&mut pki) {
         PkiInstance::Pki(pki) => {
             let mut pb = s.page.clone();
             pb.pop();
             pb.pop();
-            let name = pb.file_name().unwrap().to_str().unwrap();
-            let ca = pki.all_ca.get_mut(name).unwrap();
-            if let LocalOrRemoteCa::Local(ca) = ca {
-                handle_ca_refresh_certificate_search(ca, &s).await
-            } else {
-                todo!()
+            let name = match pb.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => return unknown_ca(&s),
+            };
+            match pki.all_ca.get_mut(name) {
+                Some(LocalOrRemoteCa::Local(ca)) => {
+                    handle_ca_refresh_certificate_search(ca, &s).await
+                }
+                Some(LocalOrRemoteCa::Remote) => remote_not_implemented(&s, name),
+                None => unknown_ca(&s),
             }
         }
         PkiInstance::Ca(ca) => handle_ca_refresh_certificate_search(ca, &s).await,
@@ -2661,12 +3413,28 @@ async fn ca_refresh_certificate_search(s: WebPageContext) -> WebResponse {
 /// * h - The `html::metadata::builders::HeadBuilder` to modify
 /// * s - The context for the webpage
 /// * Returns - The modified `html::metadata::builders::HeadBuilder`
-fn generic_head<'a>(
+/// The url of the privacy statement page
+///
+/// The page is generated from the configuration, so it is a regular page of the service
+/// rather than static content.
+pub fn privacy_url(s: &WebPageContext, pki: &str) -> String {
+    match s.delivery {
+        crate::main_config::PageDelivery::Cgi => "?action=privacy".to_string(),
+        crate::main_config::PageDelivery::DedicatedServer => {
+            s.get_absolute_url(pki, "ca/privacy.rs")
+        }
+    }
+}
+
+/// Add the metadata shared by every generated page
+///
+/// `pki` is the value of [CaConfiguration::get_pki_name], empty for a page that belongs to
+/// the pki itself rather than to one of the certificate authorities it hosts.
+pub fn page_head<'a>(
     h: &'a mut html::metadata::builders::HeadBuilder,
     s: &WebPageContext,
-    ca: &Ca,
+    pki: &str,
 ) -> &'a mut html::metadata::builders::HeadBuilder {
-    let pki = ca.config.get_pki_name();
     h.meta(|m| m.charset("UTF-8"));
     match s.delivery {
         crate::main_config::PageDelivery::Cgi => {
@@ -2693,6 +3461,15 @@ fn generic_head<'a>(
     h
 }
 
+fn generic_head<'a>(
+    h: &'a mut html::metadata::builders::HeadBuilder,
+    s: &WebPageContext,
+    ca: &Ca,
+) -> &'a mut html::metadata::builders::HeadBuilder {
+    let pki = ca.config.get_pki_name();
+    page_head(h, s, pki)
+}
+
 /// Register static file remaps into the specified hashmap
 pub fn ca_register_files(
     pki: &PkiInstance,
@@ -2709,7 +3486,7 @@ pub fn ca_register_files(
                     );
                     static_map.insert(
                         format!("/pki/{}/css/ca-mobile.css", name),
-                        "/css/ca.css".to_string(),
+                        "/css/ca-mobile.css".to_string(),
                     );
                     static_map.insert(
                         format!("/pki/{}/js/certgen_bg.wasm", name),
@@ -2759,6 +3536,10 @@ pub fn ca_register(pki: &PkiInstance, router: &mut WebRouter<WebPageContext>) {
         router.register(&format!("{}/ca/view_all_certs.rs", name), ca_view_all_certs);
         router.register(&format!("{}/ca/get_cert.rs", name), ca_get_user_cert);
         router.register(&format!("{}/ca/ocsp", name), ca_ocsp_responder);
+        router.register(
+            &format!("{}/ca/register_android.rs", name),
+            ca_register_android,
+        );
         router.register(&format!("{}/ca/request_sign.rs", name), ca_sign_request);
         router.register(&format!("{}/ca/request_reject.rs", name), ca_reject_request);
         router.register(&format!("{}/ca/get_admin.rs", name), ca_get_admin);
@@ -2770,6 +3551,7 @@ pub fn ca_register(pki: &PkiInstance, router: &mut WebRouter<WebPageContext>) {
             &format!("{}/ca/revoke_cert.rs", name),
             ca_revoke_certificate,
         );
+        router.register(&format!("{}/ca/privacy.rs", name), ca_privacy);
         match &ca.config.sign_method {
             CertificateSigningMethod::Https(_) => {
                 router.register(
@@ -2789,6 +3571,7 @@ pub fn ca_register(pki: &PkiInstance, router: &mut WebRouter<WebPageContext>) {
         PkiInstance::Pki(pki) => {
             router.register("/pki", pki_main_page);
             router.register("/pki/", pki_main_page2);
+            router.register("/pki/privacy.rs", pki_privacy);
             for (name, ca) in &pki.all_ca {
                 if let LocalOrRemoteCa::Local(ca) = ca {
                     register(router, &format!("/pki/{}", name), ca);
@@ -2820,7 +3603,7 @@ impl PkiInstance {
             service::log::info!("Listening http on port {}", http.port);
 
             if let Err(e) = crate::webserver::http_webserver(hc.clone(), http.port, tasks).await {
-                service::log::error!("https web server errored {}", e);
+                service::log::error!("http web server errored {e}");
             }
         }
 
@@ -2843,5 +3626,74 @@ impl PkiInstance {
                 service::log::error!("https web server errored {}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+/// Tests for the issuance policy that keeps a customer certificate from outranking the
+/// authority that signs it.
+mod issuance_policy_tests {
+    use super::csr_policy_check;
+
+    /// Build a signing request the way a customer would, carrying the given usages.
+    ///
+    /// The usages really do survive the round trip: `serialize_request` puts
+    /// `extended_key_usages` into the `extensionRequest` attribute and the request parser
+    /// reads them back out again, which is what makes this the live code path rather than a
+    /// mock.
+    fn request_with_usages(
+        purposes: Vec<rcgen::ExtendedKeyUsagePurpose>,
+    ) -> rcgen::CertificateSigningRequestParams {
+        let keypair = rcgen::KeyPair::generate().expect("a test keypair");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["customer.example.com".to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "customer");
+        params.extended_key_usages = purposes;
+        let csr = params.serialize_request(&keypair).unwrap();
+        rcgen::CertificateSigningRequestParams::from_der(csr.der())
+            .expect("the generated request should parse")
+    }
+
+    #[test]
+    fn an_ordinary_request_is_accepted() {
+        let mut csr = request_with_usages(vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth]);
+        assert!(csr_policy_check(&mut csr).is_ok());
+        assert!(
+            matches!(csr.params.is_ca, rcgen::IsCa::NoCa),
+            "an end entity certificate must never be a certificate authority"
+        );
+    }
+
+    #[test]
+    fn a_delegated_ocsp_signer_is_refused() {
+        // A customer holding this could sign assertions that a revoked certificate is still
+        // good, which is the authority's revocation story being told by someone else.
+        let mut csr = request_with_usages(vec![rcgen::ExtendedKeyUsagePurpose::OcspSigning]);
+        assert!(
+            csr_policy_check(&mut csr).is_err(),
+            "ocspSigning must not be obtainable by a customer"
+        );
+    }
+
+    #[test]
+    fn any_extended_key_usage_is_refused() {
+        // `anyExtendedKeyUsage` empties the meaning of the key usage extension: the
+        // certificate would be accepted for every purpose a relying party knows about.
+        let mut csr = request_with_usages(vec![rcgen::ExtendedKeyUsagePurpose::Any]);
+        assert!(
+            csr_policy_check(&mut csr).is_err(),
+            "anyExtendedKeyUsage must not be obtainable by a customer"
+        );
+    }
+
+    #[test]
+    fn a_request_mixing_in_an_unusable_usage_is_refused() {
+        let mut csr = request_with_usages(vec![
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            rcgen::ExtendedKeyUsagePurpose::OcspSigning,
+        ]);
+        assert!(csr_policy_check(&mut csr).is_err());
     }
 }

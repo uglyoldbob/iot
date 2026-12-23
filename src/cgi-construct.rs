@@ -7,7 +7,9 @@
 //For the html crate
 #![recursion_limit = "512"]
 
+pub mod applets;
 mod ca;
+mod cgi_security;
 mod hsm2;
 mod tpm2;
 mod utility;
@@ -19,7 +21,9 @@ use crate::ca::{
     ProxyConfig,
 };
 use cert_common::{CertificateSigningMethod, HttpsSigningMethod, SshSigningMethod};
-pub use main_config::{DatabaseSettings, MainConfiguration, SecurityModuleConfiguration};
+pub use main_config::{
+    DatabaseSettings, MainConfiguration, SecretString, SecurityModuleConfiguration,
+};
 
 use std::{collections::HashMap, str::FromStr};
 
@@ -31,12 +35,7 @@ use crate::{
     main_config::MainConfigurationAnswers,
 };
 
-fn build_toml_string(doc: &MainConfigurationAnswers) -> String {
-    let c = toml::to_string(doc).unwrap();
-    base64::prelude::BASE64_STANDARD_NO_PAD.encode(c)
-}
-
-#[derive(strum::FromRepr, Debug, PartialEq)]
+#[derive(strum::FromRepr, Debug, PartialEq, Clone, Copy)]
 #[repr(usize)]
 enum BuildStep {
     Beginning,
@@ -67,13 +66,39 @@ enum BuildStep {
     ApplySoftAdminCsr,
     GetRemainingOptions,
     ApplyRemainingOptions,
+    /// Present the summary and the tpm identity before anything is produced.
+    Confirm,
     Finalize,
+}
+
+/// Take a secret out of the submitted form data.
+///
+/// The entry is removed from the map so that the pin or password does not linger in a plain
+/// `String`, reachable by anything that walks the request, once the caller has wrapped it.
+fn take_secret(map: &mut HashMap<String, String>, key: &str) -> Option<zeroize::Zeroizing<String>> {
+    map.remove(key).map(zeroize::Zeroizing::new)
 }
 
 #[tokio::main]
 async fn main() {
     cgi::handle_async(async |request: cgi::Request| -> cgi::Response {
         let mut html = html::root::Html::builder();
+
+        // Two gates ahead of anything else. This program produces the key that protects a
+        // certificate authority, so it does nothing until an operator switches it on, and it
+        // refuses to do anything over a connection that could be watched.
+        if !cgi_security::enabled() {
+            return cgi_security::refusal(&cgi_security::Refusal::Disabled);
+        }
+        if !cgi_security::transport_is_secure(
+            request
+                .headers()
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok()),
+        ) {
+            service::log::warn!("Refused a non https request to the configuration tool");
+            return cgi_security::refusal(&cgi_security::Refusal::InsecureTransport);
+        }
 
         let get_map = {
             let mut get_map = HashMap::new();
@@ -91,15 +116,17 @@ async fn main() {
             get_map
         };
 
-        let post_map = {
+        let mut post_map = {
             let mut get_map = HashMap::new();
             if let Some(c) = request.headers().get("x-cgi-content-type") {
                 if let Ok(c) = c.to_str() {
                     if "application/x-www-form-urlencoded" == c {
                         let body = request.body();
-                        let a: String = String::from_utf8(body.clone()).unwrap();
-                        let get_data = a;
-                        let get_data = get_data;
+                        // The decoded body holds every pin and password this step collected,
+                        // so it is erased when the map has been built rather than left for
+                        // the allocator to reuse.
+                        let get_data =
+                            zeroize::Zeroizing::new(String::from_utf8(body.clone()).unwrap());
                         let get_split = get_data.split('&');
                         for get_elem in get_split {
                             let mut ele_split = get_elem.split('=').take(2);
@@ -114,37 +141,137 @@ async fn main() {
             get_map
         };
 
-        let example = MainConfigurationAnswers::default();
-        let example = toml::to_string(&example).unwrap();
-
-        let toml_plain = post_map
-            .get("object")
-            .map(|a| base64::prelude::BASE64_STANDARD_NO_PAD.decode(a).ok())
-            .unwrap_or(None)
-            .map(|t| String::from_utf8(t).ok())
-            .flatten();
-        let toml_decoded = toml_plain
-            .clone()
-            .map(|t| toml::from_str::<MainConfigurationAnswers>(&t).ok())
-            .flatten();
-        let toml_value = match &toml_decoded {
-            Some(a) => a.clone(),
-            None => MainConfigurationAnswers::default(),
-        };
-        let mut toml = toml_value;
+        html.head(|h| h.title(|t| t.text("CA Builder")));
 
         let step = post_map
             .get("step")
             .map(|a| a.parse::<usize>().ok())
             .flatten()
             .unwrap_or(0);
-        html.head(|h| h.title(|t| t.text("CA Builder")));
         let Some(step) = BuildStep::from_repr(step) else {
-            return cgi::html_response(500, "Invalid step");
+            return cgi_security::html_response(500, "Invalid step");
         };
+        let step_number = step as usize;
+
+        // The address this run belongs to. Sessions and lockouts are keyed on it, so behind a
+        // proxy all clients share one, which is another reason this endpoint stays off until
+        // an operator deliberately enables it.
+        let source = request
+            .headers()
+            .get("x-cgi-remote-addr")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("unknown")
+            .to_owned();
+
+        let store = match cgi_security::Store::open() {
+            Ok(store) => store,
+            Err(e) => return cgi_security::refusal(&e),
+        };
+        // A cgi program only exists while it is serving a request, so abandoned sessions are
+        // swept on the way past the door rather than by a timer of their own.
+        store.purge();
+
+        // The wizard state used to ride along in a hidden form field, which handed the
+        // hardware security module pins to the browser at every step and let the client edit
+        // them. It now lives in a session file that the client only gets to name.
+        let mut session: Option<cgi_security::Session> = None;
+        let mut cookie = None;
+        let mut fresh = false;
+        match request
+            .headers()
+            .get("cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| cgi_security::parse_cookie(v, cgi_security::SESSION_COOKIE))
+        {
+            Some(id) => match store.load(&source).filter(|s| s.id == id) {
+                Some(existing) => session = Some(existing),
+                // It expired, or it belongs to a different address.
+                None => return cgi_security::refusal(&cgi_security::Refusal::NoSession),
+            },
+            None => {
+                // The landing page renders an empty form and changes nothing, so it asks for
+                // nothing. The first request that does change something must carry the
+                // bootstrap token, which only someone with root on this machine can read.
+                if step != BuildStep::Beginning {
+                    if let Err(e) = store.check_lockout(&source) {
+                        return cgi_security::refusal(&e);
+                    }
+                    let authority = match cgi_security::Authority::load() {
+                        Ok(authority) => authority,
+                        Err(e) => return cgi_security::refusal(&e),
+                    };
+                    let presented = take_secret(&mut post_map, cgi_security::AUTHORITY_FIELD);
+                    if !authority.check(presented.as_ref().map(|p| p.as_str())) {
+                        store.note_failure(&source);
+                        service::log::warn!(
+                            "Refused configuration attempt from {source}: bad bootstrap token"
+                        );
+                        return cgi_security::refusal(&cgi_security::Refusal::Unauthorized);
+                    }
+                    store.clear_failures(&source);
+                    match store.begin(&source) {
+                        Ok(new) => {
+                            cookie = Some(cgi_security::session_cookie(&new.id));
+                            service::log::info!("Configuration session started for {source}");
+                            session = Some(new);
+                            fresh = true;
+                        }
+                        Err(e) => return cgi_security::refusal(&e),
+                    }
+                }
+            }
+        }
+
+        // Anything continuing a session has to carry the value that session was issued with,
+        // so no other page can drive the wizard on the operator's behalf. The landing page is
+        // exempt because it collects nothing and changes nothing, which lets an operator with
+        // a session already open simply reload it.
+        if !fresh && step != BuildStep::Beginning {
+            if let Some(existing) = &session {
+                if !existing.check_csrf(post_map.get(cgi_security::CSRF_FIELD).map(String::as_str))
+                {
+                    return cgi_security::refusal(&cgi_security::Refusal::BadCsrf);
+                }
+            }
+        }
+
+        let csrf = session.as_ref().map(|s| s.csrf.clone()).unwrap_or_default();
+
+        // Corrupt session state is an error rather than a quiet reset, which is what any
+        // client used to be able to force by submitting an undecodable blob.
+        let mut toml: MainConfigurationAnswers = match &session {
+            Some(existing) if !existing.answers.is_empty() => {
+                match toml::from_str(&existing.answers) {
+                    Ok(answers) => answers,
+                    Err(e) => {
+                        store.end(&source);
+                        service::log::error!("Configuration session state is unusable: {e}");
+                        return cgi_security::html_response(
+                            500,
+                            "The configuration session is damaged, start again",
+                        );
+                    }
+                }
+            }
+            _ => MainConfigurationAnswers::default(),
+        };
+
+        // The tpm2 master secret is deliberately not held here. It used to be read back out
+        // of the session, which meant writing it to disk in the clear for the length of the
+        // run; it is asked for again on the page immediately before the sealing instead, so
+        // it only ever exists inside one request.
         match step {
             BuildStep::Beginning => {
                 html.body(|b| {
+                    b.text(format!(
+                        concat!(
+                            "This tool produces the key that protects a certificate authority. ",
+                            "It only runs over https, and it needs the bootstrap token held in ",
+                            "{}."
+                        ),
+                        cgi_security::DEFAULT_AUTHORITY_FILE
+                    ));
+                    b.line_break(|lb| lb);
                     b.form(|f| {
                         f.method("POST");
                         f.input(|i| {
@@ -156,11 +283,11 @@ async fn main() {
                         f.line_break(|a| a);
                         f.input(|i| i.name("name"));
                         f.line_break(|a| a);
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.text("Bootstrap token");
+                        f.line_break(|a| a);
+                        f.input(|i| i.name(cgi_security::AUTHORITY_FIELD).type_("password"));
+                        f.line_break(|a| a);
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Start"))
                     });
                     b.line_break(|lb| lb);
@@ -169,7 +296,7 @@ async fn main() {
             }
             BuildStep::GetSecurityModuleType => {
                 let Some(p) = post_map.get("name") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 toml.pki = ca::PkiConfigurationEnumAnswers::Ca {
                     pki_name: p.clone(),
@@ -187,11 +314,7 @@ async fn main() {
                                 BuildStep::GetHardwareSecurityOptions as usize
                             ))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Hardware"))
                     });
                     b.form(|f| {
@@ -202,11 +325,7 @@ async fn main() {
                                 BuildStep::GetSoftwareSecurityOptions as usize
                             ))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Software"))
                     });
                     b.line_break(|lb| lb);
@@ -225,11 +344,7 @@ async fn main() {
                                 BuildStep::ApplySoftwareSecurityOptions as usize
                             ))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.text("Path for software security module files");
                         f.line_break(|a| a);
                         f.input(|i| i.name("hsm_path"));
@@ -252,11 +367,7 @@ async fn main() {
                                 BuildStep::ApplyHardwareSecurityOptions as usize
                             ))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.text("Path override for hardware security module library");
                         f.line_break(|a| a);
                         f.input(|i| i.name("hsm_path"));
@@ -279,7 +390,7 @@ async fn main() {
             }
             BuildStep::ApplySoftwareSecurityOptions => {
                 let Some(hsm_path) = post_map.get("hsm_path") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
                     let h =
@@ -295,11 +406,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetPublicNames as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -308,21 +415,23 @@ async fn main() {
                 }
             }
             BuildStep::ApplyHardwareSecurityOptions => {
+                // The pins are taken out of the map before anything borrows it, so that they
+                // can be erased rather than left behind for the rest of the request.
+                let Some(hsm_pin) = take_secret(&mut post_map, "hsm_pin") else {
+                    return cgi_security::html_response(500, "Missing argument");
+                };
+                let Some(hsm_pin2) = take_secret(&mut post_map, "hsm_pin2") else {
+                    return cgi_security::html_response(500, "Missing argument");
+                };
                 let Some(hsm_path) = post_map.get("hsm_path") else {
-                    return cgi::html_response(500, "Missing argument");
-                };
-                let Some(hsm_pin) = post_map.get("hsm_pin") else {
-                    return cgi::html_response(500, "Missing argument");
-                };
-                let Some(hsm_pin2) = post_map.get("hsm_pin2") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let Some(hsm_slot) = post_map.get("hsm_slot") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let hsm_slot = if !hsm_slot.is_empty() {
                     let Ok(hsm_slot) = hsm_slot.parse::<usize>() else {
-                        return cgi::html_response(500, "Invalid hsm_slot");
+                        return cgi_security::html_response(500, "Invalid hsm_slot");
                     };
                     Some(hsm_slot)
                 } else {
@@ -339,11 +448,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetSecurityModuleType as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Try again"))
                         });
                         b.line_break(|lb| lb);
@@ -358,8 +463,8 @@ async fn main() {
                             } else {
                                 None
                             },
-                            hsm_pin: hsm_pin.clone(),
-                            hsm_pin2: hsm_pin2.clone(),
+                            hsm_pin: SecretString::new(hsm_pin.to_string()),
+                            hsm_pin2: SecretString::new(hsm_pin2.to_string()),
                             hsm_slot,
                         };
                         config.security_module = h;
@@ -373,11 +478,7 @@ async fn main() {
                                         .name("step")
                                         .value(format!("{}", BuildStep::GetPublicNames as usize))
                                 });
-                                f.input(|i| {
-                                    i.type_("hidden")
-                                        .name("object")
-                                        .value(build_toml_string(&toml))
-                                });
+                                f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                                 f.button(|b| b.type_("submit").text("Next"))
                             });
                             b.line_break(|lb| lb);
@@ -399,11 +500,7 @@ async fn main() {
                         f.line_break(|a| a);
                         f.text_area(|i| i.name("names"));
                         f.line_break(|a| a);
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Next"))
                     });
                     b.line_break(|lb| lb);
@@ -412,7 +509,7 @@ async fn main() {
             }
             BuildStep::ApplyPublicNames => {
                 let Some(names) = post_map.get("names") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let names = names
                     .lines()
@@ -432,21 +529,22 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetDatabaseConfig as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
                         b
                     });
                 } else {
-                    html.body(|b| {
-                        b.text(format!("Invalid object: {:#?}\n<br />\n", toml));
-                        b
-                    });
+                    // The answers were read back from our own session file, so arriving here
+                    // means the run was started some other way. The state is deliberately not
+                    // echoed: it holds pins and passwords.
+                    store.end(&source);
+                    service::log::error!("Configuration session is not for a standalone ca");
+                    return cgi_security::html_response(
+                        500,
+                        "This tool only builds a standalone certificate authority, start again",
+                    );
                 }
             }
             BuildStep::GetDatabaseConfig => {
@@ -474,11 +572,7 @@ async fn main() {
                         f.line_break(|a| a);
                         f.input(|i| i.name("db_url"));
                         f.line_break(|a| a);
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Next"))
                     });
                     b.line_break(|lb| lb);
@@ -486,22 +580,22 @@ async fn main() {
                 });
             }
             BuildStep::ApplyDatabaseConfig => {
-                let Some(db_username) = post_map.get("db_username") else {
-                    return cgi::html_response(500, "Missing argument");
+                let Some(db_password) = take_secret(&mut post_map, "db_password") else {
+                    return cgi_security::html_response(500, "Missing argument");
                 };
-                let Some(db_password) = post_map.get("db_password") else {
-                    return cgi::html_response(500, "Missing argument");
+                let Some(db_username) = post_map.get("db_username") else {
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let Some(db_name) = post_map.get("db_name") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let Some(db_url) = post_map.get("db_url") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
                     config.database = Some(DatabaseSettings {
                         username: db_username.clone(),
-                        password: userprompt::Password2::new(db_password.clone()),
+                        password: userprompt::Password2::new(db_password.to_string()),
                         name: db_name.clone(),
                         url: db_url.clone(),
                     });
@@ -515,11 +609,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetProxyConfig as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -544,11 +634,7 @@ async fn main() {
                         f.line_break(|a| a);
                         f.input(|i| i.name("proxy_https"));
                         f.line_break(|a| a);
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Next"))
                     });
                     b.line_break(|lb| lb);
@@ -557,14 +643,14 @@ async fn main() {
             }
             BuildStep::ApplyProxyConfig => {
                 let Some(http) = post_map.get("proxy_http") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let Some(https) = post_map.get("proxy_https") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let http = if !http.is_empty() {
                     let Ok(v) = http.parse::<u16>() else {
-                        return cgi::html_response(500, "Invalid http port");
+                        return cgi_security::html_response(500, "Invalid http port");
                     };
                     Some(v)
                 } else {
@@ -572,7 +658,7 @@ async fn main() {
                 };
                 let https = if !https.is_empty() {
                     let Ok(v) = https.parse::<u16>() else {
-                        return cgi::html_response(500, "Invalid https port");
+                        return cgi_security::html_response(500, "Invalid https port");
                     };
                     Some(v)
                 } else {
@@ -596,11 +682,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetTpm2Config as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -617,11 +699,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetSigningMethod as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -640,15 +718,17 @@ async fn main() {
                         });
                         f.text("TPM2 configuration");
                         f.line_break(|a| a);
-                        f.text("TPM2 Required?");
+                        f.text("TPM Required?");
                         f.line_break(|a| a);
                         f.input(|i| i.name("tpm2_required").type_("checkbox"));
                         f.line_break(|a| a);
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.text(concat!(
+                            "The master secret that binds the sealed key to something besides \
+                             the hardware is asked for on the last page, immediately before the \
+                             configuration is produced, so that it is never stored."
+                        ));
+                        f.line_break(|a| a);
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("Next"))
                     });
                     b.line_break(|lb| lb);
@@ -679,11 +759,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetSigningMethod as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -702,11 +778,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::GetHttpsSigning as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.text("HTTPS"))
                     });
                     b.form(|f| {
@@ -716,11 +788,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::GetSshSigning as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b: &mut html::forms::builders::ButtonBuilder| b.text("SSH"))
                     });
                     b.line_break(|lb| lb);
@@ -738,11 +806,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplyHttpsSigningMethod as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.input(|i| i.type_("hidden").name("method").value("RsaSha256"));
                         f.button(|b| b.text("RsaSha256"))
                     });
@@ -753,13 +817,9 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplyHttpsSigningMethod as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
-                        f.input(|i| i.type_("hidden").name("method").value("EcdsaSha256"));
-                        f.button(|b| b.text("EcdsaSha256"))
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
+                        f.input(|i| i.type_("hidden").name("method").value("EcdsaSha384"));
+                        f.button(|b| b.text("EcdsaSha384"))
                     });
                     b.line_break(|lb| lb);
                     b
@@ -767,7 +827,7 @@ async fn main() {
             }
             BuildStep::ApplyHttpsSigningMethod => {
                 let Some(method) = post_map.get("method") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
                     match method.as_str() {
@@ -775,12 +835,12 @@ async fn main() {
                             config.sign_method =
                                 CertificateSigningMethod::Https(HttpsSigningMethod::RsaSha256);
                         }
-                        "EcdsaSha256" => {
+                        "EcdsaSha384" => {
                             config.sign_method =
-                                CertificateSigningMethod::Https(HttpsSigningMethod::EcdsaSha256);
+                                CertificateSigningMethod::Https(HttpsSigningMethod::EcdsaSha384);
                         }
                         _ => {
-                            return cgi::html_response(500, "Invalid signing method");
+                            return cgi_security::html_response(500, "Invalid signing method");
                         }
                     }
                     html.body(|b| {
@@ -793,11 +853,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetCertStoragePath as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -816,11 +872,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplySshSigningMethod as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.input(|i| i.type_("hidden").name("method").value("Rsa"));
                         f.button(|b| b.text("Rsa"))
                     });
@@ -831,11 +883,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplySshSigningMethod as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.input(|i| i.type_("hidden").name("method").value("Ed25519"));
                         f.button(|b| b.text("Ed25519"))
                     });
@@ -845,7 +893,7 @@ async fn main() {
             }
             BuildStep::ApplySshSigningMethod => {
                 let Some(method) = post_map.get("method") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
                     match method.as_str() {
@@ -858,7 +906,7 @@ async fn main() {
                                 CertificateSigningMethod::Ssh(SshSigningMethod::Ed25519);
                         }
                         _ => {
-                            return cgi::html_response(500, "Invalid signing method");
+                            return cgi_security::html_response(500, "Invalid signing method");
                         }
                     }
                     html.body(|b: &mut html::root::builders::BodyBuilder| {
@@ -871,11 +919,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetCertStoragePath as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -894,11 +938,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplyCertStoragePath as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.text("Path for generated certificates");
                         f.line_break(|a| a);
                         f.input(|i| i.name("cert_path"));
@@ -911,11 +951,12 @@ async fn main() {
             }
             BuildStep::ApplyCertStoragePath => {
                 let Some(cert_path) = post_map.get("cert_path") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
-                    config.path = CaCertificateStorageBuilderAnswers::Sqlite(
-                        std::path::PathBuf::from(cert_path).into(),
+                    config.path = CaCertificateStorageBuilderAnswers::from_wizard(
+                        std::path::PathBuf::from(cert_path),
+                        config.database.as_ref(),
                     );
                     html.body(|b: &mut html::root::builders::BodyBuilder| {
                         b.text("Applied certificate path settings");
@@ -927,11 +968,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetAdminType as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -950,11 +987,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::GetExternalAdminCsr as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.type_("submit").text("External"))
                     });
                     b.line_break(|lb| lb);
@@ -965,11 +998,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::GetSoftAdminCsr as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.type_("submit").text("Soft Internal"))
                     });
                     b
@@ -986,11 +1015,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplyExternalAdminCsr as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.button(|b| b.type_("submit").text("Next"))
                     });
                     b.line_break(|lb| lb);
@@ -1010,11 +1035,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetRemainingOptions as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -1033,11 +1054,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplySoftAdminCsr as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.text("Admin access password - used to access the admin certificate");
                         f.line_break(|a| a);
                         f.input(|i| i.name("admin_access_password").type_("password"));
@@ -1061,29 +1078,33 @@ async fn main() {
                 });
             }
             BuildStep::ApplySoftAdminCsr => {
-                let Some(admin_access_password) = post_map.get("admin_access_password") else {
-                    return cgi::html_response(500, "Missing argument");
+                let Some(admin_access_password) =
+                    take_secret(&mut post_map, "admin_access_password")
+                else {
+                    return cgi_security::html_response(500, "Missing argument");
                 };
-                let Some(admin_access_password2) = post_map.get("admin_access_password2") else {
-                    return cgi::html_response(500, "Missing argument");
+                let Some(admin_access_password2) =
+                    take_secret(&mut post_map, "admin_access_password2")
+                else {
+                    return cgi_security::html_response(500, "Missing argument");
                 };
-                let Some(admin_password) = post_map.get("admin_password") else {
-                    return cgi::html_response(500, "Missing argument");
+                let Some(admin_password) = take_secret(&mut post_map, "admin_password") else {
+                    return cgi_security::html_response(500, "Missing argument");
                 };
-                let Some(admin_password2) = post_map.get("admin_password2") else {
-                    return cgi::html_response(500, "Missing argument");
+                let Some(admin_password2) = take_secret(&mut post_map, "admin_password2") else {
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 if admin_access_password != admin_access_password2 {
-                    return cgi::html_response(500, "Admin access passwords do not match");
+                    return cgi_security::html_response(500, "Admin access passwords do not match");
                 }
                 if admin_password != admin_password2 {
-                    return cgi::html_response(500, "Admin passwords do not match");
+                    return cgi_security::html_response(500, "Admin passwords do not match");
                 }
                 if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &mut toml.pki {
                     config.admin_access_password =
-                        userprompt::Password2::new(admin_access_password.clone());
+                        userprompt::Password2::new(admin_access_password.to_string());
                     config.admin_cert = CertificateTypeAnswers::Soft {
-                        password: userprompt::Password2::new(admin_password.clone()),
+                        password: userprompt::Password2::new(admin_password.to_string()),
                     };
                     html.body(|b: &mut html::root::builders::BodyBuilder| {
                         b.text("Applied soft admin certificate settings");
@@ -1095,11 +1116,7 @@ async fn main() {
                                     .name("step")
                                     .value(format!("{}", BuildStep::GetRemainingOptions as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                             f.button(|b| b.type_("submit").text("Next"))
                         });
                         b.line_break(|lb| lb);
@@ -1118,11 +1135,7 @@ async fn main() {
                                 .name("step")
                                 .value(format!("{}", BuildStep::ApplyRemainingOptions as usize))
                         });
-                        f.input(|i| {
-                            i.type_("hidden")
-                                .name("object")
-                                .value(build_toml_string(&toml))
-                        });
+                        f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
                         f.text("Common Name");
                         f.line_break(|a| a);
                         f.input(|i| i.name("common_name"));
@@ -1155,19 +1168,19 @@ async fn main() {
             }
             BuildStep::ApplyRemainingOptions => {
                 let Some(common_name) = post_map.get("common_name") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let Some(length_days) = post_map.get("length_days") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let Ok(length_days) = length_days.parse::<u32>() else {
-                    return cgi::html_response(500, "Invalid number of days");
+                    return cgi_security::html_response(500, "Invalid number of days");
                 };
                 let Some(max_chain_length) = post_map.get("max_chain_length") else {
-                    return cgi::html_response(500, "Missing argument");
+                    return cgi_security::html_response(500, "Missing argument");
                 };
                 let Ok(max_chain_length) = max_chain_length.parse::<u8>() else {
-                    return cgi::html_response(500, "Invalid maximum chain length");
+                    return cgi_security::html_response(500, "Invalid maximum chain length");
                 };
                 let ocsp_signature = post_map
                     .get("ocsp_signature")
@@ -1189,28 +1202,140 @@ async fn main() {
                             f.input(|i| {
                                 i.type_("hidden")
                                     .name("step")
-                                    .value(format!("{}", BuildStep::Finalize as usize))
+                                    .value(format!("{}", BuildStep::Confirm as usize))
                             });
-                            f.input(|i| {
-                                i.type_("hidden")
-                                    .name("object")
-                                    .value(build_toml_string(&toml))
-                            });
-                            f.button(|b| b.type_("submit").text("Finish"))
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
+                            f.button(|b| b.type_("submit").text("Review"))
                         });
                         b.line_break(|lb| lb);
                         b
                     });
                 }
             }
+            // A sealed configuration key can only be unsealed by the hardware that sealed it,
+            // and a bundle handed out by this tool can be moved to another machine, so the
+            // operator is told which tpm the result is bound to before it exists.
+            BuildStep::Confirm => {
+                #[cfg(feature = "tpm2")]
+                let (fingerprint, tcti_refusal) = match tpm2::tpm2_path() {
+                    Ok(path) => (
+                        match tpm2::Tpm2::open(path) {
+                            Some(mut hardware) => hardware.fingerprint().ok(),
+                            None => None,
+                        },
+                        None,
+                    ),
+                    // Naming the reason here beats reporting a refused tcti as though the
+                    // machine simply had no tpm on it.
+                    Err(e) => (None, Some(e.to_string())),
+                };
+                let mut done = false;
+                if let ca::PkiConfigurationEnumAnswers::Ca { pki_name, config } = &toml.pki {
+                    done = true;
+                    html.body(|b| {
+                        b.text("Check this before the configuration is produced:");
+                        b.line_break(|lb| lb);
+                        b.text(format!("Authority name: {}<br />\n", config.common_name));
+                        b.text(format!("Pki instance: {pki_name}<br />\n"));
+                        b.text(format!(
+                            "Security module: {}<br />\n",
+                            match &config.security_module {
+                                SecurityModuleConfiguration::Hardware { .. } => {
+                                    "hardware, pins already supplied"
+                                }
+                                SecurityModuleConfiguration::Software(_) => {
+                                    "software, private keys stored under the chosen path"
+                                }
+                            }
+                        ));
+                        #[cfg(feature = "tpm2")]
+                        match &fingerprint {
+                            Some(f) => {
+                                b.text(format!(
+                                    "The configuration key will be sealed to: {f}<br />\n"
+                                ));
+                                b.text(concat!(
+                                    "A sealed key does not open on any other machine. ",
+                                    "Deploying these files elsewhere requires building the ",
+                                    "configuration again on that machine.<br />\n"
+                                ));
+                            }
+                            None => match &tcti_refusal {
+                                Some(reason) => {
+                                    b.text(format!("The tpm2 hardware was refused: {reason}<br />\n"));
+                                }
+                                None => {
+                                    b.text(
+                                        "No usable tpm2 was found, so the configuration will be \
+                                            protected by a software key unless it demands hardware.\
+                                            <br />\n",
+                                    );
+                                }
+                            },
+                        }
+                        b.text(
+                            "The result is a download containing the encrypted configuration \
+                                and the file that unlocks it. Save it somewhere private and \
+                                delete it once installed.<br />\n",
+                        );
+                        b.form(|f| {
+                            f.method("POST");
+                            f.input(|i| {
+                                i.type_("hidden")
+                                    .name("step")
+                                    .value(format!("{}", BuildStep::Finalize as usize))
+                            });
+                            #[cfg(feature = "tpm2")]
+                            if fingerprint.is_some() {
+                                // Asked for on the page that leads directly into the sealing, so
+                                // that the secret never has to be written down anywhere between
+                                // two requests.
+                                f.text(concat!(
+                                    "Master secret. The sealed key needs it at every start, and \
+                                     without it any account that can reach the tpm can recover \
+                                     the key that protects this authority. Leave it blank only \
+                                     on a machine whose tpm no other account can use."
+                                ));
+                                f.line_break(|a| a);
+                                f.input(
+                                    |i| i.name(cgi_security::MASTER_FIELD).type_("password"),
+                                );
+                                f.line_break(|a| a);
+                            }
+                            f.input(|i| i.type_("hidden").name("csrf").value(csrf.clone()));
+                            f.button(|btn| btn.type_("submit").text("Produce configuration"))
+                        });
+                        b.line_break(|lb| lb);
+                        b
+                    });
+                }
+                if !done {
+                    store.end(&source);
+                    return cgi_security::html_response(
+                        500,
+                        "The configuration session is incomplete, start again",
+                    );
+                }
+            }
             BuildStep::Finalize => {
                 let main_config = MainConfiguration::provide_answers(&toml);
                 let config_data = toml::to_string(&main_config).unwrap();
                 #[cfg(feature = "tpm2")]
-                let (pw, econfig) = {
-                    #[cfg(feature = "tpm2")]
-                    let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-                    let (pw, econfig) = if let Some(tpm2) = &mut tpm2 {
+                let (pw, econfig, sealed_key, master_salt) = {
+                    // Probing separates "this machine has no tpm" from "this machine has a tpm
+                    // that refused", because the second case must not fall through to writing
+                    // the configuration key in the clear. This binary answers a web request, so
+                    // it reports a failure rather than panicking the process.
+                    let (mut tpm2, tpm2_probe_error) = match tpm2::tpm2_path() {
+                        Ok(node) => match tpm2::Tpm2::probe(node) {
+                            Ok(t) => (t, None),
+                            Err(e) => (None, Some(e)),
+                        },
+                        // A tcti that was refused is a device that cannot be used, from the
+                        // operator's point of view, and is reported with the reason below.
+                        Err(e) => (None, Some(e)),
+                    };
+                    let (pw, econfig, sealed_key, master_salt) = if let Some(tpm2) = &mut tpm2 {
                         let password2: [u8; 32] = rand::random();
 
                         let protected_password = tpm2::Password::build(
@@ -1220,45 +1345,124 @@ async fn main() {
 
                         let password_combined = protected_password.password();
 
-                        let econfig: Vec<u8> =
-                            tpm2::encrypt(config_data.as_bytes(), password_combined);
+                        let econfig: Vec<u8> = tpm2::encrypt(
+                            config_data.as_bytes(),
+                            password_combined,
+                            &main_config::config_file_name("default"),
+                        );
 
                         let epdata = protected_password.data();
-                        let tpmblob: tpm2::TpmBlob = tpm2.encrypt(&epdata).unwrap();
-
-                        (tpmblob.data(), econfig)
+                        // The master secret comes from the page immediately before this one, so
+                        // it lives for the length of one request: it is not written into the
+                        // session file, and it is not read out of the web server's environment,
+                        // where every other process sharing this uid could see it.
+                        let supplied = take_secret(&mut post_map, cgi_security::MASTER_FIELD)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| zeroize::Zeroizing::new(s.as_bytes().to_vec()));
+                        let binding = match main_config::master_binding_for_seal(supplied) {
+                            Ok(binding) => binding,
+                            Err(reason) => {
+                                return cgi_security::html_response(500, &reason);
+                            }
+                        };
+                        let auth = match &binding {
+                            Some(b) => Some(
+                                tpm2::master_auth("default", &b.salt, &b.secret)
+                                    .expect("Failed to derive the tpm2 authorization value"),
+                            ),
+                            None => None,
+                        };
+                        let blob = match tpm2.seal(&epdata, auth.as_ref()) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return cgi_security::html_response(
+                                    500,
+                                    &format!("Failed to seal key: {e}"),
+                                )
+                            }
+                        };
+                        let protected_key = tpm2::ProtectedKey::new(blob, auth.is_some());
+                        (
+                            Vec::new(),
+                            econfig,
+                            Some(protected_key.data()),
+                            // The loader needs the salt to stretch the secret the same way, so it
+                            // travels with the sealed key in the download.
+                            binding.map(|b| b.salt.to_vec()),
+                        )
                     } else {
+                        if let Some(e) = &tpm2_probe_error {
+                            service::log::error!("TPM2 unusable: {e}");
+                            return cgi_security::html_response(
+                                500,
+                                &format!(
+                                    "The tpm2 hardware could not be used, and writing an unprotected \
+                                     configuration key instead is not something this tool will do \
+                                     quietly. Repair the device or point RUST_IOT_TPM2_TCTI at the \
+                                     right tcti. The reason was: {e}"
+                                ),
+                            );
+                        }
                         service::log::error!("TPM2 NOT DETECTED!!!");
                         if main_config.tpm2_required() {
-                            return cgi::html_response(
+                            return cgi_security::html_response(
                                 500,
                                 "TPM2 not detected and i was told to require it",
                             );
                         }
                         let (pw, config_encrypted) =
                             main_config::do_encryption_without_tpm2(config_data, "default").await;
-                        (pw.as_bytes().to_vec(), config_encrypted)
+                        (pw.as_bytes().to_vec(), config_encrypted, None, None)
                     };
 
-                    (pw, econfig)
+                    (pw, econfig, sealed_key, master_salt)
                 };
                 #[cfg(not(feature = "tpm2"))]
-                let (pw, econfig) = {
+                let (pw, econfig, sealed_key, master_salt): (
+                    Vec<u8>,
+                    Vec<u8>,
+                    Option<Vec<u8>>,
+                    Option<Vec<u8>>,
+                ) = {
                     let (pw, config_encrypted) =
                         main_config::do_encryption_without_tpm2(config_data, "default").await;
-                    (pw.as_bytes().to_vec(), config_encrypted)
+                    (pw.as_bytes().to_vec(), config_encrypted, None, None)
                 };
                 use std::io::Write;
                 let mut zip_contents2 = Vec::new();
                 let mut zip_contents = std::io::Cursor::new(&mut zip_contents2);
                 let mut zip = zip::ZipWriter::new(&mut zip_contents);
-                zip.start_file(
-                    "default-credentials.bin",
-                    zip::write::SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Stored)
-                        .unix_permissions(0o600),
-                );
-                zip.write_all(&pw);
+                // The sealed key and the plaintext credentials are two different things,
+                // the loader looks for each under its own name.
+                if let Some(sealed_key) = &sealed_key {
+                    zip.start_file(
+                        "default-password.bin",
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored)
+                            .unix_permissions(0o600),
+                    );
+                    zip.write_all(sealed_key);
+                    // Without this the sealed key cannot be opened at all, because the master
+                    // secret is stretched with it. It is not a secret, but the download is the
+                    // only place the operator gets it from.
+                    if let Some(salt) = &master_salt {
+                        zip.start_file(
+                            main_config::salt_file_name("default"),
+                            zip::write::SimpleFileOptions::default()
+                                .compression_method(zip::CompressionMethod::Stored)
+                                .unix_permissions(0o600),
+                        );
+                        zip.write_all(salt);
+                    }
+                } else {
+                    zip.start_file(
+                        "default-credentials.bin",
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored)
+                            .unix_permissions(0o600),
+                    );
+                    zip.write_all(&pw);
+                }
                 zip.start_file(
                     "config.bin",
                     zip::write::SimpleFileOptions::default()
@@ -1266,8 +1470,11 @@ async fn main() {
                         .unix_permissions(0o600),
                 );
                 zip.write_all(&econfig);
+                // The run is over, so the collected pins and passwords go with it.
+                store.end(&source);
+                service::log::info!("Configuration produced for {source}");
                 if let Ok(a) = zip.finish() {
-                    return cgi::binary_response(200, "application/zip", zip_contents2);
+                    return cgi_security::zip_response(zip_contents2);
                 } else {
                     html.body(|b: &mut html::root::builders::BodyBuilder| {
                         b.text("FAILED creating settings");
@@ -1277,8 +1484,32 @@ async fn main() {
                 }
             }
         }
+        // Store what this step collected before the response leaves, so the next request can
+        // read it back from the server instead of out of the browser.
+        if let Some(session) = &mut session {
+            session.step = step_number;
+            match toml::to_string(&toml) {
+                Ok(answers) => session.answers = answers,
+                Err(e) => {
+                    store.end(&source);
+                    service::log::error!("Failed to serialize the configuration: {e}");
+                    return cgi_security::html_response(
+                        500,
+                        "The configuration could not be stored, start again",
+                    );
+                }
+            }
+            // The master secret is never stored with the session. It is asked for again on the
+            // page that leads into the sealing, so the only copy of it lives in one request.
+            if let Err(e) = store.save(session) {
+                return cgi_security::refusal(&e);
+            }
+        }
         let html = html.build();
-        cgi::html_response(200, html.to_string())
+        cgi_security::with_cookie(
+            cgi_security::html_response(200, html.to_string()),
+            cookie.as_ref(),
+        )
     })
     .await
 }

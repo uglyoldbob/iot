@@ -5,6 +5,7 @@
 
 //! This binary is used to destroy the elements necessary to operate an iot instance.
 
+mod applets;
 #[path = "ca/ca_common.rs"]
 /// The ca module, with code used to destroy a ca
 mod ca;
@@ -36,11 +37,24 @@ struct Args {
     #[arg(long, default_value_t = false)]
     delete: bool,
 
+    /// Report everything that would be destroyed without touching anything
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+
+    /// Destroy without taking a database backup first
+    ///
+    /// Destroying deletes the database along with the sealed keys, and there is
+    /// no way back without that dump. The default is therefore to refuse to
+    /// destroy when the backup fails; this flag accepts the loss deliberately.
+    #[arg(long, default_value_t = false)]
+    skip_backup: bool,
+
     /// The program should run for test mode
     #[arg(long, default_value_t = false)]
     test: bool,
 }
 
+#[allow(clippy::too_many_lines)]
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
@@ -53,7 +67,7 @@ async fn main() {
 
     let name = args.name;
 
-    if !args.delete {
+    if !args.delete && !args.dry_run {
         println!("Enter yes two times to delete the configuration");
         let p: userprompt::Password2 =
             userprompt::Password2::prompt(Some("Delete?"), None).unwrap();
@@ -64,14 +78,6 @@ async fn main() {
 
     let mut exe = std::env::current_exe().unwrap();
     exe.pop();
-
-    if !args.test {
-        let mut service = service::Service::new(format!("rust-iot-{}", name));
-        if service.exists() {
-            let _ = service.stop();
-            let _ = service.delete_async().await;
-        }
-    }
 
     println!(
         "The path for the iot instance config is {}",
@@ -85,114 +91,106 @@ async fn main() {
     let mut f = tokio::fs::File::open(&config_file).await.unwrap();
     f.read_to_end(&mut settings_con).await.unwrap();
 
-    let settings: MainConfiguration;
+    // Loading the configuration already handles both the tpm2 sealed key and the
+    // plaintext credentials file, including refusing to silently downgrade.
+    let mut password_combined: Option<zeroize::Zeroizing<Vec<u8>>> = None;
+    let settings = MainConfiguration::load(
+        config_path.clone(),
+        &name,
+        settings_con,
+        &mut password_combined,
+    )
+    .await;
 
-    #[cfg(not(feature = "tpm2"))]
-    let mut password: Option<String> = None;
-
-    #[cfg(not(feature = "tpm2"))]
-    if password.is_none() {
-        let mut pw = Vec::new();
-        let mut f = tokio::fs::File::open(config_path.join(format!("{}-credentials.bin", name)))
-            .await
-            .unwrap();
-        f.read_to_end(&mut pw).await.unwrap();
-        let mut pw = String::from_utf8(pw).unwrap();
-        loop {
-            if pw.ends_with('\n') {
-                pw.pop();
-                continue;
-            }
-            if pw.ends_with('\r') {
-                pw.pop();
-                continue;
-            }
-            break;
+    // Everything this program is about to remove, assembled in one place so that
+    // `--dry-run` says exactly what a real run would do.
+    let mut targets: Vec<String> = Vec::new();
+    if !args.test {
+        let mut service = service::Service::new(format!("rust-iot-{}", name));
+        if service.exists() {
+            targets.push(format!("service rust-iot-{name} (stopped and deleted)"));
         }
-        password = Some(pw);
-    }
-
-    let do_without_tpm2 = |settings_con: Vec<u8>| async {
-        let mut password: Option<String> = None;
-        if password.is_none() {
-            let mut pw = Vec::new();
-            let mut f =
-                tokio::fs::File::open(config_path.join(format!("{}-credentials.bin", name)))
-                    .await
-                    .unwrap();
-            f.read_to_end(&mut pw).await.unwrap();
-            let mut pw = String::from_utf8(pw).unwrap();
-            loop {
-                if pw.ends_with('\n') {
-                    pw.pop();
-                    continue;
-                }
-                if pw.ends_with('\r') {
-                    pw.pop();
-                    continue;
-                }
-                break;
+        #[cfg(target_os = "linux")]
+        {
+            let dropin =
+                std::path::PathBuf::from(format!("/etc/systemd/system/rust-iot-{name}.service.d"));
+            if dropin.exists() {
+                targets.push(format!("systemd restart drop-in {}", dropin.display()));
             }
-            password = Some(pw);
-        }
-        if password.is_none() {
-            let mut password2: userprompt::Password;
-            loop {
-                print!("Please enter a password:");
-                std::io::stdout().flush().unwrap();
-                password2 = userprompt::Password::prompt(None, None).unwrap();
-                if !password2.is_empty() {
-                    password = Some(password2.to_string());
-                    break;
-                }
-            }
-        }
-
-        let password = password.expect("No password provided");
-        let password_combined = password.as_bytes();
-        let pconfig = tpm2::decrypt(settings_con, password_combined);
-        let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
-        if settings2.is_err() {
-            panic!(
-                "Failed to parse configuration file {}",
-                settings2.err().unwrap()
-            );
-        }
-        settings2.unwrap()
-    };
-
-    #[cfg(feature = "tpm2")]
-    {
-        let mut tpm_data = Vec::new();
-        let mut f = tokio::fs::File::open(config_path.join(format!("{}-password.bin", name)))
-            .await
-            .unwrap();
-
-        f.read_to_end(&mut tpm_data).await.unwrap();
-
-        let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-
-        if let Some(tpm2) = &mut tpm2 {
-            let tpm_data = tpm2::TpmBlob::rebuild(&tpm_data);
-
-            let epdata = tpm2.decrypt(tpm_data).unwrap();
-            let protected_password = tpm2::Password::rebuild(&epdata);
-            let password_combined = protected_password.password();
-
-            let pconfig = tpm2::decrypt(settings_con, password_combined);
-
-            let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
-            if settings2.is_err() {
-                panic!("Failed to parse configuration file");
-            }
-            settings = settings2.unwrap();
-        } else {
-            settings = do_without_tpm2(settings_con).await;
         }
     }
-    #[cfg(not(feature = "tpm2"))]
-    {
-        settings = do_without_tpm2(settings_con).await;
+    targets.push(format!("configuration {}", config_file.display()));
+    for suffix in ["password.bin", "password.salt", "credentials.bin"] {
+        let p = config_path.join(format!("{name}-{suffix}"));
+        if p.exists() {
+            targets.push(format!("secret material {}", p.display()));
+        }
+    }
+    let proxy_name = std::path::PathBuf::from(format!("./reverse-proxy-{name}.txt"));
+    if proxy_name.exists() {
+        targets.push(format!("reverse proxy notes {}", proxy_name.display()));
+    }
+    match &settings.pki {
+        ca::PkiConfigurationEnum::AddedCa(_) => {
+            targets.push("the added certificate authority storage backend".to_string());
+        }
+        ca::PkiConfigurationEnum::Pki(pki) => {
+            for (ca_name, _) in &pki.local_ca {
+                targets.push(format!("certificate authority {ca_name} storage backend"));
+            }
+        }
+        ca::PkiConfigurationEnum::Ca(_) => {
+            targets.push("the certificate authority storage backend".to_string());
+        }
+    }
+    println!("The following will be destroyed:");
+    for target in &targets {
+        println!("  - {target}");
+    }
+    if args.dry_run {
+        println!("Dry run: nothing above was touched.");
+        return;
+    }
+
+    // The dump happens before anything is stopped or deleted: it is only worth
+    // having if it succeeds, and a destroyed authority cannot be backed up
+    // afterwards. A backend stored nowhere has nothing to dump.
+    if !args.skip_backup {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        match &settings.pki {
+            ca::PkiConfigurationEnum::AddedCa(ca) => {
+                let cfg = ca.get_ca("dummy", &settings);
+                let dest = config_path.join(format!("{name}-backup-{stamp}"));
+                backup_authority(&cfg.path, "the added certificate authority", &dest).await;
+            }
+            ca::PkiConfigurationEnum::Pki(pki) => {
+                for (ca_name, ca) in &pki.local_ca {
+                    let cfg = ca.get_ca(ca_name, &settings);
+                    let dest = config_path.join(format!("{name}-{ca_name}-backup-{stamp}"));
+                    backup_authority(&cfg.path, ca_name, &dest).await;
+                }
+            }
+            ca::PkiConfigurationEnum::Ca(ca) => {
+                let cfg = ca.get_ca(&settings);
+                let dest = config_path.join(format!("{name}-backup-{stamp}"));
+                backup_authority(&cfg.path, "the certificate authority", &dest).await;
+            }
+        }
+    }
+
+    if !args.test {
+        let mut service = service::Service::new(format!("rust-iot-{}", name));
+        if service.exists() {
+            if let Err(e) = service.stop() {
+                println!("Failed to stop the service: {e:?}");
+            }
+            if let Err(e) = service.delete_async().await {
+                println!("Failed to delete the service: {e:?}");
+            }
+        }
     }
 
     match &settings.pki {
@@ -214,35 +212,86 @@ async fn main() {
         }
     }
     drop(settings);
-    std::fs::remove_file(config_file).unwrap();
-
-    let do_without_tpm2 = || async {
-        let p = config_path.join(format!("{}-credentials.bin", name));
-        let _e = std::fs::remove_file(p);
-    };
-
-    #[cfg(feature = "tpm2")]
-    {
-        let tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-        if tpm2.is_some() {
-            let p = config_path.join(format!("{}-password.bin", name));
-            let mut perms = std::fs::metadata(&p).unwrap().permissions();
-            perms.set_readonly(false);
-            std::fs::set_permissions(&p, perms).unwrap();
-            let e = std::fs::remove_file(&p);
-            println!("Delete {} = {:?}", p.display(), e);
-        } else {
-            println!("TPM2 NOT DETECTED!!!");
-            do_without_tpm2().await;
-        };
-    }
-    #[cfg(not(feature = "tpm2"))]
-    {
-        do_without_tpm2().await;
+    if let Err(e) = std::fs::remove_file(&config_file) {
+        println!("Failed to delete {}: {e}", config_file.display());
     }
 
-    let proxy_name = std::path::PathBuf::from(format!("./reverse-proxy-{}.txt", &name));
+    // Remove whichever key material exists. The sealed tpm2 key and the plaintext
+    // credentials file are independent, so both are attempted rather than guessing from
+    // whether the hardware happens to be reachable right now.
+    for suffix in ["password.bin", "credentials.bin"] {
+        let p = config_path.join(format!("{name}-{suffix}"));
+        if !p.exists() {
+            continue;
+        }
+        match std::fs::metadata(&p) {
+            Ok(m) => {
+                let mut perms = m.permissions();
+                perms.set_readonly(false);
+                if let Err(e) = std::fs::set_permissions(&p, perms) {
+                    println!("Failed to make {} writable: {e}", p.display());
+                }
+            }
+            Err(e) => println!("Failed to read the permissions of {}: {e}", p.display()),
+        }
+        match std::fs::remove_file(&p) {
+            Ok(()) => println!("Delete {}", p.display()),
+            Err(e) => println!("Failed to delete {}: {e}", p.display()),
+        }
+    }
+
     if proxy_name.exists() {
-        let _ = tokio::fs::remove_file(proxy_name).await;
+        match tokio::fs::remove_file(&proxy_name).await {
+            Ok(()) => println!("Delete {}", proxy_name.display()),
+            Err(e) => println!("Failed to delete {}: {e}", proxy_name.display()),
+        }
+    }
+
+    // The restart drop-in that rust-iot-construct installed alongside the unit.
+    // `Service::delete` only removes the unit file itself and would leave this
+    // behind to be picked up by the next service built under the same name.
+    #[cfg(target_os = "linux")]
+    {
+        let dropin =
+            std::path::PathBuf::from(format!("/etc/systemd/system/rust-iot-{name}.service.d"));
+        if dropin.exists() {
+            match std::fs::remove_dir_all(&dropin) {
+                Ok(()) => {
+                    println!("Delete {}", dropin.display());
+                    // Without a reload the daemon keeps a stale unit definition
+                    // cached until something else reloads it.
+                    let _ = std::process::Command::new("systemctl")
+                        .arg("daemon-reload")
+                        .status();
+                }
+                Err(e) => println!("Failed to remove {}: {e}", dropin.display()),
+            }
+        }
+    }
+}
+
+/// Back one authority up, or refuse the whole destruction.
+///
+/// A backup is only worth having when it has been read back: the sqlite dump is
+/// integrity checked and the mysql dump is verified to have completed, so an
+/// empty or corrupt file never talks this program out of keeping the authority.
+async fn backup_authority(
+    storage: &ca::CaCertificateStorageBuilder,
+    ca_name: &str,
+    dest: &std::path::Path,
+) {
+    print!("Backing up {ca_name} to {} ... ", dest.display());
+    let _ = std::io::stdout().flush();
+    match storage.dump_backup(dest).await {
+        Ok(()) => println!("done"),
+        Err(e) => {
+            println!("FAILED");
+            println!("Refusing to destroy: the backup of {ca_name} failed: {e}");
+            println!(
+                "Fix the backup, or pass --skip-backup if losing this authority \
+                 is acceptable."
+            );
+            std::process::exit(1);
+        }
     }
 }

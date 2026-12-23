@@ -11,6 +11,9 @@ use std::{
 #[path = "../src/hsm2.rs"]
 mod hsm2;
 
+#[path = "../src/applets/mod.rs"]
+mod applets;
+
 #[path = "../src/ca/ca_common.rs"]
 mod ca;
 
@@ -30,7 +33,8 @@ use tokio_rustls::rustls::{server::WebPkiClientVerifier, RootCertStore, ServerCo
 use crate::{
     ca::CaCertificate,
     main_config::HttpsSettings,
-    webserver::{ExtraContext, UserCert, UserCerts, WebHandlerTrait, WebResponse, WebRouter},
+    utility::{PostContent, UserCert, UserCerts},
+    webserver::{ExtraContext, WebHandlerTrait, WebResponse, WebRouter},
 };
 
 #[path = "../src/utility.rs"]
@@ -205,7 +209,7 @@ async fn handle<'a>(
     }
     let webrequest_data = post_data.clone().unwrap_or_default();
 
-    let post_data = webserver::PostContent::new(post_data, rparts.headers.to_owned());
+    let post_data = utility::PostContent::new(post_data, rparts.headers.to_owned());
 
     let mut get_map = HashMap::new();
     let get_data = rparts.uri.query().unwrap_or("");
@@ -499,7 +503,11 @@ async fn build_https_server() -> (
     let (key_pair, pkey) = cert_common::HttpsSigningMethod::RsaSha256
         .generate_keypair(4096)
         .unwrap();
-    let mut certparams = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    // Both spellings of loopback are named, so the client can connect using whichever one
+    // `localhost` resolves to on the machine running the tests.
+    let mut certparams =
+        rcgen::CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .unwrap();
     certparams.distinguished_name = rcgen::DistinguishedName::new();
     certparams
         .distinguished_name
@@ -566,7 +574,7 @@ async fn cgi_test1() {
         .add_root_certificate(rcert.clone())
         .build()
         .unwrap()
-        .get("https://127.0.0.1:3000/rust-iot.cgi")
+        .get("https://localhost:3000/rust-iot.cgi")
         .send()
         .await
         .expect("Failed to get main url")

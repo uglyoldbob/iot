@@ -431,11 +431,11 @@ pub fn generate_csr_rsa_sha256() -> Option<timeout::TimeoutHandleCsrWork> {
 }
 
 #[wasm_bindgen]
-/// Generate a request for a ecdsa sha256 certificate
-pub fn generate_csr_ecdsa_sha256() -> Option<timeout::TimeoutHandleCsrWork> {
+/// Generate a request for a ecdsa sha384 certificate
+pub fn generate_csr_ecdsa_sha384() -> Option<timeout::TimeoutHandleCsrWork> {
     crate::utils::set_panic_hook();
     wasm_logger::init(wasm_logger::Config::default());
-    generate_csr(cert_common::HttpsSigningMethod::EcdsaSha256)
+    generate_csr(cert_common::HttpsSigningMethod::EcdsaSha384)
 }
 
 /// Retrieve the contents of the specified file in a nice Vec<u8>, if possible.

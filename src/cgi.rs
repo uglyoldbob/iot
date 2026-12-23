@@ -7,6 +7,7 @@
 //For the html crate
 #![recursion_limit = "512"]
 
+mod applets;
 mod ca;
 mod hsm2;
 mod tpm2;
@@ -22,7 +23,297 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 
-use crate::webserver::{PostContent, UserCert};
+use crate::utility::{PostContent, UserCert};
+
+async fn run_command(
+    action: Option<&str>,
+    p: crate::utility::WebPageContext,
+    get_map: HashMap<String, String>,
+) -> cgi::Response {
+    match action {
+        Some("download_ca") => {
+            let resp = ca::ca_get_cert(p).await;
+            let b = resp
+                .response
+                .clone()
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let mut r = cgi::Response::new(b.to_vec());
+            for h in resp.response.headers() {
+                r.headers_mut().append(h.0, h.1.to_owned());
+            }
+            r
+        }
+        Some("request_signature") => {
+            let resp = ca::ca_request(p).await;
+            let b = resp
+                .response
+                .clone()
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("request_reject") => {
+            let resp = ca::ca_reject_request(p).await;
+            let b = resp
+                .response
+                .clone()
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("revoke_cert") => {
+            let resp = ca::ca_revoke_certificate(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("submit_request") => {
+            let resp = ca::ca_submit_request(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("view_cert") => {
+            //TODO determine when to show https and when to show ssh certs?
+            let resp = ca::ca_view_user_https_cert(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("privacy") => {
+            let resp = ca::ca_privacy(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("admin") => {
+            let resp = ca::ca_get_admin(p).await;
+            let b = resp
+                .response
+                .clone()
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            if resp.response.headers().get("Content-Type").is_some() {
+                let mut r = cgi::Response::new(b.to_vec());
+                for h in resp.response.headers() {
+                    r.headers_mut().append(h.0, h.1.to_owned());
+                }
+                r
+            } else {
+                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+                cgi::html_response(200, response)
+            }
+        }
+        Some("list_pending_requests") => {
+            let resp = ca::ca_list_https_requests(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("request_sign") => {
+            let resp = ca::ca_sign_request(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("get_cert") => {
+            let resp = ca::ca_get_user_cert(p).await;
+            let b = resp
+                .response
+                .clone()
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            if resp.response.headers().get("Content-Type").is_some() {
+                let mut r = cgi::Response::new(b.to_vec());
+                for h in resp.response.headers() {
+                    r.headers_mut().append(h.0, h.1.to_owned());
+                }
+                r
+            } else {
+                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+                cgi::html_response(200, response)
+            }
+        }
+        Some("view_all_certs") => {
+            let resp = ca::ca_view_all_certs(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("add_applet") => {
+            let resp = ca::ca_add_applet_form(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("view_applet") => {
+            let resp = ca::ca_view_applet(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("refresh_certificate_search") => {
+            let resp = ca::ca_refresh_certificate_search(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("api") => {
+            let resp = ca::ca_api(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+        Some("register_android") => {
+            if get_map.get("check").is_some() {
+                let resp = ca::ca_get_user_cert(p).await;
+                let b = resp
+                    .response
+                    .clone()
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap_or_default()
+                    .to_bytes();
+                let b = b.as_ref();
+                if resp.response.headers().get("Content-Type").is_some() {
+                    let mut r = cgi::Response::new(b.to_vec());
+                    for h in resp.response.headers() {
+                        r.headers_mut().append(h.0, h.1.to_owned());
+                    }
+                    r
+                } else {
+                    let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+                    cgi::html_response(200, response)
+                }
+            } else {
+                let resp = ca::ca_submit_request(p).await;
+                let b = resp
+                    .response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap_or_default()
+                    .to_bytes();
+                let b = b.as_ref();
+                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+                cgi::html_response(200, response)
+            }
+        }
+        _ => {
+            let resp = ca::ca_main_page(p).await;
+            let b = resp
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_default()
+                .to_bytes();
+            let b = b.as_ref();
+            let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
+            cgi::html_response(200, response)
+        }
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -35,12 +326,9 @@ async fn main() {
         if config.read_to_end(&mut contents).is_err() {
             return cgi::html_response(500, "Invalid configuration 2");
         }
-        let mut password_combined: Option<Vec<u8>> = None;
+        let mut password_combined: Option<zeroize::Zeroizing<Vec<u8>>> = None;
         let settings =
             MainConfiguration::load("./".into(), "default", contents, &mut password_combined).await;
-        if true {
-            service::log::info!("Config is {:#?}<br />\n", settings);
-        }
 
         let post_data = request.body().clone();
         let post_data = hyper::body::Bytes::from(post_data);
@@ -63,7 +351,13 @@ async fn main() {
         };
         let hsm = match settings
             .pki
-            .init_hsm(&"./".into(), "default", &settings, admin_csr.as_ref())
+            .init_hsm(
+                &"./".into(),
+                "default",
+                &settings,
+                admin_csr.as_ref(),
+                password_combined.as_ref(),
+            )
             .await
         {
             Ok(h) => h,
@@ -120,7 +414,7 @@ async fn main() {
             get_map
         };
 
-        let mut ucerts = webserver::UserCerts::new();
+        let mut ucerts = utility::UserCerts::new();
         if let Ok(cert) = std::env::var("SSL_CLIENT_CERT") {
             if let Ok(c) = x509_cert::Certificate::from_pem(cert) {
                 ucerts.inner.push(UserCert::HttpsCert(c));
@@ -134,7 +428,23 @@ async fn main() {
             .flatten()
             .unwrap_or_default();
 
-        let p = crate::webserver::WebPageContext {
+        // The front end web server asserts this value (it is `REMOTE_ADDR` from its own
+        // socket), which is the most anyone can say about the caller of a cgi process.
+        // Audit records take it as-is; the port is not passed along, so it is recorded
+        // as 0.
+        let peer = request
+            .headers()
+            .get("x-cgi-remote-addr")
+            .and_then(|a| a.to_str().ok())
+            .and_then(|a| {
+                a.parse::<std::net::SocketAddr>().ok().or_else(|| {
+                    a.parse::<std::net::IpAddr>()
+                        .map(|ip| std::net::SocketAddr::new(ip, 0))
+                        .ok()
+                })
+            });
+
+        let p = crate::utility::WebPageContext {
             delivery: main_config::PageDelivery::Cgi,
             https: true,
             domain: domain.to_string(),
@@ -143,166 +453,52 @@ async fn main() {
             get: get_map.clone(),
             proxy: String::new(),
             logincookie: None,
+            peer,
             pool: None,
             user_certs: ucerts,
             pki_type: settings.pki.clone().into(),
             pki: pki.clone(),
         };
 
-        match get_map.get("action").map(|a| a.as_str()) {
-            Some("download_ca") => {
-                let resp = ca::ca_get_cert(p).await;
-                let b = resp
-                    .response
-                    .clone()
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let mut r = cgi::Response::new(b.to_vec());
-                for h in resp.response.headers() {
-                    r.headers_mut().append(h.0, h.1.to_owned());
+        // The same site isolation the dedicated server applies, here keyed on the `action`
+        // parameter because everything the cgi binary does is selected that way.
+        //
+        // Identity in this deployment is the client certificate the web server forwards
+        // through `SSL_CLIENT_CERT`, which a browser will offer again on a request started by
+        // some other site, so a state changing action has to be able to show where it came
+        // from. The web server turns `HTTP_SEC_FETCH_SITE` and `HTTP_ORIGIN` into ordinary
+        // request headers for us.
+        let action = post_map
+            .get("action")
+            .or_else(|| get_map.get("action"))
+            .map(|a| a.as_str());
+        if let Some(action) = action {
+            if utility::is_mutating_action(action) {
+                let hdrs = request.headers();
+                let cross_site = utility::cross_site_state_change(
+                    hdrs.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+                    hdrs.get("origin").and_then(|v| v.to_str().ok()),
+                    hdrs.get("host").and_then(|v| v.to_str().ok()),
+                );
+                if cross_site {
+                    service::log::warn!("Refusing a cross site request to action {action}");
+                    return cgi::html_response(
+                        403,
+                        "cross site requests may not change the state of an authority",
+                    );
                 }
-                r
-            }
-            Some("request_signature") => {
-                let resp = ca::ca_request(p).await;
-                let b = resp
-                    .response
-                    .clone()
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                cgi::html_response(200, response)
-            }
-            Some("submit_request") => {
-                let resp = ca::ca_submit_request(p).await;
-                let b = resp
-                    .response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                cgi::html_response(200, response)
-            }
-            Some("view_cert") => {
-                let resp = ca::ca_view_user_https_cert(p).await;
-                let b = resp
-                    .response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                cgi::html_response(200, response)
-            }
-            Some("admin") => {
-                let resp = ca::ca_get_admin(p).await;
-                let b = resp
-                    .response
-                    .clone()
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                if let Some(ct) = resp.response.headers().get("Content-Type") {
-                    let mut r = cgi::Response::new(b.to_vec());
-                    for h in resp.response.headers() {
-                        r.headers_mut().append(h.0, h.1.to_owned());
-                    }
-                    r
-                } else {
-                    let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                    cgi::html_response(200, response)
-                }
-            }
-            Some("list_pending_requests") => {
-                let resp = ca::ca_list_https_requests(p).await;
-                let b = resp
-                    .response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                cgi::html_response(200, response)
-            }
-            Some("request_sign") => {
-                let resp = ca::ca_sign_request(p).await;
-                let b = resp
-                    .response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                cgi::html_response(200, response)
-            }
-            Some("get_cert") => {
-                let resp = ca::ca_get_user_cert(p).await;
-                let b = resp
-                    .response
-                    .clone()
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                if let Some(ct) = resp.response.headers().get("Content-Type") {
-                    let mut r = cgi::Response::new(b.to_vec());
-                    for h in resp.response.headers() {
-                        r.headers_mut().append(h.0, h.1.to_owned());
-                    }
-                    r
-                } else {
-                    let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                    cgi::html_response(200, response)
-                }
-            }
-            Some("view_all_certs") => {
-                let resp = ca::ca_view_all_certs(p).await;
-                let b = resp
-                    .response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                cgi::html_response(200, response)
-            }
-            _ => {
-                let resp = ca::ca_main_page(p).await;
-                let b = resp
-                    .response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap_or_default()
-                    .to_bytes();
-                let b = b.as_ref();
-                let response: String = String::from_utf8(b.to_vec()).unwrap_or_default();
-                cgi::html_response(200, response)
             }
         }
+
+        if let Some(action) = post_map.get("action") {
+            return run_command(Some(action), p, get_map).await;
+        }
+        run_command(
+            get_map.clone().get("action").map(|a| a.as_str()),
+            p,
+            get_map,
+        )
+        .await
     })
     .await
 }

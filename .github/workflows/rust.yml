@@ -1,29 +1,109 @@
 name: Rust
 
+# CI must fire on the active branch, not just `master` (which lags far behind).
+# Once `android` is promoted and merged, re-drop it from these triggers.
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "master", "android" ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "master", "android" ]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Cheap gates first: formatting is blocking; clippy and advisories start
+  # non-blocking so the initial backlog can be triaged without freezing the
+  # pipeline. Flip each continue-on-error to false once it goes green.
+  quality:
+    name: Format, lints & supply chain
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Format check
+      run: cargo fmt --all --check
+    - name: Install build dependencies for clippy
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pkgconf libpcsclite-dev libssl-dev
+    - name: Clippy
+      continue-on-error: true # TODO(roadmap): remove once the warning backlog is cleared
+      run: cargo clippy --all-targets -- -D warnings
+    - name: cargo-deny (bans, licenses, sources)
+      uses: EmbarkStudios/cargo-deny-action@v2
+      with:
+        command: check bans licenses sources
+    - name: cargo-deny (advisories)
+      continue-on-error: true # TODO(roadmap): make blocking after the first advisory triage
+      uses: EmbarkStudios/cargo-deny-action@v2
+      with:
+        command: check advisories
+
   build:
 
     runs-on: ubuntu-latest
+
+    # The tpm2 feature probes a tpm2-tss installation (>= 4.1.3, newer than the
+    # runner image provides), so it is built at the top of the checkout below
+    # (gitignored, and outside target/ so it cannot be cargo cleaned away).
+    #
+    # mysql: the storage contract tests skip themselves unless RUST_IOT_MYSQL_URL
+    # names a server they are allowed to destroy. Without one the entire mysql
+    # backend would ship untested, so CI offers a throwaway instance; the
+    # credentials below are CI-scoped and exist only for the job.
+    #
+    # swtpm: the coverage run builds with --features tpm2, whose hardware tests
+    # need a tpm. The simulator on loopback plays that role here exactly as it
+    # does in the tpm2 job below.
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: rust_iot_test
+          MYSQL_USER: rustiot
+          MYSQL_PASSWORD: ci-mysql-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u root -pci-root-password"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+
+    env:
+      TPM2_TSS_PATH: ${{ github.workspace }}/tss-prefix
+      PKG_CONFIG_PATH: ${{ github.workspace }}/tss-prefix/lib/pkgconfig
+      # The test binaries reach tpm2-tss through its soname; without this the
+      # older 4.0.x in the runner image would satisfy it silently (see
+      # scripts/test-tpm2.sh for the long version).
+      LD_LIBRARY_PATH: ${{ github.workspace }}/tss-prefix/lib
+      RUST_IOT_MYSQL_URL: mysql://rustiot:ci-mysql-password@127.0.0.1:3306/rust_iot_test
+      RUST_IOT_TPM2_TCTI: swtpm:host=localhost,port=2321
 
     steps:
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y pkgconf libpcsclite-dev softhsm2 libsofthsm2 help2man openjdk-8-jdk maven ant opensc pcscd pcsc-tools libpcsclite-dev
+        sudo apt-get install -y pkgconf libpcsclite-dev softhsm2 libsofthsm2 help2man openjdk-8-jdk maven ant opensc pcscd pcsc-tools libpcsclite-dev libssl-dev libcurl4-openssl-dev swtpm
         sudo apt-get install libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libtpms0 libtss2-tcti-libtpms0t64
         sudo apt-get install libcurl4t64 libcurl3t64-gnutls libcurl4-openssl-dev
     - uses: actions/checkout@v4
       with:
         submodules: recursive
+    - name: Build tpm2-tss
+      run: scripts/build-tpm2-tss.sh
+    - name: Start the tpm2 simulator
+      run: |
+        mkdir -p /tmp/swtpm
+        swtpm socket \
+          --tpm2 \
+          --tpmstate dir=/tmp/swtpm \
+          --server type=network,host=localhost,port=2321 \
+          --ctrl type=unixio,path=/tmp/swtpm/swtpm.sock \
+          --flags not-need-init,startup-clear &
+        # Give the simulator a moment to start listening.
+        sleep 3
     - name: Set up Java 8
       uses: actions/setup-java@v4
       with:
@@ -62,7 +142,9 @@ jobs:
         ant
     - name: Install system dependencies2
       run: |
-        cargo install wasm-pack
+        # Pinned so a release cannot silently change what the wasm build (and
+        # therefore the shipped web content) is produced by.
+        cargo install wasm-pack --version 0.13.1
     - name: Build
       run: cargo build --verbose --all-features
     - name: Run tests
@@ -70,18 +152,94 @@ jobs:
         export PCSCD_DEBUG="-d -a"
         . .github/restart-pcscd.sh
         cargo test --verbose
+    - name: Kill orphaned test servers
+      # A killed run of tests/ca can leave its `rust-iot --shutdown` child alive
+      # (TheServer::drop never runs under SIGKILL), and the orphan keeps holding
+      # ports 3000/3001. Every later suite then fails misleadingly with poll
+      # timeouts rather than anything about the real problem.
+      if: always()
+      run: pkill -f 'rust-iot --' || true
     - name: Install cargo-llvm-cov
-      uses: taiki-e/install-action@cargo-llvm-cov
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-llvm-cov@0.6.16
     - name: Generate code coverage
       run: |
         export PCSCD_DEBUG="-d -a"
         . .github/restart-pcscd.sh
         cargo clean
-        cargo llvm-cov --codecov --output-path codecov.json
+        # tpm2 is included so the uploaded coverage reflects the feature-gated
+        # sealing code as well; the simulator started above backs its tests.
+        cargo llvm-cov --features tpm2 --codecov --output-path codecov.json
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: codecov.json
         fail_ci_if_error: true
+    - name: Kill orphaned test servers
+      # Same as above, so a coverage run that got killed cannot outlive the job
+      # in any form the next step could mistake for a live service.
+      if: always()
+      run: pkill -f 'rust-iot --' || true
 
+  # The default test run does not enable the tpm2 feature, which leaves every tpm2 code
+  # path uncompiled and untested. This job builds with the feature and runs the tpm2 test
+  # suite against a software simulator so the sealing and unsealing logic is actually
+  # exercised. See tpm2::TCTI_ENV_VAR for how the tcti is selected.
+  tpm2:
+    name: TPM2 tests (swtpm simulator)
+    runs-on: ubuntu-latest
+
+    # The tss paths are deliberately not set here. Both scripts work out the same prefix
+    # from the repository, and scripts/test-tpm2.sh additionally sets LD_LIBRARY_PATH, so
+    # that the test binary uses the build above rather than the older tpm2-tss whose
+    # soname the runner image supplies.
+
+    steps:
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pkgconf libpcsclite-dev libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libssl-dev libcurl4-openssl-dev swtpm libtpms0
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - name: Build tpm2-tss
+      run: scripts/build-tpm2-tss.sh
+    - name: Start the tpm2 simulator
+      run: |
+        mkdir -p /tmp/swtpm
+        swtpm socket \
+          --tpm2 \
+          --tpmstate dir=/tmp/swtpm \
+          --server type=network,host=localhost,port=2321 \
+          --ctrl type=unixio,path=/tmp/swtpm/swtpm.sock \
+          --flags not-need-init,startup-clear &
+        # Give the simulator a moment to start listening.
+        sleep 3
+    - name: Run tpm2 tests
+      env:
+        # The simulator is bound to the same name used here, so both resolve it the same
+        # way whatever `localhost` means on the runner.
+        RUST_IOT_TPM2_TCTI: swtpm:host=localhost,port=2321
+      # Sets TPM2_TSS_PATH, PKG_CONFIG_PATH and LD_LIBRARY_PATH, says which tcti it found,
+      # then runs cargo test --features tpm2 --test tpm2 and passes its status along.
+      run: scripts/test-tpm2.sh
+
+  # Nothing under #[cfg(windows)] is compiled by the linux jobs, which is how the
+  # windows security work sat broken. This job type checks it; cargo check (rather
+  # than build) keeps the windows-only link prerequisites out of the picture, and
+  # dev-dependencies (openssl's windows build tooling) are not checked at all.
+  windows:
+    name: Windows type check
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install wasm-pack
+      # build.rs refuses to produce stale web content, so node and wasm-pack are
+      # needed here just as they are on linux. Both ship with the runner image
+      # except wasm-pack itself.
+      run: cargo install wasm-pack --version 0.13.1
+    - name: Check
+      continue-on-error: true # TODO(roadmap): remove once the windows backlog is triaged
+      run: cargo check --verbose

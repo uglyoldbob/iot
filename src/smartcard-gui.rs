@@ -12,6 +12,7 @@ use std::{collections::HashMap, io::Write};
 use der::EncodePem;
 pub use main_config::MainConfiguration;
 
+mod applets;
 #[path = "ca/ca_common.rs"]
 /// The ca module, with code used to construct a ca
 mod ca;
@@ -80,6 +81,12 @@ impl AppCommon {
     }
 }
 
+/// Handle the card operations that have to talk to the ca over https.
+///
+/// The clients pin the ca's own issuer with `ca_certs` and deliberately leave hostname
+/// verification on. These requests carry the admin access token and return the admin
+/// pkcs#12, so accepting any hostname would let any certificate that chains to a trusted
+/// root capture the token and impersonate the authority.
 async fn handle_card_stuff(
     mut recv: tokio::sync::mpsc::Receiver<smartcard_root::Message>,
     send: tokio::sync::mpsc::Sender<smartcard_root::Response>,
@@ -96,11 +103,7 @@ async fn handle_card_stuff(
                         client = client.add_root_certificate(cert);
                     }
                 }
-                if let Ok(client) = client
-                    .danger_accept_invalid_hostnames(true)
-                    .use_rustls_tls()
-                    .build()
-                {
+                if let Ok(client) = client.use_rustls_tls().build() {
                     let url = match server {
                         ServerConfig::DedicatedServer { url } => {
                             format!("{}/ca/get_admin.rs", url)
@@ -185,11 +188,7 @@ async fn handle_card_stuff(
                         client = client.add_root_certificate(cert);
                     }
                 }
-                if let Ok(client) = client
-                    .danger_accept_invalid_hostnames(true)
-                    .use_rustls_tls()
-                    .build()
-                {
+                if let Ok(client) = client.use_rustls_tls().build() {
                     let url_get = url_encoded_data::stringify(&[
                         ("serial", crate::utility::encode_hex(&serial).as_str()),
                         ("smartcard", "1"),
@@ -239,11 +238,7 @@ async fn handle_card_stuff(
                         client = client.add_root_certificate(cert);
                     }
                 }
-                if let Ok(client) = client
-                    .danger_accept_invalid_hostnames(true)
-                    .use_rustls_tls()
-                    .build()
-                {
+                if let Ok(client) = client.use_rustls_tls().build() {
                     let url = match server {
                         ServerConfig::DedicatedServer { url } => {
                             format!("{}/ca/submit_request.rs", url)

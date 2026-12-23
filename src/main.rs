@@ -8,6 +8,7 @@
 //For the html crate
 #![recursion_limit = "512"]
 
+pub mod applets;
 mod ca;
 mod hsm2;
 mod tpm2;
@@ -28,47 +29,31 @@ use zeroize::Zeroizing;
 
 use webserver::*;
 
-/// A test function that produces demo content
-async fn test_func2(s: WebPageContext) -> webserver::WebResponse {
-    let mut html = html::root::Html::builder();
-    html.head(|h| h).body(|b| {
-        b.ordered_list(|ol| {
-            for name in ["I", "am", "groot"] {
-                ol.list_item(|li| li.text(name));
-            }
-            ol
-        })
-    });
-    let html = html.build();
-
+/// Liveness and dependency endpoint for monitoring and load balancers.
+///
+/// Deliberately cheap and unauthenticated: the status code answers whether the
+/// web layer is up, whether every authority's storage answers, and whether the
+/// https certificate has usable life left. 200 with `ok` when all of it holds,
+/// 503 with one problem per line when it does not. The hsm itself is not
+/// queried; reaching it costs more than a poll interval should.
+async fn health_check(s: WebPageContext) -> webserver::WebResponse {
+    let problems = {
+        let pki = s.pki.lock().await;
+        pki.health_problems().await
+    };
+    let (status, body) = if problems.is_empty() {
+        (hyper::http::StatusCode::OK, "ok\n".to_string())
+    } else {
+        service::log::warn!("/health reported problems: {}", problems.join("; "));
+        (
+            hyper::http::StatusCode::SERVICE_UNAVAILABLE,
+            format!("{}\n", problems.join("\n")),
+        )
+    };
     let response = hyper::Response::new("dummy");
-    let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
-    webserver::WebResponse {
-        response: hyper::http::Response::from_parts(response, body),
-        cookie: s.logincookie,
-    }
-}
-
-/// Another test function that produces demo content
-async fn test_func(s: WebPageContext) -> webserver::WebResponse {
-    let mut html = html::root::Html::builder();
-    html.head(|h| h).body(|b| {
-        if !s.get.is_empty() {
-            b.ordered_list(|ol| {
-                for (a, b) in s.get.iter() {
-                    ol.list_item(|li| li.text(format!("{}: {}", a, b)));
-                }
-                ol
-            });
-        }
-        b
-    });
-    let html = html.build();
-
-    let response = hyper::Response::new("dummy");
-    let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
+    let (mut response, _dummybody) = response.into_parts();
+    response.status = status;
+    let body = http_body_util::Full::new(hyper::body::Bytes::from(body));
     webserver::WebResponse {
         response: hyper::http::Response::from_parts(response, body),
         cookie: s.logincookie,
@@ -98,31 +83,10 @@ async fn main_redirect(s: WebPageContext) -> webserver::WebResponse {
     }
 }
 
-/// A test function that shows some demo content
-async fn test_func3(s: WebPageContext) -> webserver::WebResponse {
-    let mut html = html::root::Html::builder();
-    html.head(|h| h).body(|b| {
-        b.ordered_list(|ol| {
-            for name in ["I", "am", "groot"] {
-                ol.list_item(|li| li.text(name));
-            }
-            ol
-        })
-    });
-    let html = html.build();
-
-    let response = hyper::Response::new("dummy");
-    let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from(html.to_string()));
-    webserver::WebResponse {
-        response: hyper::http::Response::from_parts(response, body),
-        cookie: s.logincookie,
-    }
-}
-
 use clap::Parser;
 
 use crate::hsm2::SecurityModuleTrait;
+use crate::utility::WebPageContext;
 /// Arguments for creating an iot instance
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -175,19 +139,17 @@ async fn smain() {
 
     let mut static_map = std::collections::HashMap::new();
     let mut router = webserver::WebRouter::new();
-    router.register("/asdf", test_func);
-    router.register("/groot", test_func2);
-    router.register("/groot2", test_func3);
+    router.register("/health", health_check);
     router.register("", main_redirect);
     router.register("/", main_redirect);
 
     let mut settings_con = Vec::new();
-    let pb = config_path.join(format!("{}-config.toml", name));
+    let pb = config_path.join(main_config::config_file_name(&name));
     service::log::debug!("Opening {}", pb.display());
     let mut f = tokio::fs::File::open(pb).await.unwrap();
     f.read_to_end(&mut settings_con).await.unwrap();
 
-    let mut password_combined: Option<Vec<u8>> = None;
+    let mut password_combined: Option<zeroize::Zeroizing<Vec<u8>>> = None;
     let settings: MainConfiguration = MainConfiguration::load(
         config_path.clone(),
         &name,
@@ -202,7 +164,13 @@ async fn smain() {
 
     let hsm: Arc<hsm2::SecurityModule> = settings
         .pki
-        .init_hsm(&config_path, &name, &settings, admin_csr.as_ref())
+        .init_hsm(
+            &config_path,
+            &name,
+            &settings,
+            admin_csr.as_ref(),
+            password_combined.as_ref(),
+        )
         .await
         .unwrap();
 
@@ -235,10 +203,11 @@ async fn smain() {
                 service::log::debug!("Opening extra config {}", pb.display());
                 f.read_to_end(&mut contents).await.unwrap();
                 let ec = main_config::do_tpm2_decryption(
-                    password_combined.as_ref(),
+                    &mut password_combined,
                     contents,
                     &config_path,
                     &name,
+                    &main_config::config_aad_name(&pb),
                 )
                 .await;
                 extra_configs.push(ec);
@@ -285,8 +254,17 @@ async fn smain() {
         crate::ca::PkiInstance::start_web_services(pki, &mut tasks, hc.clone()).await;
         tokio::select! {
             r = tasks.join_next() => {
-                service::log::error!("A task exited {:?}, closing server in 5 seconds", r);
+                service::log::error!("A task exited {r:?}, closing server in 5 seconds");
                 tokio::time::sleep(tokio::time::Duration::from_millis(5000)).await;
+                // A service task ending on its own means a listener went down.
+                // Exit non-zero so the unit's `Restart=on-failure` drop-in brings
+                // the service back; on a status of zero systemd treats the stop
+                // as deliberate. The tasks themselves only return Ok from the
+                // ctrl-c branch of their own loops, so an Ok result here is the
+                // graceful case (a plain ctrl-c races both arms of this select).
+                if !matches!(r, Some(Ok(Ok(())))) {
+                    std::process::exit(1);
+                }
             }
             _ = tokio::signal::ctrl_c() => {}
             _ = shutdown_recv.recv() => {}

@@ -20,6 +20,9 @@
 #[path = "../src/hsm2.rs"]
 mod hsm2;
 
+#[path = "../src/applets/mod.rs"]
+mod applets;
+
 #[path = "../src/ca/mod.rs"]
 mod ca;
 
@@ -51,7 +54,7 @@ mod tpm2;
 ///
 /// # Returns
 /// WebResponse containing the generated HTML page and preserved session cookie
-async fn test_func3(s: webserver::WebPageContext) -> webserver::WebResponse {
+async fn test_func3(s: utility::WebPageContext) -> webserver::WebResponse {
     // Build HTML document using the html crate's builder pattern
     let mut html = html::root::Html::builder();
 

@@ -6,8 +6,7 @@ use egui_multiwin::egui;
 
 use crate::ca::{ComplexName, HttpsCertificate, ProxyConfig};
 
-use std::io::Write;
-use tokio::io::AsyncReadExt;
+use std::io::{IsTerminal, Write};
 use userprompt::Prompting;
 
 #[cfg(target_os = "linux")]
@@ -20,6 +19,38 @@ pub fn default_config_path() -> std::path::PathBuf {
 /// Returns the default config file.
 pub fn default_config_path() -> std::path::PathBuf {
     std::path::PathBuf::from("./")
+}
+
+/// The operator supplied contents of the privacy statement page
+///
+/// The page always describes what this software collects, these items are the details
+/// that only the operator of an installation can answer. Empty items are left out of the
+/// rendered page.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    userprompt::Prompting,
+    userprompt::EguiPrompting,
+    serde::Deserialize,
+    serde::Serialize,
+)]
+pub struct PrivacySettings {
+    #[PromptComment = "The organization operating this certificate authority"]
+    /// The organization operating this certificate authority
+    pub organization: String,
+    #[PromptComment = "How to contact the operator about stored data"]
+    /// How a user can ask about, correct, or revoke the data stored for them
+    pub contact: String,
+    #[PromptComment = "How long requests and certificates are retained"]
+    /// How long requests and certificates are retained
+    pub retention: String,
+    #[PromptComment = "The lawful basis for processing the collected data"]
+    /// The lawful basis for processing the collected data
+    pub lawful_basis: String,
+    #[PromptComment = "Where a user can lodge a complaint"]
+    /// Where a user can lodge a complaint about how their data is handled
+    pub complaint: String,
 }
 
 /// The main configuration for the application
@@ -38,6 +69,12 @@ pub struct GeneralSettings {
     #[PromptComment = "The path for the static content of the website"]
     /// The path to get to the static content of the site
     pub static_content: String,
+    #[PromptComment = "The optional operator details shown on the privacy statement page"]
+    /// The operator details shown on the privacy statement page.
+    ///
+    /// The page is served whether or not this is configured, it only describes what the
+    /// software collects when it is not.
+    pub privacy: Option<PrivacySettings>,
 }
 
 impl Default for GeneralSettings {
@@ -52,6 +89,7 @@ impl GeneralSettings {
         Self {
             cookie: "".into(),
             static_content: "./content".into(),
+            privacy: None,
         }
     }
 }
@@ -209,6 +247,32 @@ impl HttpsCertificateLocation {
                 process_pkcs12(certbytes, password)
             }
         }
+    }
+
+    /// Days until the configured certificate expires, for the health endpoint.
+    ///
+    /// `Ok(None)` means a location this check cannot reach yet (the hsm path),
+    /// which is not a failure; `Err` says the configured certificate could not be
+    /// read or parsed. A negative answer means it has already expired, and how
+    /// long ago.
+    pub fn days_until_expiry(&self) -> Result<Option<i64>, String> {
+        use der::Decode;
+        let (path, password) = match self {
+            HttpsCertificateLocation::HsmGenerated => return Ok(None),
+            HttpsCertificateLocation::Existing { path, password } => (path, password),
+            HttpsCertificateLocation::New { path, password, .. } => (path, password),
+        };
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        let pkcs12 = cert_common::pkcs12::Pkcs12::load_from_data(&bytes, password.as_bytes(), 0);
+        let x509 = x509_cert::Certificate::from_der(&pkcs12.cert)
+            .map_err(|e| format!("could not parse the certificate: {e}"))?;
+        let not_after = x509.tbs_certificate.validity.not_after.to_system_time();
+        let days = match not_after.duration_since(std::time::SystemTime::now()) {
+            Ok(until) => (until.as_secs() / 86_400) as i64,
+            Err(since) => -((since.duration().as_secs() / 86_400) as i64),
+        };
+        Ok(Some(days))
     }
 
     /// Construct a temporary file for being able to remove relative file paths
@@ -400,6 +464,129 @@ impl DatabaseSettings {
     }
 }
 
+/// A secret string that is erased from memory when it is no longer needed.
+///
+/// Configuration values such as the hardware security module pins live as long as the
+/// configuration does, which for a service is the lifetime of the process. Held in a plain
+/// `String` they stay readable in memory and in a core dump long after the card has been
+/// opened, and they get printed by `Debug`, which this project does for the whole
+/// configuration while servicing some requests.
+///
+/// This type zeroizes itself on drop, redacts itself in `Debug`, and is prompted for with
+/// echo disabled. The secret can only be borrowed, so looking at it does not make a copy.
+/// When an api needs to own the secret, use [`SecretString::zeroized_clone`] so that the
+/// copy is erased as soon as that api is finished with it.
+#[derive(Clone)]
+pub struct SecretString(zeroize::Zeroizing<String>);
+
+impl SecretString {
+    /// Construct a new secret string.
+    pub fn new(s: String) -> Self {
+        Self(zeroize::Zeroizing::new(s))
+    }
+
+    /// The secret, as a borrow.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Take an owned copy of the secret for an api that zeroizes its arguments.
+    pub fn zeroized_clone(&self) -> zeroize::Zeroizing<String> {
+        // `Zeroizing`'s own `Clone` puts the copy straight into a container that erases
+        // itself, so this never leaves an unguarded copy of the pin behind.
+        self.0.clone()
+    }
+}
+
+impl Default for SecretString {
+    fn default() -> Self {
+        Self::new(String::new())
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl PartialEq for SecretString {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for SecretString {}
+
+// Deliberately redacts the contents, because configuration objects get logged.
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SecretString([redacted {} chars])",
+            self.0.chars().count()
+        )
+    }
+}
+
+impl serde::Serialize for SecretString {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::new(<String as serde::Deserialize>::deserialize(
+            deserializer,
+        )?))
+    }
+}
+
+impl userprompt::Prompting for SecretString {
+    fn prompt(name: Option<&str>, comment: Option<&str>) -> Result<Self, userprompt::Error> {
+        use std::io::Write;
+        if let Some(comment) = comment {
+            println!("{comment}");
+        }
+        if let Some(n) = name {
+            print!("{n}: ");
+            std::io::stdout().flush().unwrap();
+        }
+        // Unlike a plain string, the pin is not echoed to the terminal (or to whatever is
+        // capturing the console) as it is typed.
+        let buffer = rpassword::read_password().map_err(userprompt::Error::InputError)?;
+        Ok(Self::new(buffer))
+    }
+}
+
+impl userprompt::EguiPrompting for SecretString {
+    fn build_gui(
+        &mut self,
+        ui: &mut egui::Ui,
+        name: Option<&str>,
+        comment: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(comment) = comment {
+            ui.label(comment);
+        }
+        if let Some(n) = name {
+            ui.label(n);
+        }
+        let p: &mut String = &mut self.0;
+        let pe = egui::TextEdit::singleline(p).password(true);
+        ui.add(pe);
+        self.check(name)
+    }
+
+    fn check(&self, name: Option<&str>) -> Result<(), String> {
+        if self.0.is_empty() {
+            return Err(format!("{} pin is blank", name.unwrap_or("")));
+        }
+        Ok(())
+    }
+}
+
 /// The server configuration of the application
 #[derive(
     Clone,
@@ -415,9 +602,9 @@ pub enum SecurityModuleConfiguration {
         /// Is there a path override for the location of the hsm library?
         hsm_path_override: Option<std::path::PathBuf>,
         /// The pin for the hardware security module
-        hsm_pin: String,
+        hsm_pin: SecretString,
         /// The user pin for the hardware security module
-        hsm_pin2: String,
+        hsm_pin2: SecretString,
         /// The slot override for the hsm
         hsm_slot: Option<usize>,
     },
@@ -445,9 +632,9 @@ pub enum SecurityModuleConfigurationAnswers {
         /// Is there a path override for the location of the hsm library?
         hsm_path_override: Option<userprompt::FileOpen>,
         /// The pin for the hardware security module
-        hsm_pin: String,
+        hsm_pin: SecretString,
         /// The user pin for the hardware security module
-        hsm_pin2: String,
+        hsm_pin2: SecretString,
         /// The slot override for the hsm
         hsm_slot: Option<usize>,
     },
@@ -611,108 +798,893 @@ pub struct MainConfiguration {
     pub pki: crate::ca::PkiConfigurationEnum,
 }
 
+/// The environment variable naming the file that holds the master secret a tpm2 sealed
+/// configuration key is bound to.
+///
+/// This exists so that a service can be started unattended. When neither it nor the default
+/// file exists the operator is prompted for the secret.
+///
+/// It deliberately names a file rather than carrying the secret. An environment variable of
+/// a running process is readable through `/proc/<pid>/environ` by every other process
+/// running as the same uid, it is inherited by every child the service ever starts, and it
+/// gets written into unit files, container images, `docker inspect` output and support
+/// bundles. A path leaks none of that, and it lets the secret keep a file's permissions.
+pub const MASTER_KEY_FILE_ENV_VAR: &str = "RUST_IOT_MASTER_KEY_FILE";
+
+/// The default location of the file holding the tpm2 master secret.
+pub const DEFAULT_MASTER_KEY_FILE: &str = "/etc/rust-iot/master.key";
+
+/// Master secret values published in this repository as throwaway test material.
+///
+/// The derivation of the tpm2 authorization value is public and deterministic, so sealing a
+/// real configuration with one of these is the same as sealing it with no secret at all:
+/// anybody holding the sealed file and reaching the tpm can derive the authorization value
+/// from a string they already have. Sealing with one is refused, see [`public_test_master_key`].
+const PUBLIC_TEST_MASTER_KEYS: &[&str] = &["cargo test only, not a real secret"];
+
+/// Whether `secret` is one of the published throwaway values.
+pub fn public_test_master_key(secret: &[u8]) -> bool {
+    PUBLIC_TEST_MASTER_KEYS
+        .iter()
+        .any(|known| secret == known.as_bytes())
+}
+
+/// The name of the file holding the salt a sealed configuration key is bound to.
+///
+/// The salt is not a secret, it only has to be unique per deployment and stable across
+/// runs, so it lives in a plain file beside (never inside) the sealed key it belongs to.
+/// Whoever can write it can stop the configuration from opening, which is the same property
+/// the sealed key file itself has.
+pub fn salt_file_name(name: &str) -> String {
+    format!("{name}-password.salt")
+}
+
 /// Perform the encryption without the tpm2 hardware
+///
+/// The returned password must be stored somewhere the encrypted configuration cannot
+/// reach, otherwise the encryption provides no protection at rest. Callers should use
+/// [`crate::utility::create_private_file`] for it.
 pub async fn do_encryption_without_tpm2(config_data: String, name: &str) -> (String, Vec<u8>) {
-    let password = {
-        let s: String =
-            rand::Rng::sample_iter(rand::thread_rng(), &rand::distributions::Alphanumeric)
-                .take(32)
-                .map(char::from)
-                .collect();
-        s
-    };
+    let password = crate::utility::generate_password(32);
 
     let password_combined = password.as_bytes();
-    let encrypted_config = tpm2::encrypt(config_data.as_bytes(), password_combined);
+    let encrypted_config = tpm2::encrypt(
+        config_data.as_bytes(),
+        password_combined,
+        &config_file_name(name),
+    );
     (password, encrypted_config)
 }
 
-/// Perform the decryption without the tpm2 hardware
-pub async fn do_decryption_without_tpm2<T: serde::de::DeserializeOwned>(
-    settings_con: Vec<u8>,
-    config_path: &std::path::PathBuf,
-    name: &str,
-) -> T {
-    let mut password: Option<String> = None;
-    if password.is_none() {
-        let mut pw = Vec::new();
-        let mut f = tokio::fs::File::open(config_path.join(format!("{}-credentials.bin", name)))
-            .await
-            .unwrap();
-        f.read_to_end(&mut pw).await.unwrap();
-        let mut pw = String::from_utf8(pw).unwrap();
-        loop {
-            if pw.ends_with('\n') {
-                pw.pop();
-                continue;
-            }
-            if pw.ends_with('\r') {
-                pw.pop();
-                continue;
-            }
-            break;
-        }
-        password = Some(pw);
-    }
-    if password.is_none() {
-        let mut password2: userprompt::Password;
-        loop {
-            print!("Please enter a password:");
-            std::io::stdout().flush().unwrap();
-            password2 = userprompt::Password::prompt(None, None).unwrap();
-            if !password2.is_empty() {
-                password = Some(password2.to_string());
-                break;
-            }
-        }
-    }
-
-    let password = password.expect("No password provided");
-    let password_combined = password.as_bytes();
-    let pconfig = tpm2::decrypt(settings_con, password_combined);
-    let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
-    if settings2.is_err() {
-        panic!(
-            "Failed to parse configuration file {}",
-            settings2.err().unwrap()
-        );
-    }
-    settings2.unwrap()
+/// The name of the main configuration file for a given configuration name.
+///
+/// This is used as the associated data for the encrypted configuration, so the writer and
+/// the reader must agree on it exactly.
+pub fn config_file_name(name: &str) -> String {
+    format!("{name}-config.toml")
 }
 
-/// Perform the tpm2 operation to deserialize/decrypt the contents
+/// Derive the name bound into the ciphertext of the configuration file at `path`.
+///
+/// Every writer and reader of an encrypted configuration goes through this function so
+/// that the two sides cannot drift apart. The value is not secret, it only needs to be
+/// unique per file and stable across runs, so the whole path is used if the file name is
+/// not available as utf-8.
+pub fn config_aad_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Read the plaintext credentials file used when no tpm2 hardware is available.
+///
+/// Returns `None` when the file does not exist so that the caller can fall back to
+/// prompting the operator.
+pub async fn read_credentials_file(config_path: &std::path::PathBuf, name: &str) -> Option<String> {
+    let pw = tokio::fs::read(config_path.join(format!("{}-credentials.bin", name)))
+        .await
+        .ok()?;
+    let mut pw = String::from_utf8(pw).ok()?;
+    while pw.ends_with('\n') || pw.ends_with('\r') {
+        pw.pop();
+    }
+    Some(pw)
+}
+
+/// How long an operator gets to answer a prompt before the attempt is given up on.
+///
+/// The point of prompting is that nobody has to leave the secret lying around, but a machine
+/// with nobody in front of it must fail the start with a message rather than hold the
+/// authority down indefinitely. systemd would eventually kill the unit anyway; this way the
+/// log says why.
+const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A way of reaching a human to be asked for the master secret.
+///
+/// The variants are per platform, because the question "who can I ask" genuinely has
+/// different answers: only systemd has a password queue, and only macOS and Windows have a
+/// desktop session belonging to somebody else that a dialog can be placed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptChannel {
+    /// The terminal attached to this process.
+    ///
+    /// First choice, because the operator is already sitting there. It also covers a service
+    /// started with `StandardInput=tty` and `TTYPath=/dev/console`, where the "terminal" is
+    /// the system console.
+    Terminal,
+    /// The systemd password queue, answered at the system console by
+    /// `systemd-ask-password-console.service`, by Plymouth during early boot, or by any
+    /// operator who runs `systemd-tty-ask-password-agent --query` after logging in.
+    ///
+    /// This is what makes a headless machine promptable: nobody needs a shell on it, and
+    /// nobody needs one at the same moment the service starts.
+    #[cfg(target_os = "linux")]
+    AskPassword,
+    /// A credential dialog on the desktop of the account logged in at the console.
+    ///
+    /// macOS and Windows both isolate a service from any user interface, so this reaches the
+    /// console user's session rather than the service's own. A machine booted into no
+    /// graphical session has nobody to ask, which is reported rather than guessed at.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    Desktop,
+}
+
+/// A program to run, and the arguments to run it with.
+///
+/// Kept as data rather than a built `Command` so that the exact shape of each platform's
+/// prompt can be asserted from any operating system. These commands carry the master secret
+/// through a pipe, so what is in them is worth reviewing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperCommand {
+    /// The program to execute.
+    pub program: std::ffi::OsString,
+    /// Its arguments, one per element. Never assembled into a shell string, so nothing in
+    /// the prompt text can be reinterpreted as a command.
+    pub arguments: Vec<String>,
+}
+
+impl HelperCommand {
+    /// Build the process.
+    fn into_command(self) -> std::process::Command {
+        let mut command = std::process::Command::new(self.program);
+        command.args(self.arguments);
+        command
+    }
+}
+
+/// Quote a string as an AppleScript text literal.
+///
+/// The prompt text contains the name of the authority being unlocked, which is operator
+/// supplied, and it ends up inside a single line of AppleScript passed to `osascript`. An
+/// unescaped quote there closes the literal early and the rest of the line becomes code.
+fn apple_script_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Quote a string as a PowerShell single quoted literal.
+///
+/// Same reason as [`apple_script_quote`]: doubled single quotes are how PowerShell writes a
+/// literal quote inside a single quoted string, and nothing else is expanded.
+fn powershell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Strip the line ending a helper program added to the answer.
+///
+/// Only the line ending. Spaces are part of a secret, and trimming them here would quietly
+/// change the derived authorization value compared to the same secret typed at a terminal.
+fn trim_answer(answer: String) -> String {
+    answer.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// Whether this process has an interactive terminal that can be prompted on.
+///
+/// Both halves matter. A stdin that is not a terminal means this is being driven by a script
+/// or a test, and blocking there would hang the caller. On unix the read itself goes to
+/// `/dev/tty` (which is what keeps the echo off, and what a service with only stdin
+/// redirected would otherwise miss), so it has to be openable too.
+fn terminal_is_usable() -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    #[cfg(unix)]
+    return std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok();
+    #[cfg(not(unix))]
+    return true;
+}
+
+/// Whether systemd is running, and so whether its password queue can be used.
+#[cfg(target_os = "linux")]
+fn systemd_present() -> bool {
+    // The directory systemd creates at boot and nothing else does. Checking for the binary
+    // would be wrong: it exists on systems running a different init.
+    std::path::Path::new("/run/systemd/system").is_dir()
+}
+
+/// The uid of the account logged in at the console.
+///
+/// macOS puts the owner of `/dev/console` there, which is the only account with a graphical
+/// session capable of showing a dialog to.
+#[cfg(target_os = "macos")]
+fn console_user_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console").ok().map(|m| m.uid())
+}
+
+/// The channels that could be tried, best first.
+///
+/// `service_start` distinguishes the two callers. Unlocking a running authority has to have
+/// an answer, so it will ask the console queue or the desktop as well as a terminal. Building
+/// a configuration treats a missing operator as "no master secret offered here", exactly as
+/// it always has, and must not stop to wait for one.
+pub fn prompt_channels(service_start: bool) -> Vec<PromptChannel> {
+    let mut channels = Vec::new();
+    if terminal_is_usable() {
+        channels.push(PromptChannel::Terminal);
+    }
+    if service_start {
+        #[cfg(target_os = "linux")]
+        if systemd_present() {
+            channels.push(PromptChannel::AskPassword);
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        channels.push(PromptChannel::Desktop);
+    }
+    channels
+}
+
+/// The command that asks the systemd password queue.
+///
+/// `--timeout` is passed through as well as enforced locally: the queue then stops showing
+/// the question to whoever is watching, instead of leaving a stale prompt they can still
+/// answer after this process has given up.
+#[cfg(target_os = "linux")]
+pub fn ask_password_command(prompt: &str, timeout: std::time::Duration) -> HelperCommand {
+    HelperCommand {
+        program: std::ffi::OsString::from("systemd-ask-password"),
+        arguments: vec![
+            "--icon=system-lock-screen".to_string(),
+            "--id=rust-iot-master-key".to_string(),
+            format!("--timeout={}", timeout.as_secs().max(1)),
+            prompt.to_string(),
+        ],
+    }
+}
+
+/// The command that shows a macOS credential dialog.
+///
+/// A daemon running as root is not in the console user's graphical session, so `osascript`
+/// on its own has nowhere to put the dialog; `launchctl asuser` runs it in that session
+/// instead. When the console user and this process are the same account there is nothing to
+/// bridge, and the indirection would only add a failure mode.
+///
+/// Not cfg gated: it is data, and the escaping and session bridging decisions in it are worth
+/// testing from a linux host even though only macOS runs them.
+#[allow(dead_code)]
+pub fn macos_dialog_command(
+    prompt: &str,
+    console_uid: Option<u32>,
+    our_uid: u32,
+    timeout: std::time::Duration,
+) -> HelperCommand {
+    // `with hidden answer` is what stops the master secret being echoed into the dialog in
+    // plain text for whoever is standing behind the operator.
+    let script = format!(
+        "text returned of (display dialog {} default answer \"\" with hidden answer \
+         with title \"rust-iot\" with icon caution giving up after {})",
+        apple_script_quote(prompt),
+        timeout.as_secs().max(1)
+    );
+    let differs = console_uid.is_some_and(|uid| uid != our_uid);
+    if differs && our_uid == 0 {
+        // Only root may name another user's session.
+        HelperCommand {
+            program: std::ffi::OsString::from("launchctl"),
+            arguments: vec![
+                "asuser".to_string(),
+                console_uid.unwrap_or_default().to_string(),
+                "osascript".to_string(),
+                "-e".to_string(),
+                script,
+            ],
+        }
+    } else {
+        HelperCommand {
+            program: std::ffi::OsString::from("osascript"),
+            arguments: vec!["-e".to_string(), script],
+        }
+    }
+}
+
+/// The command that shows a Windows credential dialog.
+///
+/// `Get-Credential` displays the operating system's own secure credential prompt rather than
+/// anything assembled here, and the answer comes back through the pipe this process owns.
+/// Note that a Windows *service* runs in session 0, which has no desktop, so this is only
+/// reachable when the program is started from an interactive session; a service on Windows
+/// has to use [`MASTER_KEY_FILE_ENV_VAR`] instead.
+///
+/// Not cfg gated, see [`macos_dialog_command`].
+#[allow(dead_code)]
+pub fn windows_dialog_command(prompt: &str) -> HelperCommand {
+    HelperCommand {
+        program: std::ffi::OsString::from("powershell.exe"),
+        arguments: vec![
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            format!(
+                "$c = Get-Credential -UserName '' -Message {}; if ($null -ne $c) {{ {} }}",
+                powershell_quote(prompt),
+                "$c.GetNetworkCredential().Password"
+            ),
+        ],
+    }
+}
+
+/// Run a helper that asks a human something, without waiting on them forever.
+///
+/// The dialog is the operator's, so the answer arrives on stdout through a pipe only this
+/// process can read. Cancelling exits non zero, which is an answer of its own and reported
+/// as one rather than retried.
+fn ask_helper(command: HelperCommand, through: &str) -> Result<String, String> {
+    let displayable = format!(
+        "{} {:?}",
+        command.program.to_string_lossy(),
+        command.arguments
+    );
+    let mut child = command
+        .into_command()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{through} could not be used ({displayable}): {e}"))?;
+
+    // Taken up front so the descriptors are ours to read once the helper has exited, rather
+    // than left in place for a second reap of an already reaped child.
+    let stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let deadline = std::time::Instant::now() + PROMPT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{through} was not answered within {} seconds",
+                        PROMPT_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{through} could not be waited on: {e}"));
+            }
+        }
+    };
+
+    // The helper has exited, so both pipes are at end of file and neither read can block.
+    // Nothing a helper writes here is long enough to fill a pipe buffer while it runs.
+    let mut error_text = String::new();
+    if let Some(mut stderr) = stderr.take() {
+        use std::io::Read;
+        let _ = stderr.read_to_string(&mut error_text);
+    }
+    if !status.success() {
+        let reason = error_text.trim().to_string();
+        // macOS reports a dismissed dialog this way, and it is worth distinguishing from a
+        // broken setup.
+        let reason = if reason.is_empty() {
+            format!("exited with {status}")
+        } else {
+            reason
+        };
+        return Err(format!("{through} was not answered: {reason}"));
+    }
+    let mut answer = String::new();
+    if let Some(mut stdout) = stdout {
+        use std::io::Read;
+        stdout
+            .read_to_string(&mut answer)
+            .map_err(|e| format!("{through} produced unreadable output: {e}"))?;
+    }
+    Ok(trim_answer(answer))
+}
+
+/// Ask an operator for the master secret over every channel that can reach one.
+///
+/// `Ok(None)` means nobody was reachable, which the caller reads as "no secret offered"; an
+/// `Err` means a channel was there and the attempt failed, which is not the same thing and
+/// must not be treated as a decision. The answer may come back empty when the operator
+/// presses enter at a prompt without typing.
+fn ask_operator(
+    prompt: &str,
+    service_start: bool,
+) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+    let channels = prompt_channels(service_start);
+    let mut failures = Vec::new();
+    for channel in channels {
+        let attempt = match channel {
+            PromptChannel::Terminal => {
+                // `prompt_password` writes the question to the terminal and reads the answer
+                // with echo turned off, both of which the plain stdout print plus a read from
+                // a different descriptor would get wrong for a service on a console.
+                rpassword::prompt_password(prompt)
+                    .map(trim_answer)
+                    .map_err(|e| format!("the terminal prompt failed: {e}"))
+            }
+            #[cfg(target_os = "linux")]
+            PromptChannel::AskPassword => {
+                match ask_helper(
+                    ask_password_command(prompt, PROMPT_TIMEOUT),
+                    "the systemd password queue",
+                ) {
+                    Ok(answer) => Ok(answer),
+                    Err(e) => Err(e),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            PromptChannel::Desktop => {
+                let our_uid = nix::unistd::getuid().as_raw();
+                match ask_helper(
+                    macos_dialog_command(prompt, console_user_uid(), our_uid, PROMPT_TIMEOUT),
+                    "the desktop credential dialog",
+                ) {
+                    // A dialog that is dismissed or times out hands back empty text rather
+                    // than failing, so it has to be reported as "not answered" here or the
+                    // caller would put it up again, forever, on a machine nobody is watching.
+                    Ok(answer) if answer.is_empty() => {
+                        Err("the desktop dialog was dismissed without an answer".to_string())
+                    }
+                    Ok(answer) => Ok(answer),
+                    Err(e) => Err(e),
+                }
+            }
+            #[cfg(target_os = "windows")]
+            PromptChannel::Desktop => {
+                match ask_helper(
+                    windows_dialog_command(prompt),
+                    "the desktop credential dialog",
+                ) {
+                    // Same reasoning as macOS: a cancelled credential prompt is not a secret.
+                    Ok(answer) if answer.is_empty() => {
+                        Err("the desktop dialog was dismissed without an answer".to_string())
+                    }
+                    Ok(answer) => Ok(answer),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match attempt {
+            Ok(answer) => return Ok(Some(zeroize::Zeroizing::new(answer))),
+            Err(e) => {
+                service::log::warn!("{e}");
+                failures.push(e);
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(None)
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// What to tell an operator when nothing could be asked.
+///
+/// This is the state a machine in a data centre reaches after a reboot with no key file, and
+/// the message is the only documentation they will have at the time.
+fn no_prompt_channel() -> String {
+    format!(
+        "There is no terminal attached to this process to ask on, and no prompt service \
+         reachable from it, so the master secret cannot be obtained. Either put the secret in \
+         the file named by {MASTER_KEY_FILE_ENV_VAR} (default {DEFAULT_MASTER_KEY_FILE}, mode \
+         0600, owner only), or run this from a terminal and type it."
+    )
+}
+
+/// Prompt the operator for a non empty secret, trying every channel that can reach one.
+///
+/// Panics with the operator's options when nobody can be reached: this is only called where
+/// the secret is required, so continuing without it is not an answer.
+fn prompt_for_secret(prompt: &str) -> zeroize::Zeroizing<String> {
+    loop {
+        match ask_operator(prompt, true) {
+            Ok(Some(answer)) if !answer.is_empty() => return answer,
+            Ok(Some(_)) => {
+                // Empty is an invitation to try again, not a secret.
+                println!("The secret cannot be blank.");
+            }
+            Ok(None) => panic!("{}", no_prompt_channel()),
+            Err(why) => {
+                panic!(
+                    "The master key could not be obtained. {why}\n{}",
+                    no_prompt_channel()
+                )
+            }
+        }
+    }
+}
+
+/// What consulting the master secret file produced.
+#[derive(Debug)]
+pub enum MasterKeyFile {
+    /// No file is configured, or the configured one does not exist.
+    Absent,
+    /// A file exists but must not be used. The string says why, in terms of what the
+    /// operator has to do about it.
+    Unusable(String),
+    /// The secret it holds, with any trailing whitespace removed.
+    Present(zeroize::Zeroizing<Vec<u8>>),
+}
+
+/// Read the master secret from `path`, refusing a file that other accounts can reach.
+///
+/// `named_by_operator` says whether the path came from [`MASTER_KEY_FILE_ENV_VAR`] rather
+/// than from the default location. A default that is simply not there is the ordinary case
+/// of a machine that prompts its operator; a path somebody asked for by name that resolves
+/// to nothing is a typo, and answering as though it were absent would let a misspelling drop
+/// a build to hardware only binding.
+///
+/// Split out from [`read_master_key_file`] so the rules can be tested without changing the
+/// environment of a whole process.
+pub fn read_master_key_file_at(path: &std::path::Path, named_by_operator: bool) -> MasterKeyFile {
+    let contents = match std::fs::read(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if named_by_operator {
+                MasterKeyFile::Unusable(format!(
+                    "{MASTER_KEY_FILE_ENV_VAR} names {}, which does not exist. Put the master \
+                     secret in it (mode 0600) or unset the variable; it is not treated as \
+                     though no secret was asked for.",
+                    path.display()
+                ))
+            } else {
+                MasterKeyFile::Absent
+            };
+        }
+        Err(e) => {
+            return MasterKeyFile::Unusable(format!("{} cannot be read: {e}", path.display()))
+        }
+    };
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
+        if mode & 0o077 != 0 {
+            return MasterKeyFile::Unusable(format!(
+                "{} is readable or writable by accounts other than its owner (mode {:04o}). \
+                 The master secret is what stands between another account on this machine and \
+                 the certificate authority, so it is not used like this. Fix it with: chmod \
+                 0600 {}",
+                path.display(),
+                mode & 0o7777,
+                path.display()
+            ));
+        }
+    }
+    let mut secret = zeroize::Zeroizing::new(contents);
+    // A trailing newline is what `echo` and most editors add. Left in, it would silently
+    // change the derived authorization value compared to the same secret typed at a prompt.
+    while matches!(
+        secret.last(),
+        Some(b'\n') | Some(b'\r') | Some(b' ') | Some(b'\t')
+    ) {
+        secret.pop();
+    }
+    if secret.is_empty() {
+        return MasterKeyFile::Unusable(format!(
+            "{} is empty. Put the master secret in it, or remove it to be asked at each \
+             start.",
+            path.display()
+        ));
+    }
+    MasterKeyFile::Present(secret)
+}
+
+/// The master secret from [`MASTER_KEY_FILE_ENV_VAR`], or from [`DEFAULT_MASTER_KEY_FILE`].
+///
+/// An unusable file is never treated as an absent one. Falling back to prompting (or, on a
+/// machine with no terminal, to hardware only binding) because a permission was wrong would
+/// turn a fixable mistake into a configuration that is quietly weaker than the operator
+/// intended.
+pub fn read_master_key_file() -> MasterKeyFile {
+    match std::env::var(MASTER_KEY_FILE_ENV_VAR) {
+        Ok(path) if !path.trim().is_empty() => {
+            read_master_key_file_at(&std::path::PathBuf::from(path), true)
+        }
+        _ => read_master_key_file_at(std::path::Path::new(DEFAULT_MASTER_KEY_FILE), false),
+    }
+}
+
+/// Retrieve the master secret used to unlock a tpm2 sealed configuration key.
+///
+/// The secret is taken from the file named by [`MASTER_KEY_FILE_ENV_VAR`] (defaulting to
+/// [`DEFAULT_MASTER_KEY_FILE`]) so that the service can start unattended, otherwise the
+/// operator is prompted for it.
+#[cfg(feature = "tpm2")]
+pub fn resolve_master_secret() -> zeroize::Zeroizing<Vec<u8>> {
+    match read_master_key_file() {
+        MasterKeyFile::Present(secret) => secret,
+        MasterKeyFile::Unusable(reason) => panic!("{reason}"),
+        MasterKeyFile::Absent => {
+            let secret = prompt_for_secret(&format!(
+                "This configuration is protected by a tpm2 master key, and neither \
+                 {MASTER_KEY_FILE_ENV_VAR} nor {DEFAULT_MASTER_KEY_FILE} supplied one.\n\
+                 Please enter the master key:"
+            ));
+            zeroize::Zeroizing::new(secret.as_bytes().to_vec())
+        }
+    }
+}
+
+/// Prompt for an optional master secret when a configuration is being created.
+///
+/// `None` means the sealed configuration key will only be bound to the tpm hardware
+/// itself. The absence of both a secret file and a terminal to ask on selects that weaker
+/// mode, but it is reported loudly because it means anyone able to talk to the tpm can
+/// recover the configuration key.
+#[cfg(feature = "tpm2")]
+pub fn resolve_optional_master_secret() -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    match read_master_key_file() {
+        MasterKeyFile::Present(secret) => return Some(secret),
+        MasterKeyFile::Unusable(reason) => panic!("{reason}"),
+        MasterKeyFile::Absent => {}
+    }
+    // Building a configuration is either an operator standing in front of it or a script
+    // driving it, and only the first can be asked. A script gets "nobody offered a secret",
+    // which `master_binding_for_seal` then refuses, rather than a wait for an answer that
+    // will never come; that is why the console queue and the desktop are not offered here.
+    let prompt = format!(
+        "Optionally protect the tpm2 sealed key with a master secret. It will be required\n\
+         at every start (from the file named by {MASTER_KEY_FILE_ENV_VAR}, or interactively).\n\
+         Leave blank to skip:\nMaster key:"
+    );
+    let answer = match ask_operator(&prompt, false) {
+        Ok(Some(answer)) => answer,
+        // Reachable but unanswered is a decision not to supply one, reported rather than
+        // swallowed, because the alternative the caller takes is the weaker sealing.
+        Ok(None) => {
+            service::log::warn!(
+                "No master secret available, the configuration key will be sealed against the \
+                 tpm2 hardware alone. Anyone able to talk to the tpm can then recover it. Put \
+                 the secret in the file named by {MASTER_KEY_FILE_ENV_VAR} to bind it to a \
+                 master secret as well."
+            );
+            return None;
+        }
+        Err(why) => {
+            service::log::warn!(
+                "The master secret was not supplied ({why}), so the configuration key will be \
+                 sealed against the tpm2 hardware alone."
+            );
+            return None;
+        }
+    };
+    if answer.is_empty() {
+        return None;
+    }
+    Some(zeroize::Zeroizing::new(answer.as_bytes().to_vec()))
+}
+
+/// The master secret a new sealed configuration key is bound to, and the salt that makes
+/// that binding unique to this deployment.
+pub struct MasterBinding {
+    /// The secret supplied by the operator.
+    pub secret: zeroize::Zeroizing<Vec<u8>>,
+    /// Freshly generated salt for this configuration. The caller must store it in the file
+    /// named by [`salt_file_name`] beside the sealed key, because the loader cannot derive
+    /// the authorization value without it.
+    pub salt: [u8; tpm2::MASTER_SALT_SIZE],
+}
+
+/// Decide what a newly sealed configuration key is bound to.
+///
+/// `supplied` is a secret the caller has already collected, from the configuration wizard
+/// for instance; pass `None` to consult the secret file and then the operator. An `Err`
+/// carries a message for the operator and means nothing was sealed; `Ok(None)` is the
+/// hardware only binding, available solely when it has been opted in to with
+/// [`tpm2::ALLOW_NO_MASTER_ENV_VAR`].
+///
+/// Sealing without a master secret leaves the configuration key recoverable by anything that
+/// can talk to the tpm. `/dev/tpmrm0` is character group readable and on many hosts every
+/// privileged account, and any process running as a member of that group, can reach it, so
+/// hardware only binding does not separate the authority from the rest of the machine.
+/// Running that way is a legitimate choice on a single tenant host, so it remains available,
+/// but it has to be taken deliberately rather than being what happens when nobody thought
+/// about it.
+#[cfg(feature = "tpm2")]
+pub fn master_binding_for_seal(
+    supplied: Option<zeroize::Zeroizing<Vec<u8>>>,
+) -> Result<Option<MasterBinding>, String> {
+    let secret = match supplied {
+        Some(secret) => Some(secret),
+        None => resolve_optional_master_secret(),
+    };
+    let Some(secret) = secret else {
+        if tpm2::master_secret_waived() {
+            service::log::warn!(
+                "{} is set, so the configuration key is sealed against the tpm2 hardware alone. \
+                 Any account able to talk to the tpm can recover it and then read the hsm pins, \
+                 the database password and the admin access password from the configuration.",
+                tpm2::ALLOW_NO_MASTER_ENV_VAR
+            );
+            return Ok(None);
+        }
+        return Err(format!(
+            "Refusing to seal the configuration key against tpm2 hardware alone.\n\
+             Supply a master secret through {} or the file it names, or enter it at the prompt, \
+             and it will be required again at every start. If this machine's tpm is only \
+             reachable by accounts you trust, set {} to say so deliberately.",
+            MASTER_KEY_FILE_ENV_VAR,
+            tpm2::ALLOW_NO_MASTER_ENV_VAR
+        ));
+    };
+    if public_test_master_key(&secret) {
+        return Err(
+            "The master secret supplied is one published in this repository for tests, so it \
+             protects nothing: anyone with the sealed key file could derive the authorization \
+             value from it. Generate your own, for example:\n\n    \
+             head -c 32 /dev/urandom | base64 > /etc/rust-iot/master.key\n    \
+             chmod 0600 /etc/rust-iot/master.key"
+                .to_string(),
+        );
+    }
+    Ok(Some(MasterBinding {
+        secret,
+        salt: tpm2::new_master_salt(),
+    }))
+}
+
+/// Recover the configuration key sealed inside the tpm2 hardware.
+///
+/// Returns `None` when this deployment is not tpm2 protected, that is when the sealed
+/// key file written by the configuration tool does not exist. When the file does exist
+/// a missing or uncooperative tpm is a hard failure; there is deliberately no software
+/// fallback, as falling back would let an attacker disable the hardware and have the
+/// loader quietly accept a plaintext key from disk.
+#[cfg(feature = "tpm2")]
+pub async fn recover_tpm_password(
+    config_path: &std::path::PathBuf,
+    name: &str,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let sealed_key_path = config_path.join(format!("{name}-password.bin"));
+    let tpm_data = match tokio::fs::read(&sealed_key_path).await {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    // The salt is read before the hardware, so that a key sealed with one is never opened
+    // with the derivation that predates it.
+    let salt_path = config_path.join(salt_file_name(name));
+    let salt = tokio::fs::read(&salt_path).await.unwrap_or_default();
+
+    let mut tpm2 = match tpm2::tpm2_path().and_then(|node| tpm2::Tpm2::new(node)) {
+        Ok(t) => t,
+        Err(e) => panic!(
+            "{} indicates this configuration is protected by tpm2 hardware which is unusable: {e}",
+            sealed_key_path.display()
+        ),
+    };
+
+    let protected = tpm2::ProtectedKey::rebuild(&tpm_data)
+        .unwrap_or_else(|e| panic!("{} is corrupt: {e}", sealed_key_path.display()));
+
+    let auth = if protected.auth_required() {
+        let master = resolve_master_secret();
+        let auth = if salt.is_empty() {
+            // Written before the per deployment salt existed. Nothing is broken, but the
+            // derivation is the one anybody can reproduce from the name of the configuration
+            // alone, so say so rather than letting it look current.
+            service::log::warn!(
+                "{} does not exist, so the master secret is stretched the way older releases \
+                 stretched it, which is deterministic across installations. Re-seal this \
+                 configuration to bind it to a random salt.",
+                salt_path.display()
+            );
+            tpm2::master_auth_legacy(name, &master)
+        } else {
+            tpm2::master_auth(name, &salt, &master)
+        };
+        Some(auth.expect("Failed to derive the tpm2 authorization value"))
+    } else {
+        if !salt.is_empty() {
+            service::log::warn!(
+                "{} exists but {} records that no authorization value is required, so the \
+                 sealed key is recoverable by any account able to talk to the tpm.",
+                salt_path.display(),
+                sealed_key_path.display()
+            );
+        }
+        None
+    };
+
+    let blob: tpm2::TpmBlob = protected.into();
+    let epdata = tpm2.unseal(blob, auth.as_ref()).unwrap_or_else(|e| {
+        panic!(
+            "Failed to unseal the configuration key from tpm2 hardware: {e}\n\
+             If the key was sealed with a master secret, check that it was entered correctly"
+        )
+    });
+    let protected_password =
+        tpm2::Password::rebuild(&epdata).expect("Sealed configuration key is corrupt");
+    Some(zeroize::Zeroizing::new(
+        protected_password.password().to_vec(),
+    ))
+}
+
+/// Obtain the key that protects a configuration which is not sealed in tpm2 hardware.
+///
+/// A deployment without a tpm keeps the password in a credentials file beside the
+/// configuration so that it can start unattended. When there is no such file the operator
+/// has to enter it, which is the stronger of the two setups: the secret then never exists
+/// on disk at all.
+async fn read_or_prompt_key(
+    config_path: &std::path::PathBuf,
+    name: &str,
+) -> zeroize::Zeroizing<Vec<u8>> {
+    match read_credentials_file(config_path, name).await {
+        Some(p) => zeroize::Zeroizing::new(p.into_bytes()),
+        None => zeroize::Zeroizing::new(
+            prompt_for_secret("Please enter a password:")
+                .as_bytes()
+                .to_vec(),
+        ),
+    }
+}
+
+/// Perform the decryption of a configuration that has already been unlocked.
+///
+/// `file_name` is the name the encrypted data was stored in, and must match the name used
+/// when it was encrypted.
+///
+/// When no tpm2 sealed key was available the password is read (or asked for) here and
+/// cached back into `password_combined`, so that the rest of the start up sequence uses the
+/// same key without prompting the operator once per configuration file.
 pub async fn do_tpm2_decryption<T: serde::de::DeserializeOwned>(
-    password_combined: Option<&Vec<u8>>,
+    password_combined: &mut Option<zeroize::Zeroizing<Vec<u8>>>,
     contents: Vec<u8>,
     config_path: &std::path::PathBuf,
     name: &str,
+    file_name: &str,
 ) -> T {
-    let settings: T;
-    #[cfg(feature = "tpm2")]
-    {
-        let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-
-        if let Some(tpm2) = &mut tpm2 {
-            if let Some(password_combined) = &password_combined {
-                let pconfig = tpm2::decrypt(contents, password_combined);
-
-                let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
-                if settings2.is_err() {
-                    panic!("Failed to parse configuration file");
-                }
-                settings = settings2.unwrap();
-            } else {
-                settings = do_decryption_without_tpm2(contents, config_path, name).await;
-            }
-        } else {
-            settings = do_decryption_without_tpm2(contents, config_path, name).await;
+    let password = match password_combined.as_ref() {
+        Some(p) => p.clone(),
+        None => {
+            let p = read_or_prompt_key(config_path, name).await;
+            *password_combined = Some(p.clone());
+            p
         }
+    };
+    let pconfig = tpm2::decrypt(contents, &password, file_name)
+        .expect("Failed to decrypt configuration, wrong password or corrupt file");
+    let settings2 = toml::from_str(std::str::from_utf8(&pconfig).unwrap());
+    if settings2.is_err() {
+        panic!("Failed to parse configuration file");
     }
-    #[cfg(not(feature = "tpm2"))]
-    {
-        settings = do_decryption_without_tpm2(contents, config_path, name).await;
-    }
-    settings
+    settings2.unwrap()
 }
 
 impl MainConfiguration {
@@ -733,66 +1705,50 @@ impl MainConfiguration {
     }
 
     /// Load the configuration
+    ///
+    /// Whether a tpm2 is mandatory for this deployment is decided by the presence of the
+    /// sealed key file written by the configuration tool, because the `tpm2_required`
+    /// setting lives inside the encrypted configuration and cannot be consulted before
+    /// it has been decrypted. When that file is present there is no software fallback:
+    /// a missing, unusable or uncooperative tpm is a hard failure rather than a silent
+    /// downgrade to reading a plaintext key off disk.
     pub async fn load(
         config_path: std::path::PathBuf,
         name: &str,
         settings_con: Vec<u8>,
-        password_combined: &mut Option<Vec<u8>>,
+        password_combined: &mut Option<zeroize::Zeroizing<Vec<u8>>>,
     ) -> Self {
-        #[cfg(not(feature = "tpm2"))]
-        let mut password: Option<String> = None;
-
-        #[cfg(not(feature = "tpm2"))]
-        if password.is_none() {
-            let mut pw = Vec::new();
-            let mut f =
-                tokio::fs::File::open(config_path.join(format!("{}-credentials.bin", name)))
-                    .await
-                    .unwrap();
-            f.read_to_end(&mut pw).await.unwrap();
-            let mut pw = String::from_utf8(pw).unwrap();
-            loop {
-                if pw.ends_with('\n') {
-                    pw.pop();
-                    continue;
-                }
-                if pw.ends_with('\r') {
-                    pw.pop();
-                    continue;
-                }
-                break;
-            }
-            password = Some(pw);
-        }
-
         *password_combined = None;
         #[cfg(feature = "tpm2")]
         {
-            let mut tpm2 = tpm2::Tpm2::new(tpm2::tpm2_path());
-
-            if let Some(tpm2) = &mut tpm2 {
-                let mut tpm_data = Vec::new();
-                let mut f =
-                    tokio::fs::File::open(config_path.join(format!("{}-password.bin", name)))
-                        .await
-                        .unwrap();
-                f.read_to_end(&mut tpm_data).await.unwrap();
-
-                let tpm_data = tpm2::TpmBlob::rebuild(&tpm_data);
-
-                let epdata = tpm2.decrypt(tpm_data).unwrap();
-                let protected_password = tpm2::Password::rebuild(&epdata);
-                *password_combined = Some(protected_password.password().to_vec());
-            }
+            *password_combined = recover_tpm_password(&config_path, name).await;
         }
 
-        do_tpm2_decryption(
-            password_combined.as_ref(),
+        // Whether the key came out of the hardware has to be recorded before the
+        // decryption, because that is also what fills in the software key.
+        #[cfg(feature = "tpm2")]
+        let sealed_in_hardware = password_combined.is_some();
+
+        let settings: Self = do_tpm2_decryption(
+            password_combined,
             settings_con,
             &config_path,
             &name,
+            &config_file_name(name),
         )
-        .await
+        .await;
+
+        // Defence in depth: the sealed key file is what normally records that a
+        // deployment needs a tpm, but if the configuration itself insists on one then
+        // refuse to run having decrypted it with a software key.
+        #[cfg(feature = "tpm2")]
+        if !sealed_in_hardware && settings.tpm2_required() {
+            panic!(
+                "The configuration demands tpm2 protection but was loaded without it, \
+                 restore the sealed key file and remove the plaintext credentials file"
+            );
+        }
+        settings
     }
 }
 
@@ -846,4 +1802,220 @@ pub enum PageDelivery {
     Cgi,
     /// The dedicated server did the delivery
     DedicatedServer,
+}
+
+/// Tests for the channels used to ask an operator for the master secret.
+///
+/// The commands that show a macOS or Windows dialog are built here but only ever run there,
+/// so their shape is checked from every platform: the escaping, the session bridging, and the
+/// fact that the secret is asked for with the echo hidden are all decisions that a change to
+/// the wording could quietly undo.
+#[cfg(test)]
+mod prompt_channel_tests {
+    use super::*;
+
+    /// The prompt text carries the name of the authority, which an operator chose, so it has
+    /// to survive being embedded in another language's string literal without becoming that
+    /// language's code.
+    #[test]
+    fn apple_script_quoting_cannot_be_escaped() {
+        assert_eq!(apple_script_quote("plain"), "\"plain\"");
+        assert_eq!(
+            apple_script_quote("Close \" and backslash \\ here"),
+            "\"Close \\\" and backslash \\\\ here\""
+        );
+        assert_eq!(apple_script_quote("two\nlines"), "\"two\\nlines\"");
+
+        // A prompt written to break out of the literal and run something instead.
+        let hostile = "\") with icon (system info) -- ";
+        let quoted = apple_script_quote(hostile);
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'));
+        // Every inner quote is escaped, so none of them closes the literal early.
+        let inner = &quoted[1..quoted.len() - 1];
+        let unescaped = inner.replace("\\\"", "");
+        assert!(!unescaped.contains('"'), "{unescaped}");
+    }
+
+    /// The PowerShell equivalent of the same rule.
+    #[test]
+    fn powershell_quoting_cannot_be_escaped() {
+        assert_eq!(powershell_quote("plain"), "'plain'");
+        // A single quote is made safe by doubling it, not by any escape character.
+        assert_eq!(powershell_quote("it's"), "'it''s'");
+        // Variables are inert inside a single quoted string, so this stays text.
+        assert_eq!(powershell_quote("$env:SECRET"), "'$env:SECRET'");
+    }
+
+    /// Spaces can be part of a secret, so only the line ending the helper adds may go.
+    #[test]
+    fn an_answer_keeps_its_spaces() {
+        assert_eq!(trim_answer("hunter2\n".to_string()), "hunter2");
+        assert_eq!(trim_answer("hunter2\r\n".to_string()), "hunter2");
+        assert_eq!(trim_answer("  padded  ".to_string()), "  padded  ");
+        assert_eq!(trim_answer("multi\nline\n".to_string()), "multi\nline");
+    }
+
+    /// The macOS dialog must hide what is typed, and must not wait forever.
+    #[test]
+    fn the_macos_dialog_hides_the_answer() {
+        let command = macos_dialog_command("Master key?", Some(501), 501, PROMPT_TIMEOUT);
+        let script = command.arguments.join(" ");
+        assert!(
+            script.contains("with hidden answer"),
+            "the master secret would be shown in plain text: {script}"
+        );
+        assert!(
+            script.contains(&format!("giving up after {}", PROMPT_TIMEOUT.as_secs())),
+            "the dialog can be left open forever: {script}"
+        );
+        // One argument, so the prompt text is never re-split by a shell.
+        assert_eq!(command.arguments.len(), 2, "{:?}", command.arguments);
+    }
+
+    /// A root daemon is not in the console user's graphical session, so the dialog has to be
+    /// placed there deliberately; and the bridging is only legal for root.
+    #[test]
+    fn the_macos_dialog_reaches_the_console_session() {
+        // Root, console owned by somebody else: bridge into that session.
+        let bridged = macos_dialog_command("k", Some(501), 0, PROMPT_TIMEOUT);
+        assert_eq!(bridged.program, "launchctl");
+        assert_eq!(bridged.arguments[0], "asuser");
+        assert_eq!(bridged.arguments[1], "501");
+        assert_eq!(bridged.arguments[2], "osascript");
+
+        // Root and the console user are the same account: nothing to bridge.
+        let direct = macos_dialog_command("k", Some(0), 0, PROMPT_TIMEOUT);
+        assert_eq!(direct.program, "osascript");
+
+        // Not root: `launchctl asuser` would be refused, so ask directly and let the
+        // attempt fail honestly rather than reporting success for the wrong session.
+        let unprivileged = macos_dialog_command("k", Some(501), 502, PROMPT_TIMEOUT);
+        assert_eq!(unprivileged.program, "osascript");
+
+        // No console owner at all (nobody logged in).
+        let nobody = macos_dialog_command("k", None, 0, PROMPT_TIMEOUT);
+        assert_eq!(nobody.program, "osascript");
+    }
+
+    /// Windows asks through the operating system's own credential prompt.
+    #[test]
+    fn the_windows_dialog_uses_the_platform_prompt() {
+        // An apostrophe in an authority name is the character that would break out.
+        let command = windows_dialog_command("Master key for O'Brien");
+        assert_eq!(command.program, "powershell.exe");
+        let script = command.arguments.join(" ");
+        assert!(script.contains("Get-Credential"), "{script}");
+        assert!(script.contains("GetNetworkCredential"), "{script}");
+        assert!(script.contains("-NoProfile"), "{script}");
+        // The operator chosen name is data, never script: doubled, and still inside the
+        // single quoted literal.
+        assert!(script.contains("'Master key for O''Brien'"), "{script}");
+        // Double quotes need nothing there, and must not be mangled.
+        let quotes = windows_dialog_command("for \"Test CA\"");
+        assert!(
+            quotes.arguments.join(" ").contains("'for \"Test CA\"'"),
+            "{}",
+            quotes.arguments.join(" ")
+        );
+        // One argument, so nothing is re-split.
+        assert_eq!(command.arguments.len(), 3, "{:?}", command.arguments);
+    }
+
+    /// The systemd queue needs an id to be recognized by, and a timeout so a stale question
+    /// stops being answerable after this process has given up.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_systemd_queue_is_asked_once_with_a_deadline() {
+        let command = ask_password_command("Master key?", PROMPT_TIMEOUT);
+        assert_eq!(command.program, "systemd-ask-password");
+        assert!(
+            command
+                .arguments
+                .iter()
+                .any(|a| a == &format!("--timeout={}", PROMPT_TIMEOUT.as_secs())),
+            "{:?}",
+            command.arguments
+        );
+        assert!(
+            command
+                .arguments
+                .iter()
+                .any(|a| a.starts_with("--id=rust-iot")),
+            "{:?}",
+            command.arguments
+        );
+        // The question itself is one argument, unchanged.
+        assert_eq!(command.arguments.last().unwrap(), "Master key?");
+    }
+
+    /// Building a configuration must never reach for the console queue or a desktop: an
+    /// absent operator there means "no secret offered", not a wait.
+    #[test]
+    fn building_a_configuration_only_offers_a_terminal() {
+        let channels = prompt_channels(false);
+        assert!(
+            channels
+                .iter()
+                .all(|c| matches!(c, PromptChannel::Terminal)),
+            "{channels:?}"
+        );
+        // A service start may offer more, but never the same channel twice.
+        let service = prompt_channels(true);
+        for (index, channel) in service.iter().enumerate() {
+            assert!(
+                !service[..index].contains(channel),
+                "{channel:?} offered twice"
+            );
+        }
+    }
+
+    /// A helper that answers is read through the pipe, and the newline it adds is not part of
+    /// the secret.
+    #[test]
+    #[cfg(unix)]
+    fn a_helper_answer_is_captured() {
+        let answer = ask_helper(
+            HelperCommand {
+                program: std::ffi::OsString::from("/bin/sh"),
+                arguments: vec!["-c".to_string(), "printf 'hunter2\\n'".to_string()],
+            },
+            "the test helper",
+        )
+        .expect("The helper should have answered");
+        assert_eq!(answer, "hunter2");
+    }
+
+    /// A refused or dismissed dialog is an error naming what the helper said, not an empty
+    /// answer: the caller has to be able to tell "nobody was asked" from "it was declined".
+    #[test]
+    #[cfg(unix)]
+    fn a_declined_helper_is_an_error() {
+        let error = ask_helper(
+            HelperCommand {
+                program: std::ffi::OsString::from("/bin/sh"),
+                arguments: vec![
+                    "-c".to_string(),
+                    "echo 'User canceled.' >&2; exit 1".to_string(),
+                ],
+            },
+            "the test helper",
+        )
+        .expect_err("A non zero exit must not look like an answer");
+        assert!(error.contains("User canceled."), "{error}");
+        assert!(error.contains("the test helper"), "{error}");
+    }
+
+    /// A helper that is not installed reports that, rather than panicking or answering empty.
+    #[test]
+    fn a_missing_helper_is_reported() {
+        let error = ask_helper(
+            HelperCommand {
+                program: std::ffi::OsString::from("definitely-not-a-real-program-9f3a"),
+                arguments: Vec::new(),
+            },
+            "the test helper",
+        )
+        .expect_err("A program that cannot start is not an answer");
+        assert!(error.contains("the test helper"), "{error}");
+    }
 }

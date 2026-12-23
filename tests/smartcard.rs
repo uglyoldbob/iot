@@ -6,6 +6,9 @@
 #[path = "../src/hsm2.rs"]
 mod hsm2;
 
+#[path = "../src/applets/mod.rs"]
+mod applets;
+
 #[path = "../src/ca/ca_common.rs"]
 mod ca;
 
@@ -60,5 +63,3 @@ async fn test1() {
     println!("About to kill smartcard simulator");
     simulator.kill().expect("Failed to kill simulator");
 }
-
-

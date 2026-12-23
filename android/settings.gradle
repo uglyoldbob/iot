@@ -3,7 +3,9 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        jcenter() // Warning: this repository is going to shut down soon
+        // jcenter() dropped: it shut down, and everything this project resolves
+        // (androidx via google, spongycastle and the rest via mavenCentral) is
+        // served elsewhere.
     }
 }
 rootProject.name = "Iot Node"
