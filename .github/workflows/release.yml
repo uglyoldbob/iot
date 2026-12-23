@@ -55,6 +55,6 @@ jobs:
         gpg --batch --yes --armor --detach-sign \
             --output artifacts/SHA256SUMS.asc artifacts/SHA256SUMS
     - name: Publish the release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         files: artifacts/*
