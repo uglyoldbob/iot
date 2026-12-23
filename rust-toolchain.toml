@@ -1,5 +1,7 @@
 [toolchain]
-# Pinned to a dated nightly so builds are reproducible; bump deliberately (and
-# re-run the full test suite) rather than floating on the moving `nightly`.
-#required to do code coverage because of the wayland-rs crate
-channel = "nightly-2026-11-04"
+# Pinned to a channel for reproducible builds; nothing in this package needs a
+# nightly feature gate any more (the `cgi` fork that carried `async_trait_bounds`
+# was replaced by the crates.io release), and code coverage runs fine on stable
+# because `cargo llvm-cov` instruments through the stable `-C instrument-coverage`
+# flag. `certgen/` and `nfc-desfire/egui/` pin their own toolchains.
+channel = "stable"

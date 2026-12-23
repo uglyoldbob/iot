@@ -405,12 +405,13 @@ Items marked done were fixed in the audit pass itself; the rest are the punch li
       and `rcgen` tracking the moving branch `attributes`) with immutable tags or crates.io
       releases - or `cargo vendor` plus `cargo vet`. None of them carry checksums; today the lock
       file is the only thing pinning them.
-- [x] Pin the toolchain (`channel = "nightly-2026-11-04"`), the `wasm-pack` and
-      `cargo-llvm-cov` versions in ci, and the gradle wrapper (`distributionSha256Sum`
-      published for `gradle-7.0.2-bin.zip`). Caching apt packages deliberately not pinned:
-      the versions ride the runner image, and hard-pinning them turns every image refresh
-      into a red pipeline rather than a feature; the pinning that determines reproducible
-      *output* is the toolchain, wasm-pack, llvm-cov and gradle above.
+- [x] Pin the toolchain (`channel = "stable"`; it was `nightly-2026-11-04` until the
+      `cgi` fork that needed `async_trait_bounds` was replaced by the crates.io release),
+      the `wasm-pack` and `cargo-llvm-cov` versions in ci, and the gradle wrapper
+      (`distributionSha256Sum` published for `gradle-7.0.2-bin.zip`). Caching apt packages
+      deliberately not pinned: the versions ride the runner image, and hard-pinning them turns
+      every image refresh into a red pipeline rather than a feature; the pinning that determines
+      reproducible *output* is the toolchain, wasm-pack, llvm-cov and gradle above.
 - [x] Pick one canonical Dockerfile: the tracked `Dockerfile` is now a musl build
       environment that actually compiles the binaries on `docker build` (with a
       `.dockerignore`); `Dockerfile2`/`Dockerfile3` were the experiments it consolidates and
