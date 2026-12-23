@@ -33,7 +33,7 @@ dependencies {
     implementation "androidx.fragment:fragment:1.4.1"
     implementation "androidx.fragment:fragment-ktx:1.4.1"
     implementation 'com.google.android.material:material:1.5.0'
-    implementation 'androidx.constraintlayout:constraintlayout:2.1.3'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.2'
     implementation 'androidx.legacy:legacy-support-v4:1.0.0'
     // Pinned rather than `4.+`: a floating version means the test classpath
     // changes between builds with nothing in git saying so.
