@@ -152,7 +152,11 @@ impl WebPageContext {
 pub struct WebService<F, R, C> {
     /// The context of the web service
     context: Arc<C>,
-    /// The address that is being listened on
+    /// The address of the peer being served.
+    ///
+    /// Seeded with the listening address when the service is built, then replaced
+    /// per connection from `listener.accept()` in both accept loops, because audit
+    /// records need the caller's address rather than the socket we opened.
     pub addr: SocketAddr,
     /// True when https is involved
     https: bool,
@@ -393,7 +397,7 @@ fn refusal(
 async fn handle<'a>(
     context: Arc<HttpContext>,
     ec: ExtraContext,
-    _addr: SocketAddr,
+    addr: SocketAddr,
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<http_body_util::Full<hyper::body::Bytes>>, Infallible> {
     let (rparts, body) = req.into_parts();
@@ -556,6 +560,7 @@ async fn handle<'a>(
         get: get_map,
         proxy: proxy.clone(),
         logincookie: ourcookie.clone(),
+        peer: Some(addr),
         pool: mysql,
         user_certs,
         pki_type: context.settings.pki.clone().into(),
@@ -874,7 +879,7 @@ pub async fn http_webserver(
                     .accept()
                     .await
                     .map_err(|e| ServiceError::Other(e.to_string()));
-                let (stream, _addr) = match la {
+                let (stream, addr) = match la {
                     Err(e) => {
                         service::log::error!("Error accepting connection {:?}", e);
                         continue;
@@ -882,7 +887,10 @@ pub async fn http_webserver(
                     Ok(s) => s,
                 };
                 let io = TokioIo::new(stream);
-                let svc = webservice.clone();
+                // Hand the connection its own peer address, exactly as the https
+                // loop below does, so that requests can be audited to a caller.
+                let mut svc = webservice.clone();
+                svc.addr = addr;
                 let _ = t.send((svc, io)).await;
             }
         };

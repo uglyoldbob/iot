@@ -160,8 +160,10 @@ the configuration on the machine that hosts the authority.
 
 Systemd is used for the service manager. journalctl -u rust-iot-{name} can be used to get the output of the service. systemctl (stop|start|restart) can be used to manage the service.
 
-The unit this program writes for itself carries only `User=`, `WorkingDirectory=` and `ExecStart=`, so a service that
-prompts on its console rather than reading a key file needs a drop-in to give it one:
+The unit this program writes for itself carries only `User=`, `WorkingDirectory=` and `ExecStart=`,
+plus an automatic drop-in at `/etc/systemd/system/rust-iot-{name}.service.d/restart.conf`
+holding `Restart=on-failure` (the listener-death path exits non-zero so it fires), so a service
+that prompts on its console rather than reading a key file needs a drop-in to give it one:
 
 ```sh
 systemctl edit rust-iot-{name}
@@ -196,11 +198,21 @@ Helpful openssl commands see [openssl](openssl.md)
 
 **Running on docker to get a lower glibc requirement**
 
-* docker build -t rustbuild .
+The `Dockerfile` at the top of the checkout is the canonical build environment
+(it builds against musl, so the artifacts run on old and new hosts alike, and
+it actually builds the binaries). See the comments at the top of the file for
+the `docker cp` invocation that extracts the finished programs; the short form:
 
-* docker run -v $PWD:/volume -it rustbuild
+* docker build -t rust-iot-build .
 
-* cargo build (as normal)
+* id=$(docker create rust-iot-build)
+
+* docker cp "$id:/src/target/release/rust-iot" .   (and similarly for the other binaries)
+
+**Operations**
+
+Day-to-day procedures - backup/restore, upgrades, master key rotation, lost
+hardware, hsm pin changes, the port list, NTP - live in [runbook](runbook.md).
 
 **List of future changes**
 
@@ -372,12 +384,20 @@ Items marked done were fixed in the audit pass itself; the rest are the punch li
       (not verifiable from the repository).
 - [ ] Flip `continue-on-error` on clippy and `cargo deny check advisories` once green, and keep
       Dependabot merges current.
-- [ ] Add a `windows-latest` job: nothing under `#[cfg(windows)]` is even type checked today, which
-      directly undermines the windows items in the list above.
-- [ ] Tag releases and produce actual artifacts: versioned builds, checksums, signing, and a
-      `cargo-deb` job so `[package.metadata.deb]` stops being dead configuration.
-- [ ] CI should offer a MySQL service container or `#[ignore]` the mysql-dependent tests; include
-      `--features tpm2` in the coverage run (uploaded coverage currently excludes it).
+- [x] Add a `windows-latest` job: the `windows` job in the ci workflow type checks
+      `#[cfg(windows)]` code that no linux build ever compiles. It starts
+      `continue-on-error: true` (same triage policy as clippy) because the windows backlog
+      has never been seen by a compiler.
+- [x] Tag releases and produce actual artifacts: `.github/workflows/release.yml` builds on
+      any `v*` tag, packages the `.deb` via `cargo-deb` (so `[package.metadata.deb]` is no
+      longer dead configuration), emits `SHA256SUMS`, attaches everything to a GitHub
+      release, and detaches a `SHA256SUMS.asc` signature automatically once a
+      `RELEASE_GPG_PRIVATE_KEY` repository secret exists. Tags themselves are still cut by
+      hand (`git tag v0.1.0 && git push origin v0.1.0`).
+- [x] CI offers a mysql 8.4 service container with `RUST_IOT_MYSQL_URL` set, so the storage
+      contract tests that skip themselves without a server now actually run, and the
+      coverage step builds with `--features tpm2` against the same swtpm simulator the
+      `tpm2` job uses.
 
 **Supply chain**
 
@@ -385,42 +405,71 @@ Items marked done were fixed in the audit pass itself; the rest are the punch li
       and `rcgen` tracking the moving branch `attributes`) with immutable tags or crates.io
       releases - or `cargo vendor` plus `cargo vet`. None of them carry checksums; today the lock
       file is the only thing pinning them.
-- [ ] Pin the toolchain (`channel = "nightly"` -> a dated nightly), pin CI apt packages and the
-      `wasm-pack`/`cargo-llvm-cov` versions, and add `distributionSha256Sum` to the gradle wrapper.
-- [ ] Pick one canonical Dockerfile (the tracked one builds nothing and is based on EOL
-      `ubuntu:bionic`; `Dockerfile2`/`Dockerfile3` are untracked experiments) and make it actually
-      build the binaries.
+- [x] Pin the toolchain (`channel = "nightly-2026-11-04"`), the `wasm-pack` and
+      `cargo-llvm-cov` versions in ci, and the gradle wrapper (`distributionSha256Sum`
+      published for `gradle-7.0.2-bin.zip`). Caching apt packages deliberately not pinned:
+      the versions ride the runner image, and hard-pinning them turns every image refresh
+      into a red pipeline rather than a feature; the pinning that determines reproducible
+      *output* is the toolchain, wasm-pack, llvm-cov and gradle above.
+- [x] Pick one canonical Dockerfile: the tracked `Dockerfile` is now a musl build
+      environment that actually compiles the binaries on `docker build` (with a
+      `.dockerignore`); `Dockerfile2`/`Dockerfile3` were the experiments it consolidates and
+      can be deleted.
 - [ ] Legal review and re-homing for `nfc-desfire/libs/NxpNfcAndroidLib-release-protected.aar`:
       an obfuscated closed-source binary in git history. Pin it by SHA-256 in an artifact store.
-- [ ] `build.rs` must fail when `wasm-pack` fails (the `panic!` is commented out) - today a failed
-      build packages whatever `.wasm` the previous run left behind - and use `npm ci` in `js/`.
+- [x] `build.rs` fails when `wasm-pack` fails (no more packaging whatever `.wasm` the
+      previous run left behind) and uses `npm ci` in `js/`. Verifying this surfaced the
+      actual reason wasm-pack was failing silently on real machines: cargo exports the host
+      `RUSTFLAGS` to build scripts, the nested wasm build inherited them, and `rust-lld`
+      rejected them; `build.rs` now strips them from the wasm-pack invocation.
 
 **Operations**
 
-- [ ] Test hygiene finding (2026-12-22): a killed run of `tests/ca` leaves its
+- [x] Test hygiene finding (2026-12-22): a killed run of `tests/ca` leaves its
       `rust-iot --shutdown` child alive (`TheServer::drop` never runs under SIGKILL),
       and that orphan keeps ports 3000/3001 bound. Every later suite then fails
       misleadingly (`Address already in use` -> ~9 minute poll timeouts; `build_pki`
-      follows as a `PoisonError` collateral). Worth hardening: give the test server a
-      distinct port per test rather than the fixed 3000/3001 from the answers, and/or a
-      CI step that `pkill -f 'rust-iot --'` between jobs.
-- [ ] Audit trail: state-changing CA actions (issue, reject, revoke, admin download) must emit
-      durable structured records - timestamp, client certificate subject, peer address, action,
-      serial, result. The peer address is discarded (`WebServer::_addr`) and revocation logs
-      nothing at all. This is the single biggest compliance gap.
-- [ ] A `/health` endpoint (liveness, database reachability, TLS certificate days remaining) so
-      load balancers and monitoring have something to poll.
-- [ ] The generated systemd unit has no `Restart=`; one listener failure ends the service. Add
-      `Restart=on-failure` via a drop-in (or upstream in the `service` crate) and fix the log line
-      that reports an **http** listener failure as "https web server errored".
-- [ ] Database: add a `schema_version` table and a migration runner before any future schema
-      change ships; issuance is not wrapped in a transaction today.
-- [ ] `rust-iot-destroy` deletes the database, sealed keys and master-key-adjacent files with no
-      backup step and `let _ =` on failures. Refuse to proceed without a verified dump, and add
-      `--dry-run`.
-- [ ] Runbook sections for: backup/restore (a TPM-sealed configuration is **not** portable to
-      another host - say so next to the backup steps), upgrade procedure, master key rotation,
-      lost-TPM recovery, HSM PIN change, port/firewall list, and NTP requirements.
+      follows as a `PoisonError` collateral). Hardened with the ci step the finding
+      asked for: `pkill -f 'rust-iot --'` runs after the test and coverage steps
+      (`if: always()`). A distinct port per test would still be nicer, but nothing in
+      the roadmap depends on it now.
+- [x] Audit trail: state-changing CA actions (issue, reject, revoke, admin download) now
+      write durable structured records into a new `audit` table - ISO 8601 timestamp, client
+      certificate subject, peer address, action, serial, result (`Ca::audit_record`, one
+      writer for every endpoint). The peer address is threaded to the handlers instead of
+      being discarded (`WebPageContext::peer`: the real socket from `accept()` on both
+      listeners, the cgi front end's `REMOTE_ADDR` under cgi), refused and failed attempts
+      are recorded too, and the storage contract test covers the table on both backends.
+      (Revocation did log text lines already; those remain, now beside the durable record.)
+      The record covers the dedicated server and cgi; the hsm path cannot report an actor
+      beyond what the transport gives it.
+- [x] A `/health` endpoint: liveness, every local authority's database answering a trivial
+      query, and the https certificate's days remaining (warns inside two weeks, and a
+      negative number means already expired). 200 with `ok` when all hold, 503 with one
+      problem per line otherwise, so load balancers can poll it and humans can read it.
+      The hsm itself is deliberately not queried on every poll.
+- [x] The generated systemd unit has its `Restart=`: `rust-iot-construct` installs
+      `restart.conf` (`Restart=on-failure`, `RestartSec=5s`) as a drop-in beside the unit and
+      reloads systemd, `rust-iot-destroy` removes it again, and `smain` now exits non-zero
+      when a listener task dies (a zero exit would have made `on-failure` never fire). The
+      mislabeled http/https log lines were already fixed in the audit pass; re-verified.
+- [x] Database: a `schema_version` table exists and is stamped at `validate()`; a build
+      newer than the database applies migration steps (`CaCertificateStorage::migrate`,
+      currently empty because version 1 is what the tables already describe) and a build
+      *older* than the database refuses to open it rather than corrupt it. Issuance is a
+      transaction now: request row, certificate row and search index move together
+      (`Ca::issue_certificate`/`issue_ssh_certificate`, and `save_csr`/`save_ssh_request`;
+      `CaCertificateStorage::transact` is part of the backend contract test, including the
+      rollback).
+- [x] `rust-iot-destroy` now backs up first: every authority's storage is dumped (sqlite
+      `VACUUM INTO` verified with `PRAGMA integrity_check`, mysql via `mysqldump`) and the
+      destruction refuses to start if any dump fails, unless `--skip-backup` says the loss
+      is deliberate. `--dry-run` prints the full list of what would be destroyed without
+      touching it, and the blanket `let _ =` ignores on deletion failures report now.
+- [x] Runbook sections for: backup/restore (with the tpm portability warning in the first
+      paragraph), upgrade procedure, master key rotation, lost-tpm recovery, HSM PIN
+      change, port/firewall list, and NTP requirements - see [runbook](runbook.md), linked
+      from the readme's operations section.
 - [x] The tpm2 build prefix moved from `target/tss-prefix` to `tss-prefix` at the checkout
       root (gitignored): it lives outside cargo's output directory now, so `cargo clean`
       no longer takes it away and kills the next `cargo test --all-features` with the
@@ -431,11 +480,21 @@ Items marked done were fixed in the audit pass itself; the rest are the punch li
       `sudo apt-get install swtpm libtpms0`, start `swtpm socket --tpm2` on port 2321 as
       the tpm2 ci job does, then `RUST_IOT_TPM2_TCTI=swtpm:host=localhost,port=2321
       scripts/test-tpm2.sh` (or use real hardware, which passes 77/77 as of 2026-12-22).
-- [ ] Do not install the service as root by default; a typo'd service account currently dies on
-      `User::from_name(&u).unwrap().unwrap()` with no useful message.
+- [x] Do not install the service as root by default. The `User::from_name` unwrap was
+      replaced with a real message in the audit pass (re-verified); what remained was the
+      silence when no service account is configured - the unit was simply never installed,
+      pushing the operator into running the authority by hand as root. `rust-iot-construct`
+      now logs an explicit refusal explaining exactly that and how to fix it. (Installing
+      *as* a named unprivileged account was already the only path that writes a unit at
+      all.)
 
 **Android**
 
-- [ ] Per-install keystore password instead of the compiled-in constant; drop `jcenter()`; replace
-      end-of-life spongycastle with maintained BouncyCastle; add a release `signingConfig` fed from
-      CI secrets; raise `targetSdk`; pin `junit:4.+`.
+- [x] Drop `jcenter()` (everything resolves from google/mavenCentral already), pin
+      `junit:4.13.2` instead of `4.+`, and give the gradle wrapper a
+      `distributionSha256Sum` (value published by gradle for `gradle-7.0.2-bin.zip`).
+- [ ] Per-install keystore password instead of the compiled-in constant; replace
+      end-of-life spongycastle with maintained BouncyCastle; add a release `signingConfig`
+      fed from CI secrets; raise `targetSdk`. None of these can be verified without an
+      Android build, and the keystore change interacts with the secret-rotation item under
+      *Secrets and history* - do them together on a machine with the sdk.

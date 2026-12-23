@@ -1572,9 +1572,11 @@ impl Ev1 {
                         b.text(format!("KEYTYPE: {}", app.keytype));
                         b.line_break(|a| a);
                         if is_legacy_key_type(&app.keytype) {
-                            b.text("This key type is broken and can no longer be issued. \
-                                    Replace it and re-key any card that uses it.")
-                                .line_break(|a| a);
+                            b.text(
+                                "This key type is broken and can no longer be issued. \
+                                    Replace it and re-key any card that uses it.",
+                            )
+                            .line_break(|a| a);
                         }
                         backlinks(b, appletid, sget, s);
                         b
@@ -2631,8 +2633,7 @@ impl super::AppletTrait for Ev1 {
             // Identifiers are restricted to the shape the generated table names already use.
             let valid = !t.is_empty()
                 && t.len() <= 64
-                && t.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             if valid {
                 self.table_name = t.to_string();
             } else {
@@ -3153,9 +3154,7 @@ impl super::AppletTrait for Ev1 {
 /// The property that matters is that the stored bytes are not the key, and that a wrapped
 /// value cannot be replayed into a different applet or a different authority.
 mod card_key_storage_tests {
-    use super::{
-        card_key_length, is_legacy_key_type, unwrap_card_key, wrap_card_key,
-    };
+    use super::{card_key_length, is_legacy_key_type, unwrap_card_key, wrap_card_key};
 
     /// The authority's admin access secret stands in for the real one.
     const SECRET: &[u8] = b"test-authority-admin-access-secret";
@@ -3173,8 +3172,10 @@ mod card_key_storage_tests {
         let key: Vec<u8> = (0..24u8).collect();
         let stored = wrap_card_key(SECRET, TABLE, &key);
         assert_ne!(stored, key, "key material must not be stored verbatim");
-        assert!(!stored.windows(key.len()).any(|w| w == key),
-            "the key must not appear inside the stored value");
+        assert!(
+            !stored.windows(key.len()).any(|w| w == key),
+            "the key must not appear inside the stored value"
+        );
     }
 
     #[test]

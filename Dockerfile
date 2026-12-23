@@ -1,31 +1,58 @@
-FROM ubuntu:bionic
+# Canonical build environment for rust-iot binaries. Its one job is a low libc
+# requirement: it builds against musl rather than the host glibc, so one set of
+# artifacts runs on old and new hosts alike. (The ubuntu:bionic base this
+# replaces was end of life and did not build anything at all; Dockerfile2 and
+# Dockerfile3 were the scratch experiments this consolidates.)
+#
+# Usage:
+#   docker build -t rust-iot-build .
+#
+# The build itself runs inside the image; copy the finished binaries out with:
+#
+#   id=$(docker create rust-iot-build)
+#   docker cp "$id:/src/target/release/rust-iot" .
+#   docker cp "$id:/src/target/release/rust-iot-construct" .
+#   docker cp "$id:/src/target/release/rust-iot-destroy" .
+#   docker rm "$id"
+#
+# To iterate against your own checkout instead of a baked-in copy, mount it
+# somewhere else than /src and build there:
+#
+#   docker run -v "$PWD":/work -it rust-iot-build
+#   # cd /work && cargo build --release
+FROM rust:1-alpine
 
-# Install necessary dependencies for Rust
-RUN apt-get update && \
-    apt-get install -y curl build-essential && \
-    apt-get clean
+# Link against the shared musl the way a distribution build does; the point of
+# this image is the old stable libc baseline, not a fully static binary (which
+# is what the musl experiments this file replaces were reaching for with
+# -crt-static off).
+ENV RUSTFLAGS=-Ctarget-feature=-crt-static
 
-# Install Rust using rustup
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+# node and npm feed the wasm key generator through build.rs; pcsc-lite-dev is
+# the smartcard feature. The mysql and sqlite backends need nothing system side.
+RUN apk add --no-cache \
+        ca-certificates \
+        git \
+        curl \
+        pkgconf \
+        nodejs \
+        npm \
+        pcsc-lite-dev \
+        clang \
+        make \
+        g++ \
+        linux-headers \
+        musl-dev
 
-# Add Cargo's bin directory to the PATH for subsequent commands in the same layer
-ENV PATH="/root/.cargo/bin:$PATH"
+# Pinned to match the ci workflow: the web content the binaries ship is only
+# reproducible if the tool that generates it is pinned too.
+RUN cargo install wasm-pack --version 0.13.1
 
-WORKDIR /volume
+WORKDIR /src
 
-RUN apt-get update && apt install -y \
-    libltdl-dev \
-    pkg-config \
-    autoconf-archive \
-    libssl-dev \
-    libjson-c-dev \
-    libcurl4-openssl-dev \
-    linux-headers-generic \
-    libpcsclite-dev \
-    git \
-    clang \
-    llvm
+# The .dockerignore keeps this copy to the sources that actually matter, and
+# cargo then fetches its (pinned, see Cargo.lock) dependencies.
+COPY . .
+RUN cargo build --release
 
-RUN cargo install wasm-pack
-
-RUN export CARGO_TARGET_DIR=target2
+CMD ["/bin/sh"]

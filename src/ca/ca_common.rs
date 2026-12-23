@@ -1130,6 +1130,89 @@ impl CaCertificateStorageBuilder {
             Self::Mysql(_) => "Mysql Database",
         }
     }
+
+    /// Write a verified dump of the database this points at to `dest`.
+    ///
+    /// `rust-iot-destroy` calls this before it deletes anything, and treats a
+    /// failure as a reason to stop; "verified" means the dump was read back, not
+    /// merely attempted. A backend stored nowhere has nothing to dump and answers
+    /// Ok trivially, writing no file.
+    pub async fn dump_backup(&self, dest: &std::path::Path) -> Result<(), String> {
+        match self {
+            Self::Nowhere => Ok(()),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(path) => {
+                let src = path.clone();
+                let dest = dest.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    // `VACUUM INTO` writes a consistent snapshot of the database
+                    // to a new file, wal included, without needing the service to
+                    // be stopped first.
+                    let conn = async_sqlite::rusqlite::Connection::open(&src).map_err(|e| {
+                        format!("the database {} could not be opened: {e}", src.display())
+                    })?;
+                    let dest_text = dest.display().to_string();
+                    conn.execute_batch(&format!("VACUUM INTO '{}'", dest_text.replace('\'', "''")))
+                        .map_err(|e| format!("the sqlite dump to {dest_text} failed: {e}"))?;
+                    drop(conn);
+                    // Open the snapshot back up and ask sqlite itself whether it
+                    // is intact, rather than trusting that a file appeared.
+                    let check = async_sqlite::rusqlite::Connection::open(&dest)
+                        .and_then(|conn| {
+                            conn.query_row("PRAGMA integrity_check", [], |row| {
+                                row.get::<_, String>(0)
+                            })
+                        })
+                        .map_err(|e| format!("the backup could not be checked: {e}"))?;
+                    if check == "ok" {
+                        Ok(())
+                    } else {
+                        Err(format!("the backup failed its integrity check: {check}"))
+                    }
+                })
+                .await
+                .map_err(|e| format!("the backup check did not finish: {e}"))?
+            }
+            #[cfg(feature = "mysql")]
+            Self::Mysql(settings) => {
+                let (host, port) = match settings.url.split_once(':') {
+                    Some((host, port)) => (host, port),
+                    None => (settings.url.as_str(), "3306"),
+                };
+                let file = std::fs::File::create(dest)
+                    .map_err(|e| format!("the backup file could not be created: {e}"))?;
+                // The password travels in the child's environment rather than its
+                // command line, where every other account on the machine could
+                // read it out of `ps` for the life of the dump.
+                let status = tokio::process::Command::new("mysqldump")
+                    .arg("--single-transaction")
+                    .arg("--routines")
+                    .arg("--triggers")
+                    .arg("-h")
+                    .arg(host)
+                    .arg("-P")
+                    .arg(port)
+                    .arg("-u")
+                    .arg(settings.username.as_str())
+                    .arg(settings.name.as_str())
+                    .env("MYSQL_PWD", settings.password.to_string())
+                    .stdout(file)
+                    .status()
+                    .await
+                    .map_err(|e| format!("failed to run mysqldump: {e}"))?;
+                if !status.success() {
+                    return Err(format!("mysqldump exited with {status}"));
+                }
+                let size = std::fs::metadata(dest)
+                    .map_err(|e| format!("the dump could not be measured: {e}"))?
+                    .len();
+                if size == 0 {
+                    return Err("mysqldump produced an empty file".to_string());
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Contains the options for setting ownership in a generic way
@@ -1604,6 +1687,24 @@ impl CaCertificateStorage {
         }
     }
 
+    /// Run several statements as a single transaction.
+    ///
+    /// Some operations have to write more than one row for one logical change, and
+    /// [`Self::execute`] commits each statement the moment it runs (the connection
+    /// itself may not even be the same one between calls). A failure partway
+    /// through such a sequence then leaves rows pointing at rows that were never
+    /// written. A ca stored nowhere has no transaction to open, and accepts the
+    /// statements the way it accepts everything else.
+    pub async fn transact(&self, statements: &[(&str, &[DbValue])]) -> Result<(), DbError> {
+        match self {
+            CaCertificateStorage::Nowhere => Ok(()),
+            #[cfg(feature = "sqlite")]
+            CaCertificateStorage::Sqlite(pool) => sqlite_transact(pool, statements).await,
+            #[cfg(feature = "mysql")]
+            CaCertificateStorage::Mysql(pool) => mysql_transact(pool, statements).await,
+        }
+    }
+
     /// Retrieve the record of the certificate with this serial being revoked.
     ///
     /// A certificate that is not revoked has no row to read, so it is reported with the same
@@ -1740,6 +1841,11 @@ fn create_table(table: &str, dialect: Dialect, if_not_exists: bool) -> Option<St
             "group_membership ( `id` INTEGER PRIMARY KEY, `userid` INTEGER, `appletid` INTEGER, \
              `groupname` TEXT)",
         ),
+        "audit" => Some(
+            "audit ( `id` INTEGER PRIMARY KEY, `date` TEXT, `actor` TEXT, `peer` TEXT, \
+             `action` TEXT, `serial` TEXT, `result` TEXT )",
+        ),
+        "schema_version" => Some("schema_version ( `version` INTEGER PRIMARY KEY )"),
         _ => None,
     }?;
 
@@ -1878,6 +1984,61 @@ async fn sqlite_insert(
         .await
         .map_err(|_| DbError::Failed)?;
     Ok(id)
+}
+
+/// Run a set of statements against a sqlite pool inside one transaction.
+#[cfg(feature = "sqlite")]
+async fn sqlite_transact(
+    pool: &async_sqlite::Pool,
+    statements: &[(&str, &[DbValue])],
+) -> Result<(), DbError> {
+    let statements: Vec<(String, Vec<DbValue>)> = statements
+        .iter()
+        .map(|(sql, params)| (sql.to_string(), params.to_vec()))
+        .collect();
+    // The pool hands out connections round robin, so the begin and the commit have
+    // to happen inside a single closure or they would run on different connections.
+    pool.conn_mut(move |conn| {
+        let tx = conn.transaction()?;
+        for (sql, params) in &statements {
+            tx.execute(
+                sql.as_str(),
+                async_sqlite::rusqlite::params_from_iter(params.iter()),
+            )?;
+        }
+        tx.commit()
+    })
+    .await
+    .map_err(|_| DbError::Failed)?;
+    Ok(())
+}
+
+/// Run a set of statements against a mysql pool inside one transaction.
+#[cfg(feature = "mysql")]
+async fn mysql_transact(
+    pool: &mysql::Pool,
+    statements: &[(&str, &[DbValue])],
+) -> Result<(), DbError> {
+    let pool = pool.clone();
+    let statements: Vec<(String, Vec<mysql::Value>)> = statements
+        .iter()
+        .map(|(sql, params)| (sql.to_string(), to_mysql_values(params)))
+        .collect();
+    tokio::task::spawn_blocking(move || -> Result<(), DbError> {
+        use mysql::prelude::Queryable;
+        let mut conn = pool.get_conn().map_err(|_| DbError::Failed)?;
+        let mut tx = conn
+            .start_transaction(mysql::TxOpts::default())
+            .map_err(|e| report_failure("BEGIN", e))?;
+        for (sql, params) in &statements {
+            tx.exec_drop(sql.as_str(), params.clone())
+                .map_err(|e| report_failure(sql.as_str(), e))?;
+        }
+        tx.commit().map_err(|e| report_failure("COMMIT", e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| DbError::Failed)?
 }
 
 /// Read one sqlite column into a normalized cell
@@ -2118,15 +2279,29 @@ pub enum CertificateSaveError {
 }
 
 impl CaCertificateStorage {
+    /// The schema version this build expects.
+    ///
+    /// Bump this together with a step in [`Self::migrate`] whenever a release
+    /// changes what the tables have to look like.
+    const SCHEMA_VERSION: i64 = 1;
+
     /// Perform any needed in place updates to the database
     /// This prevents the need to build a new ca for database additions.
     pub async fn validate(&mut self) -> Result<(), ()> {
         service::log::info!("Validating database tables");
-        for table in ["revoked", "searchable", "applets", "group_membership"] {
+        for table in [
+            "revoked",
+            "searchable",
+            "applets",
+            "group_membership",
+            "audit",
+            "schema_version",
+        ] {
             if let Some(sql) = create_table(table, self.dialect(), true) {
                 self.execute(&sql, &[]).await.map_err(|_| ())?;
             }
         }
+        self.run_migrations().await?;
         use crate::applets::AppletTrait;
         if let Some(applets) = self.retrieve_all_applets().await {
             for (id, applet) in applets {
@@ -2143,6 +2318,64 @@ impl CaCertificateStorage {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Stamp or advance the schema version of this database, refusing to open one
+    /// written by a newer build.
+    ///
+    /// A database predating version stamping has no row to read; every table it
+    /// holds is one `validate` has just created if it was missing, so it is stamped
+    /// with the current version rather than migrated through steps that would only
+    /// re-do what the tables already describe. A *newer* version than this build
+    /// means somebody rolled the binary backwards, and writing into tables this
+    /// build does not understand is how a downgrade corrupts an authority, so the
+    /// load is refused instead.
+    async fn run_migrations(&mut self) -> Result<(), ()> {
+        let stored = self
+            .query_scalar::<i64>("SELECT `version` FROM schema_version", &[])
+            .await
+            .ok();
+        match stored {
+            None => {
+                self.execute(
+                    "INSERT INTO schema_version (`version`) VALUES (?)",
+                    &[DbValue::int(Self::SCHEMA_VERSION)],
+                )
+                .await
+                .map_err(|_| ())?;
+            }
+            Some(v) if v > Self::SCHEMA_VERSION => {
+                service::log::error!(
+                    "The database is at schema version {v}, newer than this build understands \
+                     ({}). Refusing to open it.",
+                    Self::SCHEMA_VERSION
+                );
+                return Err(());
+            }
+            Some(v) => {
+                for target in v + 1..=Self::SCHEMA_VERSION {
+                    self.migrate(v, target).await?;
+                    self.execute(
+                        "UPDATE schema_version SET `version` = ?",
+                        &[DbValue::int(target)],
+                    )
+                    .await
+                    .map_err(|_| ())?;
+                    service::log::info!("Database migrated to schema version {target}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the changes that take the database from one schema version to the next.
+    async fn migrate(&mut self, from: i64, to: i64) -> Result<(), ()> {
+        // Nothing shipped yet needs a data migration; version 1 is what the tables
+        // already describe. Column additions and data moves for future versions
+        // belong here, one step per version, each idempotent enough to survive a
+        // crash between the change and the version update.
+        service::log::info!("Migrating database from schema version {from} to {to}");
         Ok(())
     }
 
@@ -2173,6 +2406,8 @@ impl CaCertificateStorage {
             "sshr",
             "group_membership",
             "applets",
+            "audit",
+            "schema_version",
             "id",
         ] {
             self.execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
@@ -4100,6 +4335,56 @@ pub enum PkiInstance {
 }
 
 impl PkiInstance {
+    /// The problems the `/health` endpoint should report, beyond the web layer
+    /// answering at all.
+    ///
+    /// Every local authority's storage must answer a trivial query, and the https
+    /// certificate the service would present must not be near expiry. Remote
+    /// authorities are not checked because nothing can talk to them yet.
+    ///
+    /// Two weeks is the warning window for the certificate: long enough for an
+    /// operator to replace it during working hours, short enough that a year-long
+    /// certificate does not fill the log on a busy monitor.
+    pub async fn health_problems(&self) -> Vec<String> {
+        /// Days of certificate life remaining that still counts as healthy.
+        const CERT_WARN_DAYS: i64 = 14;
+        let mut problems = Vec::new();
+        let mut cas: Vec<&Ca> = Vec::new();
+        match self {
+            PkiInstance::Pki(pki) => {
+                for (_name, ca) in &pki.all_ca {
+                    if let LocalOrRemoteCa::Local(ca) = ca {
+                        cas.push(ca);
+                    }
+                }
+            }
+            PkiInstance::Ca(ca) => {
+                cas.push(ca);
+            }
+        }
+        for ca in cas {
+            if let Err(e) = ca.storage_healthy().await {
+                problems.push(e);
+            }
+        }
+        let https = match self {
+            PkiInstance::Pki(pki) => pki.https.as_ref(),
+            PkiInstance::Ca(ca) => ca.https.as_ref(),
+        };
+        if let Some(https) = https {
+            match https.certificate.days_until_expiry() {
+                Ok(None) => {}
+                Ok(Some(days)) => {
+                    if days < CERT_WARN_DAYS {
+                        problems.push(format!("the https certificate expires in {days} days"));
+                    }
+                }
+                Err(e) => problems.push(format!("the https certificate: {e}")),
+            }
+        }
+        problems
+    }
+
     /// Builds a proxy map
     pub fn build_proxy_map(&self) -> HashMap<String, String> {
         let mut proxy_map = std::collections::HashMap::new();
@@ -5870,32 +6155,34 @@ impl Ca {
     pub async fn save_ssh_request(&mut self, sshr: &SshRequest) -> Result<(), ()> {
         let csr = sshr.to_owned();
         let principals = csr.principals.join("/n");
+        // The request row and its serial are one logical change; committed
+        // separately, a failure between them leaves a request that can never be
+        // found by serial (or a serial pointing at nothing).
         self.medium
-            .execute(
-                // `usage` is a word mysql reserves, so it has to be quoted to be a column
-                // name there.
-                "INSERT INTO sshr (id, requestor, email, phone, pubkey, principals, comment, \
-                 `usage`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    DbValue::int(csr.id),
-                    DbValue::Text(csr.name),
-                    DbValue::Text(csr.email),
-                    DbValue::Text(csr.phone),
-                    DbValue::Text(csr.pubkey),
-                    DbValue::Text(principals),
-                    DbValue::Text(csr.comment),
-                    DbValue::int(csr.usage),
-                ],
-            )
+            .transact(&[
+                (
+                    // `usage` is a word mysql reserves, so it has to be quoted to be a column
+                    // name there.
+                    "INSERT INTO sshr (id, requestor, email, phone, pubkey, principals, comment, `usage`) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    &[
+                        DbValue::int(csr.id),
+                        DbValue::Text(csr.name),
+                        DbValue::Text(csr.email),
+                        DbValue::Text(csr.phone),
+                        DbValue::Text(csr.pubkey),
+                        DbValue::Text(principals),
+                        DbValue::Text(csr.comment),
+                        DbValue::int(csr.usage),
+                    ][..],
+                ),
+                (
+                    "INSERT INTO serials (id, serial) VALUES (?, ?)",
+                    &[DbValue::int(csr.id), DbValue::Blob(csr.sn)][..],
+                ),
+            ])
             .await
-            .expect("Failed to insert ssh request");
-        self.medium
-            .execute(
-                "INSERT INTO serials (id, serial) VALUES (?, ?)",
-                &[DbValue::int(csr.id), DbValue::Blob(csr.sn)],
-            )
-            .await
-            .expect("Failed to insert ssh request serial");
+            .map_err(|_| ())?;
         Ok(())
     }
 
@@ -5909,26 +6196,26 @@ impl Ca {
             id,
             sn,
         } = csr.to_owned();
+        // One logical change writes two rows; see `save_ssh_request`.
         self.medium
-            .execute(
-                "INSERT INTO csr (id, requestor, email, phone, pem) VALUES (?, ?, ?, ?, ?)",
-                &[
-                    DbValue::int(id),
-                    DbValue::Text(name),
-                    DbValue::Text(email),
-                    DbValue::Text(phone),
-                    DbValue::Text(cert),
-                ],
-            )
+            .transact(&[
+                (
+                    "INSERT INTO csr (id, requestor, email, phone, pem) VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        DbValue::int(id),
+                        DbValue::Text(name),
+                        DbValue::Text(email),
+                        DbValue::Text(phone),
+                        DbValue::Text(cert),
+                    ][..],
+                ),
+                (
+                    "INSERT INTO serials (id, serial) VALUES (?, ?)",
+                    &[DbValue::int(id), DbValue::Blob(sn)][..],
+                ),
+            ])
             .await
-            .expect("Failed to insert csr");
-        self.medium
-            .execute(
-                "INSERT INTO serials (id, serial) VALUES (?, ?)",
-                &[DbValue::int(id), DbValue::Blob(sn)],
-            )
-            .await
-            .expect("Failed to insert csr serial");
+            .map_err(|_| ())?;
         Ok(())
     }
 
@@ -5954,6 +6241,169 @@ impl Ca {
         } else {
             None
         }
+    }
+
+    /// Append a durable structured record of a state changing action.
+    ///
+    /// Everything that changes the state of this authority writes through here so
+    /// the audit trail has one writer: when, who (the subject of the caller's
+    /// client certificate, or how else they proved out), from what address, which
+    /// action, which serial, and the outcome. A record that cannot be written is
+    /// reported loudly but never changes the caller's result: the action it
+    /// describes has usually already taken effect, and failing the request at that
+    /// point would only hide that from the operator.
+    pub async fn audit_record(
+        &self,
+        s: &crate::utility::WebPageContext,
+        actor: &str,
+        action: &str,
+        serial: Option<&str>,
+        result: &str,
+    ) {
+        let date = chrono::Utc::now().to_rfc3339();
+        let peer = match s.peer {
+            Some(peer) => peer.to_string(),
+            None => "unknown".to_string(),
+        };
+        let id = match self.medium.next_id().await {
+            Some(id) => id,
+            None => {
+                service::log::error!(
+                    "No id could be allocated for an audit record ({action} on {})",
+                    self.config.get_pki_name()
+                );
+                return;
+            }
+        };
+        if let Err(e) = self
+            .medium
+            .execute(
+                "INSERT INTO audit (id, date, actor, peer, action, serial, result) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    DbValue::int(id),
+                    DbValue::Text(date),
+                    DbValue::Text(actor.to_string()),
+                    DbValue::Text(peer),
+                    DbValue::Text(action.to_string()),
+                    DbValue::opt_text(serial.map(|serial| serial.to_string())),
+                    DbValue::Text(result.to_string()),
+                ],
+            )
+            .await
+        {
+            service::log::error!(
+                "Failed to write an audit record ({action} on {}): {e}",
+                self.config.get_pki_name()
+            );
+        }
+    }
+
+    /// Ask the storage backend whether it answers a trivial query.
+    ///
+    /// For the health endpoint. A ca stored nowhere has no backend to reach, and
+    /// that is the test mode rather than an outage.
+    pub async fn storage_healthy(&self) -> Result<(), String> {
+        if matches!(self.medium, CaCertificateStorage::Nowhere) {
+            return Ok(());
+        }
+        self.medium
+            .query_scalar::<i64>("SELECT 1", &[])
+            .await
+            .map(|_| ())
+            .map_err(|_| {
+                format!(
+                    "the storage for {} did not answer",
+                    self.config.get_pki_name()
+                )
+            })
+    }
+
+    /// Mark an https request as signed and store the certificate it produced as a
+    /// single transaction.
+    ///
+    /// The request row, the certificate row and the search index have to all move
+    /// or none of them does. Committed separately, a failure between them leaves a
+    /// request marked done with no certificate behind, which the pending list then
+    /// hides from an operator who would otherwise retry it.
+    pub async fn issue_certificate(&mut self, id: i64, der: &[u8]) -> Result<(), ()> {
+        let mut statements: Vec<(String, Vec<DbValue>)> = vec![
+            (
+                "UPDATE csr SET done=1 WHERE id=?".to_string(),
+                vec![DbValue::int(id)],
+            ),
+            (
+                "INSERT INTO certs (id, der) VALUES (?, ?)".to_string(),
+                vec![DbValue::int(id), DbValue::Blob(der.to_vec())],
+            ),
+        ];
+        if let Ok(cert) = x509_cert::Certificate::from_der(der) {
+            if let Ok(searchable) = CertificateSearchable::try_from(&cert) {
+                // Destructured to make it obvious that items were missed if they are
+                // added in the future, exactly as in `insert_searchable`.
+                let CertificateSearchable {
+                    common_name,
+                    country,
+                    state,
+                    locality,
+                    organization,
+                    ou,
+                } = searchable;
+                let sql = self.medium.upsert_statement(
+                    "searchable",
+                    &[
+                        "id",
+                        "cn",
+                        "country",
+                        "state",
+                        "locality",
+                        "organization",
+                        "ou",
+                    ],
+                );
+                statements.push((
+                    sql,
+                    vec![
+                        DbValue::int(id),
+                        DbValue::opt_text(common_name),
+                        DbValue::opt_text(country),
+                        DbValue::opt_text(state),
+                        DbValue::opt_text(locality),
+                        DbValue::opt_text(organization),
+                        DbValue::opt_text(ou),
+                    ],
+                ));
+            }
+        }
+        let borrowed: Vec<(&str, &[DbValue])> = statements
+            .iter()
+            .map(|(sql, params)| (sql.as_str(), &params[..]))
+            .collect();
+        self.medium.transact(&borrowed).await.map_err(|_| ())
+    }
+
+    /// Mark an ssh request as signed and store the certificate as a single
+    /// transaction.
+    ///
+    /// Ssh certificates are stored in openssh format rather than der, so they add
+    /// nothing to the searchable index; the request and certificate rows still have
+    /// to move together.
+    pub async fn issue_ssh_certificate(&mut self, id: i64, contents: &[u8]) -> Result<(), ()> {
+        let statements: Vec<(String, Vec<DbValue>)> = vec![
+            (
+                "UPDATE sshr SET done=1 WHERE id=?".to_string(),
+                vec![DbValue::int(id)],
+            ),
+            (
+                "INSERT INTO certs (id, der) VALUES (?, ?)".to_string(),
+                vec![DbValue::int(id), DbValue::Blob(contents.to_vec())],
+            ),
+        ];
+        let borrowed: Vec<(&str, &[DbValue])> = statements
+            .iter()
+            .map(|(sql, params)| (sql.as_str(), &params[..]))
+            .collect();
+        self.medium.transact(&borrowed).await.map_err(|_| ())
     }
 
     /// Marks the specified csr as done
@@ -7718,6 +8168,70 @@ mod tests {
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].get::<i64>(0).unwrap(), second);
+
+        // A transaction that fails partway through leaves nothing committed. This
+        // is what wrapping issuance buys, and the whole point is that rows never
+        // exist that point at rows that were not written.
+        let orphan = storage.next_id().await.expect("an id is allocated");
+        let transaction = storage
+            .transact(&[
+                (
+                    "INSERT INTO hsm_labels (id, label) VALUES (?, ?)",
+                    &[
+                        DbValue::int(orphan),
+                        DbValue::Text("rolled back".to_string()),
+                    ][..],
+                ),
+                (
+                    "INSERT INTO no_such_table (id) VALUES (?)",
+                    &[DbValue::int(orphan)][..],
+                ),
+            ])
+            .await;
+        assert!(transaction.is_err(), "the second statement cannot run");
+        let left: i64 = storage
+            .query_scalar(
+                "SELECT COUNT(*) FROM hsm_labels WHERE id=?",
+                &[DbValue::int(orphan)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the first statement rolls back with the second");
+
+        // The durable audit trail exists, with the exact statement shape that
+        // `Ca::audit_record` writes.
+        let audit_id = storage.next_id().await.expect("an id is allocated");
+        storage
+            .execute(
+                "INSERT INTO audit (id, date, actor, peer, action, serial, result) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    DbValue::int(audit_id),
+                    DbValue::Text("2026-12-22T00:00:00Z".to_string()),
+                    DbValue::Text("CN=admin".to_string()),
+                    DbValue::Text("127.0.0.1:1234".to_string()),
+                    DbValue::Text("revoke".to_string()),
+                    DbValue::Text("01af".to_string()),
+                    DbValue::Text("ok".to_string()),
+                ],
+            )
+            .await
+            .expect("the audit table was created");
+        let action: String = storage
+            .query_scalar(
+                "SELECT action FROM audit WHERE id=?",
+                &[DbValue::int(audit_id)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(action, "revoke");
+
+        // The schema version this build expects is stamped on every backend.
+        let version: i64 = storage
+            .query_scalar("SELECT `version` FROM schema_version", &[])
+            .await
+            .expect("a schema version was stamped");
+        assert_eq!(version, CaCertificateStorage::SCHEMA_VERSION);
 
         // A revoked certificate has to be found from the serial of the certificate that was
         // withdrawn, because that is the only thing an ocsp responder is asked about.

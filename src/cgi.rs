@@ -428,6 +428,22 @@ async fn main() {
             .flatten()
             .unwrap_or_default();
 
+        // The front end web server asserts this value (it is `REMOTE_ADDR` from its own
+        // socket), which is the most anyone can say about the caller of a cgi process.
+        // Audit records take it as-is; the port is not passed along, so it is recorded
+        // as 0.
+        let peer = request
+            .headers()
+            .get("x-cgi-remote-addr")
+            .and_then(|a| a.to_str().ok())
+            .and_then(|a| {
+                a.parse::<std::net::SocketAddr>().ok().or_else(|| {
+                    a.parse::<std::net::IpAddr>()
+                        .map(|ip| std::net::SocketAddr::new(ip, 0))
+                        .ok()
+                })
+            });
+
         let p = crate::utility::WebPageContext {
             delivery: main_config::PageDelivery::Cgi,
             https: true,
@@ -437,6 +453,7 @@ async fn main() {
             get: get_map.clone(),
             proxy: String::new(),
             logincookie: None,
+            peer,
             pool: None,
             user_certs: ucerts,
             pki_type: settings.pki.clone().into(),

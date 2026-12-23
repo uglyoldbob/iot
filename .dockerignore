@@ -1,0 +1,20 @@
+# Keep the docker build context to what the image actually needs. Build
+# products and local scratch are regenerated (or must not leak) inside the
+# container.
+target/
+target2/
+tss-prefix/
+temp/
+testing/
+js/node_modules/
+content/js/
+.git/
+.github/
+.vscode/
+*.sqlite*
+*.bin
+*.o
+*.log
+*.info
+lcov.info
+tree.txt

@@ -1,0 +1,46 @@
+# cargo-deny configuration - supply-chain gate for CI (.github/workflows/rust.yml).
+#
+# This is a deliberate *starting* configuration: several rules are set to "warn"
+# where the repository currently has known findings that are tracked in the
+# Production Readiness roadmap (readme.md). Tighten each rule to "deny" once the
+# corresponding roadmap item is closed.
+
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+version = 2
+yanked = "warn"
+# Add RUSTSEC ids here ONLY with a comment giving the reason and review date.
+ignore = []
+
+[licenses]
+# "warn" while the project itself had no license metadata until recently and
+# some git dependencies do not declare one; roadmap item "license governance".
+unlicensed = "warn"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "OpenSSL",
+]
+# Private workspace members / path deps without a license field.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+# "warn" until the personal-git dependencies are vendored or replaced with
+# crates.io releases (roadmap item "supply chain").
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

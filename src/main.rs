@@ -29,14 +29,31 @@ use zeroize::Zeroizing;
 
 use webserver::*;
 
-/// Liveness endpoint for monitoring and load balancers.
+/// Liveness and dependency endpoint for monitoring and load balancers.
 ///
-/// Deliberately cheap and unauthenticated: it says the web layer accepts and answers.
-/// Database and hsm reachability are listed as roadmap items in readme.md.
+/// Deliberately cheap and unauthenticated: the status code answers whether the
+/// web layer is up, whether every authority's storage answers, and whether the
+/// https certificate has usable life left. 200 with `ok` when all of it holds,
+/// 503 with one problem per line when it does not. The hsm itself is not
+/// queried; reaching it costs more than a poll interval should.
 async fn health_check(s: WebPageContext) -> webserver::WebResponse {
+    let problems = {
+        let pki = s.pki.lock().await;
+        pki.health_problems().await
+    };
+    let (status, body) = if problems.is_empty() {
+        (hyper::http::StatusCode::OK, "ok\n".to_string())
+    } else {
+        service::log::warn!("/health reported problems: {}", problems.join("; "));
+        (
+            hyper::http::StatusCode::SERVICE_UNAVAILABLE,
+            format!("{}\n", problems.join("\n")),
+        )
+    };
     let response = hyper::Response::new("dummy");
-    let (response, _dummybody) = response.into_parts();
-    let body = http_body_util::Full::new(hyper::body::Bytes::from_static(b"ok\n"));
+    let (mut response, _dummybody) = response.into_parts();
+    response.status = status;
+    let body = http_body_util::Full::new(hyper::body::Bytes::from(body));
     webserver::WebResponse {
         response: hyper::http::Response::from_parts(response, body),
         cookie: s.logincookie,
@@ -237,8 +254,17 @@ async fn smain() {
         crate::ca::PkiInstance::start_web_services(pki, &mut tasks, hc.clone()).await;
         tokio::select! {
             r = tasks.join_next() => {
-                service::log::error!("A task exited {:?}, closing server in 5 seconds", r);
+                service::log::error!("A task exited {r:?}, closing server in 5 seconds");
                 tokio::time::sleep(tokio::time::Duration::from_millis(5000)).await;
+                // A service task ending on its own means a listener went down.
+                // Exit non-zero so the unit's `Restart=on-failure` drop-in brings
+                // the service back; on a status of zero systemd treats the stop
+                // as deliberate. The tasks themselves only return Ok from the
+                // ctrl-c branch of their own loops, so an Ok result here is the
+                // graceful case (a plain ctrl-c races both arms of this select).
+                if !matches!(r, Some(Ok(Ok(())))) {
+                    std::process::exit(1);
+                }
             }
             _ = tokio::signal::ctrl_c() => {}
             _ = shutdown_recv.recv() => {}

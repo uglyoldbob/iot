@@ -1,3 +1,5 @@
 [toolchain]
-channel = "nightly"
+# Pinned to a dated nightly so builds are reproducible; bump deliberately (and
+# re-run the full test suite) rather than floating on the moving `nightly`.
 #required to do code coverage because of the wayland-rs crate
+channel = "nightly-2026-11-04"

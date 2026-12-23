@@ -41,9 +41,12 @@ pub async fn ca_privacy(s: WebPageContext) -> WebResponse {
                 ),
             }
         }
-        PkiInstance::Ca(ca) => {
-            privacy_page(&s, ca.config.get_pki_name(), ca.general.privacy.as_ref(), "?")
-        }
+        PkiInstance::Ca(ca) => privacy_page(
+            &s,
+            ca.config.get_pki_name(),
+            ca.general.privacy.as_ref(),
+            "?",
+        ),
     }
 }
 
@@ -98,8 +101,8 @@ fn privacy_page(
                         actions.class("header-actions");
                         actions.anchor(|a| {
                             a.href(back.to_string())
-                            .class("btn btn-secondary")
-                            .text("Back to Main");
+                                .class("btn btn-secondary")
+                                .text("Back to Main");
                             a
                         });
                         actions
@@ -117,48 +120,52 @@ fn privacy_page(
                         }
                     }
 
-                    section(content, "Information this certificate authority collects", |body| {
-                        paragraph(
-                            body,
-                            "A certificate authority exists to bind a public key to an \
+                    section(
+                        content,
+                        "Information this certificate authority collects",
+                        |body| {
+                            paragraph(
+                                body,
+                                "A certificate authority exists to bind a public key to an \
                              identity, so the information below is collected and stored in \
                              order to issue and manage certificates.",
-                        );
-                        list(
-                            body,
-                            &[
-                                (
-                                    "Request details",
-                                    "the name, email address and phone number entered on the \
+                            );
+                            list(
+                                body,
+                                &[
+                                    (
+                                        "Request details",
+                                        "the name, email address and phone number entered on the \
                                      request form are stored with the request so an \
                                      administrator can verify who is asking.",
-                                ),
-                                (
-                                    "Public key material",
-                                    "the certificate signing request or public key that is \
+                                    ),
+                                    (
+                                        "Public key material",
+                                        "the certificate signing request or public key that is \
                                      submitted. Private keys are generated in the browser and \
                                      are never sent to this server unless they are uploaded on \
                                      purpose.",
-                                ),
-                                (
-                                    "Issued certificates",
-                                    "each certificate that is issued, so that it can be \
+                                    ),
+                                    (
+                                        "Issued certificates",
+                                        "each certificate that is issued, so that it can be \
                                      downloaded again and so that its revocation status can be \
                                      published.",
-                                ),
-                                (
-                                    "Revocation records",
-                                    "when a certificate is revoked, the time and the reason \
+                                    ),
+                                    (
+                                        "Revocation records",
+                                        "when a certificate is revoked, the time and the reason \
                                      are stored and published through the OCSP responder.",
-                                ),
-                                (
-                                    "Rejected requests",
-                                    "a rejected request and the reason for the rejection are \
+                                    ),
+                                    (
+                                        "Rejected requests",
+                                        "a rejected request and the reason for the rejection are \
                                      kept so that the decision can be reviewed later.",
-                                ),
-                            ],
-                        );
-                    });
+                                    ),
+                                ],
+                            );
+                        },
+                    );
 
                     section(content, "How the information is used", |body| {
                         list(

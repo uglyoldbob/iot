@@ -1,0 +1,60 @@
+name: Release
+
+# Pushing a `v*` tag is the release. Before this workflow existed,
+# [package.metadata.deb] was dead configuration and there were no artifacts at
+# all: nobody could install a build without compiling the repository themselves.
+#
+# The tag is the version: the artifacts, their checksums, and the GitHub
+# release all carry it, and there is nothing floating to drift.
+on:
+  push:
+    tags: [ "v*" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pkgconf libpcsclite-dev libssl-dev libtool libltdl-dev autoconf automake autoconf-archive libjson-c-dev libcurl4-openssl-dev
+    - uses: actions/checkout@v4
+    - name: Install wasm-pack
+      run: cargo install wasm-pack --version 0.13.1
+    - name: Build
+      run: cargo build --release
+    - name: Package the .deb
+      # Builds with the same [package.metadata.deb] configuration the deb
+      # install instructions have always described.
+      run: |
+        cargo install cargo-deb --version 1.42.1
+        cargo deb
+    - name: Collect artifacts and checksums
+      run: |
+        mkdir -p artifacts
+        for bin in rust-iot rust-iot-construct rust-iot-construct-gui rust-iot-destroy; do
+          cp "target/release/$bin" artifacts/
+        done
+        cp target/debian/*.deb artifacts/
+        (cd artifacts && sha256sum rust-iot rust-iot-construct rust-iot-construct-gui rust-iot-destroy ./*.deb > SHA256SUMS)
+    - name: Sign the checksum manifest
+      # Signing is optional by design: it switches on as soon as a repository
+      # secret holds an armored private key, and says nothing at all until then.
+      # Users verify the release against `SHA256SUMS` and, when present,
+      # `SHA256SUMS.asc`.
+      if: ${{ secrets.RELEASE_GPG_PRIVATE_KEY != '' }}
+      env:
+        RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+      run: |
+        echo "$RELEASE_GPG_PRIVATE_KEY" | gpg --batch --import
+        gpg --batch --yes --armor --detach-sign \
+            --output artifacts/SHA256SUMS.asc artifacts/SHA256SUMS
+    - name: Publish the release
+      uses: softprops/action-gh-release@v2
+      with:
+        files: artifacts/*

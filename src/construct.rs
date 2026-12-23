@@ -557,7 +557,68 @@ library.reset_on_fork = false
     if !args.test {
         if let Some(service_config) = service_config {
             service.create_async(service_config).await.unwrap();
+            #[cfg(target_os = "linux")]
+            install_restart_dropin(&name);
             let _ = service.start();
+        } else {
+            // The unit is only built when a service account was named. Silence
+            // here used to mean the operator was handed no service at all and
+            // fell back to running the authority by hand - as root, which is
+            // exactly what a dedicated account is meant to avoid.
+            service::log::error!(
+                "No service was installed for {name}: installing one requires a dedicated, \
+                 unprivileged service account, and none was configured. Create that account, \
+                 name it in the configuration, and run the construction again; do not fall \
+                 back to running the authority as root."
+            );
         }
+    }
+}
+
+/// Give a newly installed unit its `Restart=` policy through a systemd drop-in.
+///
+/// The unit that the `service` crate writes carries no restart directive (its
+/// `ServiceConfig` exposes no way to set one on linux), so a process that dies
+/// stays dead. This program exits non-zero when a listener task ends, and
+/// `Restart=on-failure` acts on that. A drop-in is used rather than editing the
+/// generated unit so re-running construct and an operator's own `systemctl
+/// edit` never fight over the main file; `rust-iot-destroy` removes it again.
+#[cfg(target_os = "linux")]
+fn install_restart_dropin(name: &str) {
+    // The same probe the prompting code uses: no systemd, nothing to drop into.
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    let dir = std::path::PathBuf::from(format!("/etc/systemd/system/rust-iot-{name}.service.d"));
+    let file = dir.join("restart.conf");
+    match std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&file, "[Service]\nRestart=on-failure\nRestartSec=5s\n"))
+    {
+        Ok(()) => {
+            // `Service::reload` is private in the service crate, so the reload
+            // that picks the drop-in up happens by hand. The service is started
+            // by the caller immediately after this, and a failed reload only
+            // means the policy waits for the next reload, so this warns rather
+            // than aborts an otherwise complete installation.
+            match std::process::Command::new("systemctl")
+                .arg("daemon-reload")
+                .status()
+            {
+                Ok(s) if s.success() => {}
+                Ok(s) => service::log::warn!(
+                    "systemctl daemon-reload after installing {} exited {s}; run it by hand \
+                     or the restart policy will not apply until something else reloads",
+                    file.display()
+                ),
+                Err(e) => service::log::warn!(
+                    "could not run systemctl daemon-reload for {}: {e}",
+                    file.display()
+                ),
+            }
+        }
+        Err(e) => service::log::warn!(
+            "Failed to install the restart drop-in at {}: {e}",
+            file.display()
+        ),
     }
 }

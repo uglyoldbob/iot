@@ -249,6 +249,32 @@ impl HttpsCertificateLocation {
         }
     }
 
+    /// Days until the configured certificate expires, for the health endpoint.
+    ///
+    /// `Ok(None)` means a location this check cannot reach yet (the hsm path),
+    /// which is not a failure; `Err` says the configured certificate could not be
+    /// read or parsed. A negative answer means it has already expired, and how
+    /// long ago.
+    pub fn days_until_expiry(&self) -> Result<Option<i64>, String> {
+        use der::Decode;
+        let (path, password) = match self {
+            HttpsCertificateLocation::HsmGenerated => return Ok(None),
+            HttpsCertificateLocation::Existing { path, password } => (path, password),
+            HttpsCertificateLocation::New { path, password, .. } => (path, password),
+        };
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        let pkcs12 = cert_common::pkcs12::Pkcs12::load_from_data(&bytes, password.as_bytes(), 0);
+        let x509 = x509_cert::Certificate::from_der(&pkcs12.cert)
+            .map_err(|e| format!("could not parse the certificate: {e}"))?;
+        let not_after = x509.tbs_certificate.validity.not_after.to_system_time();
+        let days = match not_after.duration_since(std::time::SystemTime::now()) {
+            Ok(until) => (until.as_secs() / 86_400) as i64,
+            Err(since) => -((since.duration().as_secs() / 86_400) as i64),
+        };
+        Ok(Some(days))
+    }
+
     /// Construct a temporary file for being able to remove relative file paths
     pub async fn make_dummy(&self) {
         if let HttpsCertificateLocation::New {

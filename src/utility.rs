@@ -637,6 +637,12 @@ pub struct WebPageContext {
     pub get: HashMap<String, String>,
     /// The login cookie
     pub logincookie: Option<String>,
+    /// The address of the peer that made this request, when the transport has one.
+    ///
+    /// Recorded in every audit entry. A delivery mechanism that cannot say (a cgi
+    /// front end that did not pass `REMOTE_ADDR` along) records `None` rather than
+    /// guessing.
+    pub peer: Option<std::net::SocketAddr>,
     /// The optional mysql server connection
     pub pool: Option<MySqlConnection>,
     /// The list of user certificates presented by the user
@@ -732,8 +738,16 @@ mod site_isolation_tests {
     fn a_null_origin_is_refused() {
         // Sandboxed frames and file:// pages, none of which have any business signing a
         // certificate request.
-        assert!(cross_site_state_change(None, Some("null"), Some("ca.example.com")));
-        assert!(cross_site_state_change(None, Some("garbage"), Some("ca.example.com")));
+        assert!(cross_site_state_change(
+            None,
+            Some("null"),
+            Some("ca.example.com")
+        ));
+        assert!(cross_site_state_change(
+            None,
+            Some("garbage"),
+            Some("ca.example.com")
+        ));
     }
 
     #[test]

@@ -902,6 +902,26 @@ async fn ca_main_page2(s: WebPageContext) -> WebResponse {
     }
 }
 
+/// The subject of the client certificate presented for this request. Used as the
+/// actor field of an audit record; authorization has already happened against the
+/// whole certificate, so any presented certificate identifies the caller well
+/// enough to record.
+fn caller_identity(s: &WebPageContext) -> String {
+    match s.user_certs.all_certs().first() {
+        Some(cert) => {
+            let rdn: Vec<String> = cert
+                .tbs_certificate
+                .subject
+                .0
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            rdn.join(",")
+        }
+        None => "no client certificate".to_string(),
+    }
+}
+
 /// Reject a specified request for a certificate authority
 async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
     let pki = ca.config.get_pki_name().to_owned();
@@ -912,6 +932,7 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
             admin = true;
         }
     }
+    let actor = caller_identity(s);
 
     let mut allowed_to_revoke = false;
 
@@ -926,6 +947,20 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
             "Refused a revocation request on {} (caller presented no admin certificate)",
             ca.config.get_pki_name()
         );
+        // The serial the caller was reaching for, if the form carried one; `form`
+        // hands out borrowed text, so it is owned before the audit write.
+        let refused_serial = s
+            .post
+            .form()
+            .and_then(|f| f.get_first("serial").map(|serial| serial.to_string()));
+        ca.audit_record(
+            s,
+            &actor,
+            "revoke",
+            refused_serial.as_deref(),
+            "refused: no admin certificate",
+        )
+        .await;
     }
 
     if allowed_to_revoke {
@@ -939,13 +974,19 @@ async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebRes
                         if let Ok(reason) = reasona.parse::<u8>() {
                             let form_data = ca_common::RevokeFormData { serial, reason };
                             revoked = ca.revoke_certificate(form_data).await.is_ok();
-                            // Audit record for the revoke operation; see the roadmap item on
-                            // structured audit logging for the durable sink.
                             service::log::info!(
                                 "Revoke reason {reason} on serial {serialhex} on {} {}",
                                 ca.config.get_pki_name(),
                                 if revoked { "succeeded" } else { "FAILED" }
                             );
+                            ca.audit_record(
+                                s,
+                                &actor,
+                                "revoke",
+                                Some(serialhex),
+                                if revoked { "ok" } else { "failed" },
+                            )
+                            .await;
                         }
                     }
                 }
@@ -1024,6 +1065,14 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
     }
 
     if !admin {
+        ca.audit_record(
+            s,
+            &caller_identity(s),
+            "reject",
+            s.get.get("serial").map(String::as_str),
+            "refused: no admin certificate",
+        )
+        .await;
         let mut html = html::root::Html::builder();
         html.head(|h| generic_head(h, s, ca).title(|t| t.text(ca.config.common_name.to_owned())))
             .body(|b| {
@@ -1068,6 +1117,14 @@ async fn handle_ca_reject_request(ca: &mut Ca, s: &WebPageContext) -> WebRespons
                     "FAILED"
                 }
             );
+            ca.audit_record(
+                s,
+                &caller_identity(s),
+                "reject",
+                Some(serialhex.as_str()),
+                if csr_check.is_ok() { "ok" } else { "failed" },
+            )
+            .await;
         }
     }
 
@@ -1246,14 +1303,12 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                                                                             .await
                                                                         {
                                                                             if ca
-                                                                                .mark_csr_done(id)
+                                                                                .issue_certificate(
+                                                                                    id, &der,
+                                                                                )
                                                                                 .await
                                                                                 .is_ok()
                                                                             {
-                                                                                ca.save_user_cert(
-                                                                                    id, &der, None,
-                                                                                )
-                                                                                .await;
                                                                                 csr_check = Ok(der);
                                                                             }
                                                                         }
@@ -1318,8 +1373,8 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                                         if let Some(id) =
                                             ca.get_id_from_serial(serial.clone()).await
                                         {
-                                            if ca.mark_ssh_done(id).await.is_ok() {
-                                                ca.save_user_cert(id, &contents, None).await;
+                                            if ca.issue_ssh_certificate(id, &contents).await.is_ok()
+                                            {
                                                 csr_check = Ok(contents);
                                             }
                                         }
@@ -1335,6 +1390,31 @@ async fn handle_ca_sign_request(ca: &mut Ca, s: &WebPageContext) -> WebResponse 
                 }
             }
         }
+    }
+
+    // One audit record for every trip through this endpoint, whether the signing
+    // succeeded, was refused, or failed halfway. `csr_check` is the final word on
+    // the outcome at this point.
+    {
+        let action = match &ca.config.sign_method {
+            CertificateSigningMethod::Https(_) => "issue",
+            CertificateSigningMethod::Ssh(_) => "issue-ssh",
+        };
+        let result = if !admin {
+            "refused: no admin certificate"
+        } else if csr_check.is_ok() {
+            "ok"
+        } else {
+            "failed"
+        };
+        ca.audit_record(
+            s,
+            &caller_identity(s),
+            action,
+            s.get.get("serial").map(String::as_str),
+            result,
+        )
+        .await;
     }
 
     let mut html = html::root::Html::builder();
@@ -2708,6 +2788,26 @@ async fn handle_ca_get_admin(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
                         }
                     }
                 }
+                // This endpoint hands out the admin certificate, which for a soft
+                // authority includes its private key. Both halves of the outcome
+                // belong in the audit trail.
+                ca.audit_record(
+                    s,
+                    "admin access token",
+                    "admin download",
+                    None,
+                    if cert.is_some() { "ok" } else { "failed" },
+                )
+                .await;
+            } else {
+                ca.audit_record(
+                    s,
+                    "admin access token",
+                    "admin download",
+                    None,
+                    "refused: bad token",
+                )
+                .await;
             }
         }
     }

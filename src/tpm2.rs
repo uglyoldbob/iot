@@ -287,7 +287,8 @@ pub fn device_present(node: &tss_esapi::tcti_ldr::TctiNameConf) -> bool {
         // `DeviceConfig` does not expose its path, and the default is the resource manager
         // node, so test the nodes the default configuration can name.
         TctiNameConf::Device(_) => {
-            std::path::Path::new("/dev/tpmrm0").exists() || std::path::Path::new("/dev/tpm0").exists()
+            std::path::Path::new("/dev/tpmrm0").exists()
+                || std::path::Path::new("/dev/tpm0").exists()
         }
         _ => false,
     }
