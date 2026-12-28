@@ -213,15 +213,79 @@ struct LegacyAeadEncryptedData {
     data: Vec<u8>,
 }
 
-/// Test that the version 1 envelope is self identifying
+/// Test that the version 2 envelope is self identifying
 #[tokio::test]
 async fn non_tpm2_format_version() {
     let data = random_data();
     let pw = utility::generate_password(32);
 
     let a = tpm2::encrypt(&data, pw.as_bytes(), "test-config.toml");
-    assert_eq!(tpm2::FORMAT_VERSION, 1);
-    assert!(a.starts_with(b"RTC1"));
+    assert_eq!(tpm2::FORMAT_VERSION, 2);
+    assert!(a.starts_with(b"RTC2"));
+    assert!(tpm2::is_encrypted(&a));
+}
+
+/// Test that files written by version 1 of the format still open.
+///
+/// Version 1 hashed the password 2 048 times over an 8 byte salt and bound the file name
+/// into the AEAD. New writes use a far higher work factor, but an installation that was
+/// built back then must keep working without being rebuilt, so the work factor is read
+/// from the envelope rather than assumed from the build.
+#[tokio::test]
+async fn non_tpm2_version_one_format_still_opens() {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+
+    let data = random_data();
+    let pw = utility::generate_password(32);
+    let file_name = "v1-config.toml";
+
+    let salt: [u8; 8] = rand::random();
+    let nonce: [u8; 12] = rand::random();
+
+    let mut keydata = [0; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(2_048).unwrap(),
+        &salt,
+        pw.as_bytes(),
+        &mut keydata,
+    );
+
+    let key = UnboundKey::new(&CHACHA20_POLY1305, &keydata).expect("Failed to build key");
+    let sealing = LessSafeKey::new(key);
+
+    let mut aad = b"RTC1".to_vec();
+    aad.extend_from_slice(file_name.as_bytes());
+
+    let mut in_out = data.clone();
+    sealing
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&aad),
+            &mut in_out,
+        )
+        .expect("Failed to seal version 1 data");
+
+    let v1 = [
+        b"RTC1".as_slice(),
+        &bincode::serialize(&LegacyAeadEncryptedData {
+            salt,
+            nonce,
+            data: in_out,
+        })
+        .expect("Failed to serialize version 1 data"),
+    ]
+    .concat();
+
+    assert!(tpm2::is_encrypted(&v1));
+    assert_eq!(
+        tpm2::decrypt(v1.clone(), pw.as_bytes(), file_name)
+            .expect("Failed to decrypt version 1 data"),
+        data
+    );
+    // Still bound to its file name.
+    assert!(tpm2::decrypt(v1.clone(), pw.as_bytes(), "other.toml").is_err());
+    assert!(tpm2::decrypt(v1, b"wrong password", file_name).is_err());
 }
 
 /// Test that files written by the previous version of the format (no magic prefix and no

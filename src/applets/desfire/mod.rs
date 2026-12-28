@@ -1,10 +1,15 @@
 //! Code for the desfire applet
 
+mod cards;
+mod keytypes;
 mod templates;
+
+pub use keytypes::{card_key_length, is_legacy_key_type, CardKeyAuth, CardKeyType};
 
 use std::collections::HashMap;
 
 use rand::RngCore;
+use zeroize::Zeroizing;
 
 use crate::ca::{Ca, CertAttribute, DbEntry, DbError, DbValue};
 
@@ -41,8 +46,17 @@ struct CardApplication {
 impl<'a> TryFrom<DbEntry<'a>> for CardApplication {
     type Error = DbError;
     fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
+        // `aid` comes out of a Blob column. Indexing it directly panicked the whole CGI
+        // process on a row shorter than three bytes, which a corrupt or hand-edited
+        // database can easily be, so the length is checked instead.
         let aid: Vec<u8> = val.row_data.get(0)?;
-        let aid = [aid[0], aid[1], aid[2]];
+        let Ok(aid): Result<[u8; 3], _> = aid.as_slice().try_into() else {
+            service::log::error!(
+                "A card_applications row holds a {} byte AID; DESFire AIDs are 3 bytes",
+                aid.len()
+            );
+            return Err(DbError::Failed);
+        };
         let key_ids_o: [Option<i64>; 15] = [
             val.row_data.get(2)?,
             val.row_data.get(3)?,
@@ -200,30 +214,10 @@ impl<'a> TryFrom<DbEntry<'a>> for CardKey {
 
 /// The length in bytes a card key of the given type must have.
 ///
-/// `None` means the type is not one this code is willing to create. The type string arrives
-/// straight from a POST form, so it cannot be taken to name a real key type.
+/// Lives in [`keytypes`], which is the shared statement of what a card key type is.
 ///
 /// Single DES and two-key triple DES are deliberately absent even though DESFire hardware can
-/// speak them. DES has 56 effective bits and two-key triple DES has 112 with a
-/// meet-in-the-middle attack that halves the work, so a card issued under either can be
-/// recovered by someone who can afford the computation, and the whole fleet carrying that
-/// application key falls with it. Rows that predate this restriction still read and list
-/// normally, they just cannot be recreated.
-fn card_key_length(key_type: &str) -> Option<usize> {
-    match key_type {
-        "AES" => Some(16),
-        "TKTDES" => Some(24),
-        _ => None,
-    }
-}
-
-/// Whether a key type that is no longer creatable is still stored.
-///
-/// Used to keep historical rows readable while making it visible that they should be
-/// replaced.
-pub fn is_legacy_key_type(key_type: &str) -> bool {
-    matches!(key_type, "DES" | "TDES" | "TWO_KEY_THREEDES")
-}
+/// speak them.
 
 /// The context the card key envelope is bound to.
 ///
@@ -234,12 +228,89 @@ fn card_key_context(app_table: &str) -> String {
     format!("card-keys:{app_table}")
 }
 
+/// Name of a file holding a secret used only to wrap card keys.
+///
+/// Without it the wrapping key is derived from the admin access password (see
+/// [`card_key_secret`]), which means the value that authenticates an administrator is also
+/// the value that protects every credential in the database. One guess would be both a
+/// login and an unwrap. A dedicated secret separates them, so a leaked database is not also
+/// a candidate admin password to attack offline, and rotating one does not rotate the other.
+///
+/// A file rather than the secret itself, for the reasons given in the readme: an environment
+/// variable is readable through `/proc/<pid>/environ` by everything running as this uid and
+/// gets copied into unit files and support bundles.
+pub const CARD_KEY_SECRET_FILE_ENV: &str = "RUST_IOT_CARD_KEY_SECRET_FILE";
+
+/// Set to a true value to refuse card key rows that were never wrapped.
+///
+/// [`unwrap_card_key`] has to keep accepting plaintext rows or an installation written
+/// before wrapping existed loses its keys, and while it does, replacing a wrapped row with
+/// a known plaintext is an accepted way to substitute a key - stripping the envelope
+/// strips the integrity check. Once [`Ev1::migrate_legacy_card_keys`] has reported nothing
+/// left to convert, this should be turned on and the fallback becomes an error.
+pub const REQUIRE_WRAPPED_KEYS_ENV: &str = "RUST_IOT_DESFIRE_REQUIRE_WRAPPED_KEYS";
+
+/// Whether unwrapping must refuse a row that carries no envelope.
+pub fn require_wrapped_keys() -> bool {
+    std::env::var(REQUIRE_WRAPPED_KEYS_ENV)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// The secret used to wrap and unwrap card key material.
+///
+/// Either the dedicated secret named by [`CARD_KEY_SECRET_FILE_ENV`], or the admin access
+/// password pushed through HKDF with its own domain string. The latter is not a second
+/// secret, but it does mean the bytes that wrap the fleet are not the bytes an operator
+/// types, so a key-checking oracle against stored keys is not directly an oracle against
+/// the login, and the two cannot be confused by copy and paste.
+pub fn card_key_secret(ca: &Ca) -> zeroize::Zeroizing<Vec<u8>> {
+    if let Ok(path) = std::env::var(CARD_KEY_SECRET_FILE_ENV) {
+        match std::fs::read(path.trim()) {
+            Ok(bytes) => {
+                let trimmed: Vec<u8> = bytes
+                    .split(|b| *b == b'\n' || *b == b'\r')
+                    .next()
+                    .unwrap_or(&[])
+                    .to_vec();
+                if !trimmed.is_empty() {
+                    return zeroize::Zeroizing::new(trimmed);
+                }
+                service::log::error!(
+                    "{CARD_KEY_SECRET_FILE_ENV} names an empty file; falling back to the \
+                     derived wrapping secret"
+                );
+            }
+            Err(e) => {
+                service::log::error!(
+                    "{CARD_KEY_SECRET_FILE_ENV} could not be read ({e}); falling back to the \
+                     derived wrapping secret"
+                );
+            }
+        }
+    }
+    let mut out = vec![0u8; 32];
+    cards::hkdf_sha256(
+        ca.admin_access.as_bytes(),
+        b"rust-iot:desfire:card-key-wrapping:v1",
+        &[b"card-keys"],
+        &mut out,
+    )
+    .expect("32 bytes is inside the HKDF limit");
+    zeroize::Zeroizing::new(out)
+}
+
 /// Wrap card key material before it is written to the authority database.
 ///
-/// `secret` is the authority's admin access secret, which lives in the encrypted
-/// configuration and never in the database. Before this, key material was stored as a plain
-/// blob, so anyone able to read the database file or restore a backup held every issuer
-/// master and application key, which is the entire credential set rather than one card.
+/// `secret` comes from [`card_key_secret`], never from the database. Before this, key
+/// material was stored as a plain blob, so anyone able to read the database file or restore
+/// a backup held every issuer master and application key, which is the entire credential
+/// set rather than one card.
 ///
 /// Rows written before this change are plain bytes and stay readable, see
 /// [`unwrap_card_key`].
@@ -249,18 +320,30 @@ fn wrap_card_key(secret: &[u8], app_table: &str, key: &[u8]) -> Vec<u8> {
 
 /// Recover card key material wrapped by [`wrap_card_key`].
 ///
-/// A stored value without the envelope magic is returned unchanged, so an installation keeps
-/// working after this was introduced. Anything that does carry the magic is only handed back
-/// once it authenticates, so a tampered row or a different authority is an error rather than a
-/// plausible looking but wrong key.
+/// A stored value without the envelope magic is returned unchanged while `require_wrapped`
+/// is false, so an installation keeps working after wrapping was introduced. Anything that
+/// does carry the magic is only handed back once it authenticates, so a tampered row or a
+/// different authority is an error rather than a plausible looking but wrong key.
 ///
 /// Nothing calls this yet. The admin pages list key names, types and access conditions and
 /// deliberately never touch the material, and the code that would program a card does not
 /// exist. It lives here so that storage is already wrapped when that path is written, rather
 /// than leaving a plaintext column for it to read.
 #[allow(dead_code)]
-fn unwrap_card_key(secret: &[u8], app_table: &str, stored: &[u8]) -> Result<Vec<u8>, ()> {
+fn unwrap_card_key(
+    secret: &[u8],
+    app_table: &str,
+    stored: &[u8],
+    require_wrapped: bool,
+) -> Result<Vec<u8>, ()> {
     if !crate::tpm2::is_encrypted(stored) {
+        if require_wrapped {
+            service::log::error!(
+                "A stored card key carries no envelope and {REQUIRE_WRAPPED_KEYS_ENV} is set; \
+                 refusing it rather than trusting an unwrapped row"
+            );
+            return Err(());
+        }
         return Ok(stored.to_vec());
     }
     crate::tpm2::decrypt(stored.to_vec(), secret, &card_key_context(app_table)).map_err(|e| {
@@ -273,6 +356,54 @@ fn unwrap_card_key(secret: &[u8], app_table: &str, stored: &[u8]) -> Result<Vec<
 enum FileTemplate {
     Counter(templates::Counter),
     Bitmap(templates::Bitmap),
+}
+
+/// A card key's wrapping policy, read from `card_key_policies`.
+///
+/// Deliberately a separate table rather than new columns on `card_keys`: applet tables are
+/// created with `CREATE TABLE IF NOT EXISTS` on every start, so a new table appears on an
+/// existing installation by itself, while a new column would need a migration and would be
+/// missing from any row written before it was added.
+impl<'a> TryFrom<DbEntry<'a>> for cards::KeyPolicy {
+    type Error = DbError;
+    fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
+        let mode: String = val.row_data.get(1)?;
+        Ok(Self {
+            key_id: val.row_data.get(0)?,
+            derivation: cards::KeyDerivation::from_stored(&mode),
+            version: val.row_data.get(2)?,
+        })
+    }
+}
+
+/// A card this authority has issued.
+///
+/// Without this there is no identity to revoke: `card_applications` says which keys an
+/// application uses, and nothing anywhere recorded which pieces of plastic hold them.
+struct CardRecord {
+    uid: Vec<u8>,
+    name: String,
+    status: cards::CardStatus,
+    created: String,
+    revoked: Option<String>,
+}
+
+impl<'a> TryFrom<DbEntry<'a>> for CardRecord {
+    type Error = DbError;
+    fn try_from(val: DbEntry<'a>) -> Result<Self, Self::Error> {
+        let status: String = val.row_data.get(2)?;
+        let revoked: Option<String> = match val.row_data.get(4) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        };
+        Ok(Self {
+            uid: val.row_data.get(0)?,
+            name: val.row_data.get(1)?,
+            status: cards::CardStatus::from_stored(&status),
+            created: val.row_data.get(3)?,
+            revoked,
+        })
+    }
 }
 
 struct FileTemplateEntry {
@@ -315,6 +446,24 @@ enum FileGenerator {
 }
 
 enum File {}
+
+/// Record a state-changing desfire action in the authority's audit trail.
+///
+/// Every other endpoint that alters an authority writes one of these, and an applet that
+/// hands out credential key material while staying silent about it is the gap in the trail
+/// an investigator finds last. The subject identifies the object acted on - a key name, a
+/// card uid in hex - never the material itself.
+async fn audit(
+    ca: &Ca,
+    s: &crate::utility::WebPageContext,
+    action: &str,
+    subject: Option<String>,
+    result: &str,
+) {
+    let actor = crate::ca::caller_identity(s);
+    ca.audit_record(s, &actor, action, subject.as_deref(), result)
+        .await;
+}
 
 fn backlinks(
     b: &mut html::root::builders::BodyBuilder,
@@ -951,6 +1100,215 @@ impl Ev1 {
         Some(data)
     }
 
+    /// The wrapping policy for one stored key, or the safe default if it has none.
+    ///
+    /// A key created before policies existed has no row here. Defaulting to
+    /// [`cards::KeyDerivation::PerCard`] at generation 1 is what keeps an un-migrated row
+    /// from quietly behaving as a fleet-wide shared secret.
+    async fn key_policy(
+        &self,
+        medium: &crate::ca::CaCertificateStorage,
+        policy_table: &str,
+        key_id: i64,
+    ) -> cards::KeyPolicy {
+        if let Ok(row) = medium
+            .query_one(
+                &format!("SELECT * FROM {policy_table} WHERE id=? LIMIT 1"),
+                &[DbValue::int(key_id)],
+            )
+            .await
+        {
+            if let Ok(mut policy) = cards::KeyPolicy::try_from(DbEntry::new(&row)) {
+                policy.key_id = key_id;
+                return policy;
+            }
+        }
+        cards::KeyPolicy {
+            key_id,
+            ..Default::default()
+        }
+    }
+
+    /// Record or replace the wrapping policy for a stored key.
+    async fn set_key_policy(
+        &self,
+        medium: &crate::ca::CaCertificateStorage,
+        policy_table: &str,
+        policy: &cards::KeyPolicy,
+    ) -> Result<(), ()> {
+        // Replace rather than insert-or-update, so a missing row and a stale row take the
+        // same path on both backends.
+        let _ = medium
+            .execute(
+                &format!("DELETE FROM {policy_table} WHERE id=?"),
+                &[DbValue::int(policy.key_id)],
+            )
+            .await;
+        medium
+            .execute(
+                &format!("INSERT INTO {policy_table} (id, mode, version) VALUES (?, ?, ?)"),
+                &[
+                    DbValue::int(policy.key_id),
+                    DbValue::Text(policy.derivation.as_str().to_string()),
+                    DbValue::int(policy.version),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
+    }
+
+    /// Raise the generation of a key so every card using it derives new material.
+    ///
+    /// This is the re-key half of "a compromised card is re-personalized rather than the
+    /// fleet recalled". It changes what the authority would derive; the new bytes reach the
+    /// card when that card is next programmed, which is the part that still needs a reader
+    /// in front of it.
+    async fn rotate_key(
+        &self,
+        medium: &crate::ca::CaCertificateStorage,
+        policy_table: &str,
+        key_id: i64,
+    ) -> Result<i64, ()> {
+        let mut policy = self.key_policy(medium, policy_table, key_id).await;
+        policy.version += 1;
+        self.set_key_policy(medium, policy_table, &policy).await?;
+        Ok(policy.version)
+    }
+
+    /// Register a card, or refresh its name if it is already known.
+    async fn insert_card(
+        &self,
+        medium: &crate::ca::CaCertificateStorage,
+        card_table: &str,
+        uid: Vec<u8>,
+        name: String,
+    ) -> Result<(), ()> {
+        let existing = medium
+            .query_one(
+                &format!("SELECT * FROM {card_table} WHERE uid=? LIMIT 1"),
+                &[DbValue::Blob(uid.clone())],
+            )
+            .await
+            .ok();
+        if existing.is_some() {
+            medium
+                .execute(
+                    &format!("UPDATE {card_table} SET name=? WHERE uid=?"),
+                    &[DbValue::Text(name), DbValue::Blob(uid)],
+                )
+                .await
+                .map_err(|_| ())?;
+            return Ok(());
+        }
+        medium
+            .execute(
+                &format!(
+                    "INSERT INTO {card_table} (uid, name, status, created) VALUES (?, ?, ?, ?)"
+                ),
+                &[
+                    DbValue::Blob(uid),
+                    DbValue::Text(name),
+                    DbValue::Text(cards::CardStatus::Issued.as_str().to_string()),
+                    DbValue::Text(chrono::Utc::now().to_rfc3339()),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
+    }
+
+    /// Withdraw trust from a card.
+    ///
+    /// Revocation here is a statement by the authority about which card identities it will
+    /// still derive key material for. A reader that checks nothing will still accept the
+    /// card, so this has to be paired with whatever the deployment enforces at the gate;
+    /// what it does guarantee is that the authority stops handing out keys for this uid.
+    async fn revoke_card(
+        &self,
+        medium: &crate::ca::CaCertificateStorage,
+        card_table: &str,
+        uid: &[u8],
+    ) -> Result<(), ()> {
+        medium
+            .execute(
+                &format!("UPDATE {card_table} SET status=?, revoked=? WHERE uid=?"),
+                &[
+                    DbValue::Text(cards::CardStatus::Revoked.as_str().to_string()),
+                    DbValue::Text(chrono::Utc::now().to_rfc3339()),
+                    DbValue::Blob(uid.to_vec()),
+                ],
+            )
+            .await
+            .map_err(|_| ())?;
+        Ok(())
+    }
+
+    /// List every card the authority knows.
+    async fn retrieve_all_cards(
+        &self,
+        medium: &crate::ca::CaCertificateStorage,
+        card_table: &str,
+    ) -> Option<Vec<CardRecord>> {
+        let rows = medium
+            .query(&format!("SELECT * FROM {card_table}"), &[])
+            .await
+            .ok()?;
+        let mut data = Vec::new();
+        for row in rows {
+            if let Ok(t) = CardRecord::try_from(DbEntry::new(&row)) {
+                data.push(t);
+            }
+        }
+        Some(data)
+    }
+
+    /// Re-wrap every card key row that is still stored as plaintext.
+    ///
+    /// [`unwrap_card_key`] has to keep reading those rows, but while any exist the
+    /// envelope can be stripped off one and the substitution would not be noticed. Running
+    /// this leaves nothing in that state, after which
+    /// [`REQUIRE_WRAPPED_KEYS_ENV`] can be turned on.
+    async fn migrate_legacy_card_keys(&self, ca: &mut Ca, appletid: i64) -> Result<usize, ()> {
+        let key_table = ca.get_applet_specific_table_name(appletid, "card_keys");
+        let secret = card_key_secret(ca);
+        let rows = ca
+            .medium
+            .query(&format!("SELECT id, `key` FROM {key_table}"), &[])
+            .await
+            .map_err(|_| ())?;
+        let mut migrated = 0usize;
+        for row in rows {
+            let entry = DbEntry::new(&row);
+            let id: i64 = match entry.row_data.get(0) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let stored: Vec<u8> = match entry.row_data.get(1) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if crate::tpm2::is_encrypted(&stored) {
+                continue;
+            }
+            let wrapped = wrap_card_key(&secret, &key_table, &stored);
+            ca.medium
+                .execute(
+                    &format!("UPDATE {key_table} SET `key` = ? WHERE id = ?"),
+                    &[DbValue::Blob(wrapped), DbValue::int(id)],
+                )
+                .await
+                .map_err(|_| ())?;
+            migrated += 1;
+        }
+        if migrated > 0 {
+            service::log::info!(
+                "Re-wrapped {migrated} card key row(s) that were stored in the clear"
+            );
+        }
+        Ok(migrated)
+    }
+
     async fn create_application_form<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
         &self,
         admin: bool,
@@ -1415,13 +1773,16 @@ impl Ev1 {
                     fb.line_break(|a| a);
                     fb.select(|sb| {
                         sb.name("key_type");
-                        // Single DES and two-key triple DES are no longer offered. They remain
-                        // readable in rows that predate the restriction, but issuing new
-                        // credentials under a 56 bit or meet-in-the-middle weakened key puts
-                        // every card carrying the application key within reach of an attacker
-                        // who can afford the computation.
-                        sb.option(|ob| ob.value("TKTDES").text("Three-key triple DES"));
-                        sb.option(|ob| ob.value("AES").text("AES-128"));
+                        // Offered from [`CardKeyType::ALL`] rather than listed here, so the
+                        // set the form can post is the set the server will accept. Single
+                        // DES and two-key triple DES are not offered; they remain readable
+                        // in rows that predate the restriction, but issuing new credentials
+                        // under a 56 bit or meet-in-the-middle weakened key puts every card
+                        // carrying the application key within reach of an attacker who can
+                        // afford the computation.
+                        for k in CardKeyType::ALL {
+                            sb.option(|ob| ob.value(k.as_str()).text(k.display()));
+                        }
                         sb
                     });
                     fb.line_break(|a| a);
@@ -1440,7 +1801,8 @@ impl Ev1 {
     async fn insert_new_key(&self, ca: &mut Ca, appletid: i64, mut app: CardKey) -> Result<(), ()> {
         let app_table = ca.get_applet_specific_table_name(appletid, "card_keys");
         // Never put usable key material in the database in the clear.
-        app.key = wrap_card_key(ca.admin_access.as_bytes(), &app_table, &app.key);
+        let secret = card_key_secret(ca);
+        app.key = wrap_card_key(&secret, &app_table, &app.key);
         ca.medium
             .execute(
                 // `key` is a word mysql reserves, so it has to be quoted to be a column name
@@ -1476,12 +1838,22 @@ impl Ev1 {
                 if let Some(app_name) = form.get_first("key_name") {
                     if let Some(key_auth) = form.get_first("key_auth") {
                         if let Some(key_type) = form.get_first("key_type") {
-                            // A `key_type` the generator does not handle used to fall
-                            // through to a zero length key that was still stored with a
-                            // plausible looking `keytype`. Zero padding then turns that
-                            // into an all zero (publicly known) application or master key
-                            // on every card issued against the row, so refuse it here.
-                            let Some(key_len) = card_key_length(key_type) else {
+                            // Both of these arrive from the form and end up naming a Java
+                            // enum constant on the card. A value that is not one of the
+                            // known ones used to fall through to a zero length key that was
+                            // still stored with a plausible looking `keytype`; zero padding
+                            // then turns that into an all zero (publicly known) application
+                            // or master key on every card issued against the row.
+                            let Some(auth) = CardKeyAuth::from_stored(key_auth) else {
+                                html.body(|b| {
+                                    b.text("Unsupported key authentication method");
+                                    b.line_break(|a| a);
+                                    backlinks(b, appletid, sget, s);
+                                    b
+                                });
+                                return;
+                            };
+                            let Some(kind) = CardKeyType::from_stored(key_type) else {
                                 html.body(|b| {
                                     b.text("Unsupported key type");
                                     b.line_break(|a| a);
@@ -1491,26 +1863,17 @@ impl Ev1 {
                                 return;
                             };
                             let mut app = CardKey::default();
-                            let mut rng = rand::thread_rng();
-                            // Only the types `card_key_length` admits are generated. The
-                            // fallback arm cannot be stored because the length check below
-                            // rejects it, so the two lists cannot drift apart silently.
-                            app.key = match key_type {
-                                "AES" => {
-                                    let mut key: [u8; 16] = [0; 16];
-                                    rng.fill_bytes(&mut key);
-                                    key.to_vec()
-                                }
-                                "TKTDES" => {
-                                    let mut key: [u8; 24] = [0; 24];
-                                    rng.fill_bytes(&mut key);
-                                    key.to_vec()
-                                }
-                                _ => Vec::new(),
-                            };
+                            // `OsRng` rather than the thread rng: this is issuer key
+                            // material, and going straight to the operating system keeps
+                            // the answer independent of whether anything else in this
+                            // process has drawn from the shared generator.
+                            use rand::rngs::OsRng;
+                            let mut key = Zeroizing::new(vec![0u8; kind.length()]);
+                            OsRng.fill_bytes(&mut key);
+                            app.key = key.to_vec();
                             // Never insert a key whose length disagrees with the type it is
                             // recorded as; it is unusable at best and silently weak at worst.
-                            if app.key.len() != key_len {
+                            if app.key.len() != kind.length() {
                                 html.body(|b| {
                                     b.text("Failed to create key");
                                     b.line_break(|a| a);
@@ -1520,10 +1883,19 @@ impl Ev1 {
                                 return;
                             }
                             app.name = app_name.to_string();
-                            app.keytype = key_type.to_string();
-                            app.auth = key_auth.to_string();
+                            app.keytype = kind.as_str().to_string();
+                            app.auth = auth.as_str().to_string();
 
-                            if self.insert_new_key(ca, appletid, app).await.is_ok() {
+                            let created = self.insert_new_key(ca, appletid, app).await.is_ok();
+                            audit(
+                                ca,
+                                s,
+                                "desfire_key_create",
+                                Some(app_name.to_string()),
+                                if created { "created" } else { "failed" },
+                            )
+                            .await;
+                            if created {
                                 html.body(|b| {
                                     b.text("Key created");
                                     b.line_break(|a| a);
@@ -1545,7 +1917,7 @@ impl Ev1 {
         }
     }
 
-    async fn view_specific_key(
+    async fn view_specific_key<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
         &self,
         admin: bool,
         mut sget: HashMap<String, String>,
@@ -1555,6 +1927,7 @@ impl Ev1 {
         ca: &mut Ca,
         s: &crate::utility::WebPageContext,
         key_table: &str,
+        fbm: F,
     ) {
         if admin {
             if let Some(appname) = s.get.get("applet_data") {
@@ -1562,31 +1935,68 @@ impl Ev1 {
                     .retrieve_single_key(&ca.medium, key_table, appname.to_owned())
                     .await
                 {
-                    let key_table = ca.get_applet_specific_table_name(appletid, "card_keys");
-                    let keys = self.retrieve_all_keys(&ca.medium, &key_table).await;
+                    let policy_table =
+                        ca.get_applet_specific_table_name(appletid, "card_key_policies");
+                    let policy = self.key_policy(&ca.medium, &policy_table, app.id).await;
+                    let name = app.name.clone();
+                    let keytype = app.keytype.clone();
+                    let auth = app.auth.clone();
                     html.body(|b| {
-                        b.text(format!("NAME: {}", app.name));
+                        b.text(format!("NAME: {name}"));
                         b.line_break(|a| a);
-                        b.text(format!("AUTH: {}", app.auth));
+                        b.text(format!("AUTH: {auth}"));
                         b.line_break(|a| a);
-                        b.text(format!("KEYTYPE: {}", app.keytype));
+                        b.text(format!("KEYTYPE: {keytype}"));
                         b.line_break(|a| a);
-                        if is_legacy_key_type(&app.keytype) {
+                        // How this key becomes the bytes on a card, and which generation of
+                        // it. An operator deciding whether a compromised card can be re-keyed
+                        // needs both, and neither was visible anywhere.
+                        b.text(format!("DERIVATION: {}", policy.derivation.as_str()));
+                        b.line_break(|a| a);
+                        b.text(format!("GENERATION: {}", policy.version));
+                        b.line_break(|a| a);
+                        if policy.derivation == cards::KeyDerivation::Shared {
+                            b.text(
+                "This key is shared: every card using it holds the same secret, so one \
+                 extracted key clones the fleet. Intended only for reader infrastructure \
+                 that must all agree.",
+                            )
+                            .line_break(|a| a);
+                        }
+                        if is_legacy_key_type(&keytype) {
                             b.text(
                                 "This key type is broken and can no longer be issued. \
                                     Replace it and re-key any card that uses it.",
                             )
                             .line_break(|a| a);
                         }
+                        b.text(
+                            "The key material itself is never shown. Rotating raises the \
+                             generation, so cards derived against this row get new bytes the \
+                             next time they are programmed.",
+                        )
+                        .line_break(|a| a);
+                        b.form(|fb| {
+                            fb.input(|i| i.type_("hidden").name("key_name").value(name.clone()));
+                            fb.input(|i| {
+                                i.type_("hidden").name("applet_action").value("manage_keys")
+                            });
+                            fb.input(|i| i.type_("hidden").name("step").value("4"));
+                            fb.button(|bt| bt.text("Rotate to the next generation"));
+                            fbm(fb);
+                            fb
+                        });
+                        b.line_break(|a| a);
                         backlinks(b, appletid, sget, s);
                         b
                     });
+                    let _ = userid;
                 }
             }
         }
     }
 
-    async fn show_keys_list(
+    async fn show_keys_list<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
         &self,
         admin: bool,
         mut sget: HashMap<String, String>,
@@ -1596,6 +2006,7 @@ impl Ev1 {
         ca: &mut Ca,
         s: &crate::utility::WebPageContext,
         key_table: &str,
+        fbm: F,
     ) {
         if admin {
             let list = self.retrieve_all_keys(&ca.medium, key_table).await;
@@ -1618,7 +2029,7 @@ impl Ev1 {
                                 }
                                 crate::main_config::PageDelivery::DedicatedServer => {
                                     ab.href(format!(
-                                        "applet.rs?id={}&action=manage_keys&step=3&applet_data={}",
+                                        "applet.rs?id={}&action=manage_keys&step=1&applet_data={}",
                                         appletid, app.name
                                     ));
                                 }
@@ -1651,9 +2062,27 @@ impl Ev1 {
                     });
                     b.line_break(|a| a);
                 }
+                // Re-wrapping plaintext rows has to be an operator action, and it has to be
+                // reachable, or requiring the envelope is only theoretically available.
+                b.thematic_break(|a| a);
+                b.text(
+                    "Keys are stored wrapped. Rows written before that was true hold the \
+                     material directly, and while any exist the envelope can be stripped off \
+                     one without that being noticed.",
+                )
+                .line_break(|a| a);
+                b.form(|fb| {
+                    fb.input(|i| i.type_("hidden").name("applet_action").value("manage_keys"));
+                    fb.input(|i| i.type_("hidden").name("step").value("5"));
+                    fb.button(|bt| bt.text("Re-wrap any keys still stored in the clear"));
+                    fbm(fb);
+                    fb
+                });
+                b.line_break(|a| a);
                 backlinks(b, appletid, sget, s);
                 b
             });
+            let _ = userid;
         }
     }
 
@@ -1680,7 +2109,7 @@ impl Ev1 {
         let key_table = ca.get_applet_specific_table_name(appletid, "card_keys");
         match step {
             1 => {
-                self.view_specific_key(admin, sget, html, appletid, userid, ca, s, &key_table)
+                self.view_specific_key(admin, sget, html, appletid, userid, ca, s, &key_table, fbm)
                     .await;
             }
             2 => {
@@ -1691,8 +2120,395 @@ impl Ev1 {
                 self.submit_new_key_form(admin, sget, html, appletid, userid, ca, s, &key_table)
                     .await;
             }
+            4 => {
+                self.rotate_key_action(admin, sget, html, appletid, userid, ca, s, &key_table)
+                    .await;
+            }
+            5 => {
+                self.migrate_keys_action(admin, sget, html, appletid, userid, ca, s)
+                    .await;
+            }
             _ => {
-                self.show_keys_list(admin, sget, html, appletid, userid, ca, s, &key_table)
+                self.show_keys_list(admin, sget, html, appletid, userid, ca, s, &key_table, fbm)
+                    .await;
+            }
+        }
+    }
+
+    /// Raise a key's generation, so cards derived against it get new material.
+    ///
+    /// Reachable only by POST. A link that changed key generations would be a state change
+    /// on a page load, and the cross-site protections cover forms rather than navigation.
+    async fn rotate_key_action(
+        &self,
+        admin: bool,
+        mut sget: HashMap<String, String>,
+        html: &mut html::root::builders::HtmlBuilder,
+        appletid: i64,
+        _userid: i64,
+        ca: &mut Ca,
+        s: &crate::utility::WebPageContext,
+        key_table: &str,
+    ) {
+        if !admin {
+            return;
+        }
+        let name = s
+            .post
+            .form()
+            .and_then(|f| f.get_first("key_name").map(|a| a.to_string()));
+        let Some(name) = name else {
+            html.body(|b| {
+                b.text("No key named in the request");
+                b.line_break(|a| a);
+                backlinks(b, appletid, sget, s);
+                b
+            });
+            return;
+        };
+        let policy_table = ca.get_applet_specific_table_name(appletid, "card_key_policies");
+        let mut message = "Failed to rotate key".to_string();
+        let mut ok = false;
+        if let Some(key) = self
+            .retrieve_single_key(&ca.medium, key_table, name.clone())
+            .await
+        {
+            match self.rotate_key(&ca.medium, &policy_table, key.id).await {
+                Ok(version) => {
+                    message = format!("Key {name} moved to generation {version}");
+                    ok = true;
+                }
+                Err(_) => {
+                    message = format!("Failed to rotate {name}");
+                }
+            }
+        }
+        audit(
+            ca,
+            s,
+            "desfire_key_rotate",
+            Some(name),
+            if ok { "ok" } else { "failed" },
+        )
+        .await;
+        html.body(|b| {
+            b.text(message);
+            b.line_break(|a| a);
+            backlinks(b, appletid, sget, s);
+            b
+        });
+    }
+
+    /// Re-wrap every card key still stored as plaintext.
+    ///
+    /// An explicit operator action rather than something done on a page read: it writes to
+    /// the key column of every row, and an administrator should decide when that happens and
+    /// see how many rows it touched.
+    async fn migrate_keys_action(
+        &self,
+        admin: bool,
+        mut sget: HashMap<String, String>,
+        html: &mut html::root::builders::HtmlBuilder,
+        appletid: i64,
+        _userid: i64,
+        ca: &mut Ca,
+        s: &crate::utility::WebPageContext,
+    ) {
+        if !admin {
+            return;
+        }
+        let (message, ok) = match self.migrate_legacy_card_keys(ca, appletid).await {
+            Ok(n) => (format!("Re-wrapped {n} card key row(s)"), true),
+            Err(_) => ("Failed to re-wrap card keys".to_string(), false),
+        };
+        audit(
+            ca,
+            s,
+            "desfire_key_migrate",
+            None,
+            if ok { "ok" } else { "failed" },
+        )
+        .await;
+        html.body(|b| {
+            b.text(message);
+            b.line_break(|a| a);
+            if require_wrapped_keys() {
+                b.text(format!(
+                    "{REQUIRE_WRAPPED_KEYS_ENV} is set, so unwrapped rows are refused."
+                ));
+            } else {
+                b.text(format!(
+                    "Unwrapped rows are still accepted. Once this reports zero, set \
+                     {REQUIRE_WRAPPED_KEYS_ENV} to require the envelope."
+                ));
+            }
+            b.line_break(|a| a);
+            backlinks(b, appletid, sget, s);
+            b
+        });
+    }
+
+    /// List the cards this authority has issued.
+    async fn show_cards_list<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
+        &self,
+        admin: bool,
+        mut sget: HashMap<String, String>,
+        html: &mut html::root::builders::HtmlBuilder,
+        appletid: i64,
+        _userid: i64,
+        ca: &mut Ca,
+        s: &crate::utility::WebPageContext,
+        card_table: &str,
+        fbm: F,
+    ) {
+        if !admin {
+            return;
+        }
+        let list = self.retrieve_all_cards(&ca.medium, card_table).await;
+        html.body(|b| {
+            if let Some(list) = list {
+                if list.is_empty() {
+                    b.text("No cards recorded yet.");
+                    b.line_break(|a| a);
+                }
+                for card in list.iter() {
+                    b.thematic_break(|a| a);
+                    b.text(format!("CARD {}", crate::utility::encode_hex(&card.uid)));
+                    b.line_break(|a| a);
+                    b.text(format!("NAME: {}", card.name));
+                    b.line_break(|a| a);
+                    b.text(format!("STATUS: {}", card.status.as_str()));
+                    b.line_break(|a| a);
+                    b.text(format!("ENROLLED: {}", card.created));
+                    b.line_break(|a| a);
+                    if let Some(revoked) = &card.revoked {
+                        b.text(format!("REVOKED: {revoked}"));
+                        b.line_break(|a| a);
+                    }
+                }
+                // One revoke form for the whole page rather than one per card. The
+                // anti-forgery field is appended by `fbm`, which the caller hands over as a
+                // `FnOnce` and can therefore only be spent once; a form per row would also
+                // invite double submission of whichever button was last rendered.
+                let issued: Vec<&CardRecord> = list
+                    .iter()
+                    .filter(|c| c.status == cards::CardStatus::Issued)
+                    .collect();
+                if !issued.is_empty() {
+                    b.thematic_break(|a| a);
+                    b.text(
+                        "Revoke a card. The authority stops deriving key material for it; \
+                         readers that check nothing will still accept the plastic, so pair \
+                         this with whatever the gates enforce.",
+                    )
+                    .line_break(|a| a);
+                    b.form(|fb| {
+                        fb.select(|sb| {
+                            sb.name("card_uid");
+                            for c in issued.iter() {
+                                sb.option(|ob| {
+                                    ob.value(crate::utility::encode_hex(&c.uid)).text(format!(
+                                        "{} - {}",
+                                        crate::utility::encode_hex(&c.uid),
+                                        c.name
+                                    ))
+                                });
+                            }
+                            sb
+                        });
+                        fb.input(|i| {
+                            i.type_("hidden")
+                                .name("applet_action")
+                                .value("manage_cards")
+                        });
+                        fb.input(|i| i.type_("hidden").name("step").value("4"));
+                        fb.button(|bt| bt.text("Revoke selected card"));
+                        fbm(fb);
+                        fb
+                    });
+                    b.line_break(|a| a);
+                }
+            }
+            b.thematic_break(|a| a);
+            b.anchor(|ab| {
+                ab.text("Record a new card");
+                match s.delivery {
+                    crate::main_config::PageDelivery::Cgi => {
+                        sget.insert("step".to_string(), 2.to_string());
+                        let a = sget
+                            .iter()
+                            .map(|a| format!("{}={}", a.0, a.1))
+                            .collect::<Vec<String>>()
+                            .join("&");
+                        ab.href(format!("?{a}"));
+                    }
+                    crate::main_config::PageDelivery::DedicatedServer => {
+                        ab.href(format!(
+                            "applet.rs?id={}&action=manage_cards&step=2",
+                            appletid
+                        ));
+                    }
+                };
+                ab
+            });
+            b.line_break(|a| a);
+            backlinks(b, appletid, sget, s);
+            b
+        });
+    }
+
+    /// The form that records a card.
+    async fn create_card_form<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
+        &self,
+        admin: bool,
+        html: &mut html::root::builders::HtmlBuilder,
+        fbm: F,
+    ) {
+        if !admin {
+            return;
+        }
+        html.body(|b| {
+            b.form(|fb| {
+                fb.text("Card uid in hex");
+                fb.line_break(|a| a);
+                fb.input(|i| i.name("card_uid"));
+                fb.line_break(|a| a);
+                fb.text("Name or holder");
+                fb.line_break(|a| a);
+                fb.input(|i| i.name("card_name"));
+                fb.line_break(|a| a);
+                fb.input(|i| {
+                    i.type_("hidden")
+                        .name("applet_action")
+                        .value("manage_cards")
+                });
+                fb.line_break(|a| a);
+                fb.input(|i| i.type_("hidden").name("step").value("3"));
+                fb.line_break(|a| a);
+                fb.button(|bt| bt.text("Record card"));
+                fbm(fb);
+                fb
+            });
+            b
+        });
+    }
+
+    /// Handle the card form: record a card, or revoke one.
+    ///
+    /// The uid is checked rather than trusted: it arrives as text, and an empty or odd one
+    /// would otherwise create an identity that no card can ever match, or panic the decoder.
+    async fn submit_card_form(
+        &self,
+        admin: bool,
+        mut sget: HashMap<String, String>,
+        html: &mut html::root::builders::HtmlBuilder,
+        appletid: i64,
+        _userid: i64,
+        ca: &mut Ca,
+        s: &crate::utility::WebPageContext,
+        card_table: &str,
+    ) {
+        if !admin {
+            return;
+        }
+        let step = s
+            .post
+            .form()
+            .and_then(|f| f.get_first("step").map(|a| a.to_string()))
+            .unwrap_or_default();
+        let uid_hex = s
+            .post
+            .form()
+            .and_then(|f| f.get_first("card_uid").map(|a| a.to_string()));
+        let mut message = "Nothing submitted".to_string();
+        let mut action = "desfire_card_enroll";
+        let mut ok = false;
+        if let Some(uid_hex) = uid_hex.clone() {
+            match crate::utility::decode_hex(&uid_hex) {
+                Ok(uid) if !uid.is_empty() && uid.len() <= 10 => {
+                    // 10 bytes is the longest uid DESFire can present; accepting anything
+                    // longer would let a typo create a card no reader can ever name.
+                    // Rendered once here, because `insert_card` takes the uid by value and
+                    // the confirmation below is built after that move.
+                    let shown = crate::utility::encode_hex(&uid);
+                    let subject = Some(shown.clone());
+                    if step == "4" {
+                        action = "desfire_card_revoke";
+                        if self.revoke_card(&ca.medium, card_table, &uid).await.is_ok() {
+                            message = format!("Card {shown} revoked");
+                            ok = true;
+                        } else {
+                            message = "Failed to revoke card".to_string();
+                        }
+                    } else {
+                        let name = s
+                            .post
+                            .form()
+                            .and_then(|f| f.get_first("card_name").map(|a| a.to_string()))
+                            .unwrap_or_default();
+                        if self
+                            .insert_card(&ca.medium, card_table, uid, name)
+                            .await
+                            .is_ok()
+                        {
+                            message = format!("Card {shown} recorded");
+                            ok = true;
+                        } else {
+                            message = "Failed to record card".to_string();
+                        }
+                    }
+                    audit(ca, s, action, subject, if ok { "ok" } else { "failed" }).await;
+                }
+                Ok(_) => {
+                    message = "A card uid must be between 1 and 10 bytes of hex".to_string();
+                    audit(ca, s, action, Some(uid_hex), "refused: bad uid").await;
+                }
+                Err(e) => {
+                    message = format!("Card uid is not valid hex: {e}");
+                    audit(ca, s, action, Some(uid_hex), "refused: unparseable uid").await;
+                }
+            }
+        }
+        html.body(|b| {
+            b.text(message);
+            b.line_break(|a| a);
+            backlinks(b, appletid, sget, s);
+            b
+        });
+    }
+
+    /// The cards page: who holds a credential, and taking one away.
+    async fn manage_cards<F: FnOnce(&mut html::forms::builders::FormBuilder)>(
+        &self,
+        admin: bool,
+        mut sget: HashMap<String, String>,
+        html: &mut html::root::builders::HtmlBuilder,
+        appletid: i64,
+        userid: i64,
+        ca: &mut Ca,
+        s: &crate::utility::WebPageContext,
+        fbm: F,
+    ) {
+        let steps = s
+            .post
+            .form()
+            .and_then(|f| f.get_first("step").map(|a| a.to_string()))
+            .or(s.get.get("step").map(|a| a.clone()));
+        let step = steps
+            .map(|a| a.parse::<usize>().ok())
+            .flatten()
+            .unwrap_or(0);
+        let card_table = ca.get_applet_specific_table_name(appletid, "cards");
+        match step {
+            2 => {
+                self.create_card_form(admin, html, fbm).await;
+            }
+            3 | 4 => {
+                self.submit_card_form(admin, sget, html, appletid, userid, ca, s, &card_table)
+                    .await;
+            }
+            _ => {
+                self.show_cards_list(admin, sget, html, appletid, userid, ca, s, &card_table, fbm)
                     .await;
             }
         }
@@ -2796,6 +3612,80 @@ impl super::AppletTrait for Ev1 {
                 ],
             },
             AppletTable {
+                name: "card_key_policies".to_string(),
+                fields: vec![
+                    (
+                        "id".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Integer,
+                            primary_key: true,
+                            default: None,
+                        },
+                    ),
+                    (
+                        "mode".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Text,
+                            primary_key: false,
+                            default: None,
+                        },
+                    ),
+                    (
+                        "version".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Integer,
+                            primary_key: false,
+                            default: None,
+                        },
+                    ),
+                ],
+            },
+            AppletTable {
+                name: "cards".to_string(),
+                fields: vec![
+                    (
+                        "uid".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Blob,
+                            primary_key: true,
+                            default: None,
+                        },
+                    ),
+                    (
+                        "name".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Text,
+                            primary_key: false,
+                            default: None,
+                        },
+                    ),
+                    (
+                        "status".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Text,
+                            primary_key: false,
+                            default: None,
+                        },
+                    ),
+                    (
+                        "created".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Text,
+                            primary_key: false,
+                            default: None,
+                        },
+                    ),
+                    (
+                        "revoked".to_string(),
+                        AppletTableField {
+                            ty: FieldType::Text,
+                            primary_key: false,
+                            default: None,
+                        },
+                    ),
+                ],
+            },
+            AppletTable {
                 name: "card_applications".to_string(),
                 fields: vec![
                     (
@@ -2998,6 +3888,10 @@ impl super::AppletTrait for Ev1 {
                 self.manage_file_templates(admin, sget, html, appletid, userid, ca, s, fbm)
                     .await;
             }
+            Some("manage_cards") => {
+                self.manage_cards(admin, sget, html, appletid, userid, ca, s, fbm)
+                    .await;
+            }
             Some("manage_application_instances") => {
                 self.manage_application_instances(admin, sget, html, appletid, userid, ca, s, fbm)
                     .await;
@@ -3086,6 +3980,31 @@ impl super::AppletTrait for Ev1 {
                         });
                         b.line_break(|a| a);
                         b.anchor(|ab| {
+                            ab.text("Modify cards");
+                            match s.delivery {
+                                crate::main_config::PageDelivery::Cgi => {
+                                    sget.insert(
+                                        "applet_action".to_string(),
+                                        "manage_cards".to_string(),
+                                    );
+                                    let a = sget
+                                        .iter()
+                                        .map(|a| format!("{}={}", a.0, a.1))
+                                        .collect::<Vec<String>>()
+                                        .join("&");
+                                    ab.href(format!("?{a}"));
+                                }
+                                crate::main_config::PageDelivery::DedicatedServer => {
+                                    ab.href(format!(
+                                        "applet.rs?id={}&applet_action=manage_cards",
+                                        appletid
+                                    ));
+                                }
+                            };
+                            ab
+                        });
+                        b.line_break(|a| a);
+                        b.anchor(|ab| {
                             ab.text("Modify file templates");
                             match s.delivery {
                                 crate::main_config::PageDelivery::Cgi => {
@@ -3164,7 +4083,7 @@ mod card_key_storage_tests {
     fn a_wrapped_key_round_trips() {
         let key: Vec<u8> = (0..16u8).collect();
         let stored = wrap_card_key(SECRET, TABLE, &key);
-        assert_eq!(unwrap_card_key(SECRET, TABLE, &stored).unwrap(), key);
+        assert_eq!(unwrap_card_key(SECRET, TABLE, &stored, false).unwrap(), key);
     }
 
     #[test]
@@ -3193,7 +4112,7 @@ mod card_key_storage_tests {
         let key: Vec<u8> = (0..16u8).collect();
         let stored = wrap_card_key(SECRET, "applet_3_card_keys", &key);
         assert!(
-            unwrap_card_key(SECRET, "applet_9_card_keys", &stored).is_err(),
+            unwrap_card_key(SECRET, "applet_9_card_keys", &stored, false).is_err(),
             "a wrapped key was accepted under a different applet's table"
         );
     }
@@ -3202,7 +4121,7 @@ mod card_key_storage_tests {
     fn a_key_cannot_be_read_without_the_authority_secret() {
         let key: Vec<u8> = (0..16u8).collect();
         let stored = wrap_card_key(SECRET, TABLE, &key);
-        assert!(unwrap_card_key(b"some-other-secret", TABLE, &stored).is_err());
+        assert!(unwrap_card_key(b"some-other-secret", TABLE, &stored, false).is_err());
     }
 
     #[test]
@@ -3212,7 +4131,7 @@ mod card_key_storage_tests {
         let last = stored.len() - 1;
         stored[last] ^= 0xff;
         assert!(
-            unwrap_card_key(SECRET, TABLE, &stored).is_err(),
+            unwrap_card_key(SECRET, TABLE, &stored, false).is_err(),
             "a modified envelope must not decrypt"
         );
     }
@@ -3222,7 +4141,23 @@ mod card_key_storage_tests {
         // Rows written by an earlier version hold the raw bytes, and an upgraded
         // installation must not lose them.
         let legacy: Vec<u8> = (0..16u8).collect();
-        assert_eq!(unwrap_card_key(SECRET, TABLE, &legacy).unwrap(), legacy);
+        assert_eq!(
+            unwrap_card_key(SECRET, TABLE, &legacy, false).unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn stripping_the_envelope_is_refused_once_wrapping_is_mandatory() {
+        // The lenient path above is also the way an attacker with database write access
+        // swaps a real key for one they know: delete the envelope and no integrity check
+        // is left. Turning the flag closes that, and a genuine wrapped row still opens.
+        let attacker_known: Vec<u8> = vec![0u8; 16];
+        assert!(unwrap_card_key(SECRET, TABLE, &attacker_known, true).is_err());
+
+        let key: Vec<u8> = (0..16u8).collect();
+        let stored = wrap_card_key(SECRET, TABLE, &key);
+        assert_eq!(unwrap_card_key(SECRET, TABLE, &stored, true).unwrap(), key);
     }
 
     #[test]

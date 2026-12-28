@@ -499,3 +499,122 @@ Items marked done were fixed in the audit pass itself; the rest are the punch li
       fed from CI secrets; raise `targetSdk`. None of these can be verified without an
       Android build, and the keystore change interacts with the secret-rotation item under
       *Secrets and history* - do them together on a machine with the sdk.
+
+**NFC DESFire credential work (2026-12-28)**
+
+Findings from reviewing the two DESFire halves - the authority applet in
+`src/applets/desfire/` and the Android tag client in `nfc-desfire/` - against the
+requirement that this issue credentials a corporate fleet. The applet side is sound
+in design and already refuses weak key types, wraps key material before it reaches the
+database, never renders a key, and tests those properties. The Android side is a
+prototype: it reads one thing from one card family, and the way it reaches the
+authority is unsafe. Ordered by risk, P0 first.
+
+Nothing here writes a card yet. `FileGenerator::generate()` is `todo!()` in
+`src/applets/desfire/templates.rs`, `enum File {}` has no variants, and
+`unwrap_card_key` is dead code, so no key stored by the authority has ever been
+committed to a tag. That is the reason the P0 items are cheap to fix now and very
+expensive after cards are in wallets.
+
+*P0 - before any card is issued*
+
+- [ ] Remove `danger_accept_invalid_hostnames(true)` from the three clients built in
+      `nfc-desfire/src/android_nfc/mod.rs` (120, 208, 261). It disables the one check
+      that proves the phone is talking to its own authority, and the endpoint it
+      disables it against signs client certificates.
+- [ ] Trust the issuer explicitly instead of trusting the hostname check away: bundle
+      the issuing CA into the app at build time (`provisioning/issuer-ca.pem`, pulled in
+      with `include_str!`) and pin it. A private CA is invisible to the system trust
+      store, which is presumably why the flag was set in the first place.
+- [ ] Allow-list issuer hosts. `RegisterActivity` is `exported` on the custom scheme
+      `registerscheme` (`nfc-desfire/manifest.yaml:46`), so any page, QR code or app can
+      hand the phone an arbitrary URL, which is currently stored verbatim as
+      `settings.server_url`. Reject a host that is not provisioned.
+- [ ] Validate the certificate the authority sends back before storing it. Today the
+      response body of the status poll becomes `settings.certificate` with no parsing,
+      no serial check against the serial issued at submission, and no confirmation
+      screen. Render the fingerprint and require an explicit yes.
+- [ ] Stop writing the device private key to `config.toml` in the clear
+      (`AppConfig::cert_keypair`, `nfc-desfire/src/lib.rs:145`). Wrap it with a
+      non-exportable Android Keystore key, migrate the existing plaintext key on load,
+      and zeroize after use.
+- [ ] `android:allowBackup="false"` plus data-extraction rules, and drop
+      `WRITE_EXTERNAL_STORAGE` (`nfc-desfire/manifest.yaml:13`), which nothing uses and
+      which widens the reach of the file above.
+- [ ] Stop authenticating with the all-zero factory key. `DEFAULT_PICC_KEY`
+      (`desfire.rs:11`) is applied whenever the caller passes `None`, and `lib.rs:69`
+      does exactly that with `TWO_KEY_THREEDES` - the cipher suite the authority refuses
+      to issue. Make a missing key an error, and make a failed authentication terminal
+      instead of logging it and listing applications anyway.
+- [ ] Fix `make_keydata` (`desfire.rs:18`), which takes a `keytype` argument and never
+      reads it, always building `SecretKeySpec(_, "AES")`. A triple-DES key is therefore
+      labelled AES, and the type the tag is told to use disagrees with the key object it
+      is handed. Derive the JCE algorithm from the key type and check the length.
+- [ ] Authenticate to a key slot. The slot number is hardcoded `JValue::Int(0)`
+      (`desfire.rs:146`), so the fifteen application key slots in `card_applications`
+      have exactly one usable slot from the client.
+
+*P1 - usable by someone who did not write it*
+
+- [ ] Replace the developer chrome in `nfc-desfire/src/lib.rs:316-368` with task
+      oriented screens. It currently shows `Size 1: {pixels_per_point}`, the TapLinx
+      version, `{applications:x?}`, and a hex dump of the whole CSR PEM
+      (`android_nfc/mod.rs:203`). Say what to do, then say whether it worked.
+- [ ] Get network and key generation off the UI thread. `reqwest::blocking` runs inside
+      `eframe::App::update` (`lib.rs:336`, `mod.rs:219`, `mod.rs:265`), which is an
+      application-not-responding dialog waiting to happen.
+- [ ] Issue device keys as ECDSA P-384 rather than RSA-4096 (`mod.rs:63`). The
+      authority already accepts `ecdsa-with-SHA384`, and a 4096 bit RSA key on a phone
+      is the reason the UI has to apologise with "this will take a while".
+- [ ] Stop using panics as control flow: 43 `unwrap()`/`expect()` call sites, including
+      inside the JNI tag callback `notifyOnTag`, where a panic kills the app mid-tap, and
+      `load_config`'s `str::from_utf8(...).unwrap()` (`lib.rs:262`), where one corrupt
+      byte makes every launch crash. A bad config should be set aside and rebuilt.
+- [ ] Use the log levels that exist. Everything is `log::error!` with the filter set to
+      `Error`, so a real fault is indistinguishable from status chatter, and card and
+      server data go to logcat. `RUST_BACKTRACE=full` is set unconditionally.
+- [ ] `decode_hex` (`mod.rs:102`) slices `&s[i..i + 2]` and panics on odd-length input,
+      which is a server-controlled string.
+
+*P2 - enterprise grade*
+
+- [ ] Speak to the cards a fleet actually has. `CardType::from(&str)` maps only
+      `"DESFireEV1"` (`mod.rs:602`) and `process()` errors on everything else, while the
+      shipped library offers `getDESFireEV2`, `getDESFireEV3`, `getDESFireEV3C` and
+      `getNTAG424DNA`. The Rust enum also drifted from the Java enum it mirrors
+      (`Ntag210` against `NTag210`, `PlusEv1Sl0` against `PlusEV1SL0`), so most names
+      could not match even if they were handled.
+- [ ] Implement the operations that make a card, not just read one: `createApplication`,
+      `deleteApplication`, `createFile`, `readData`, `writeData`, `getValue`, `credit`,
+      `debit`, `changeFileSettings`, `getFileSettings`, `changeKey`, `format`,
+      `getVersion`, `getFreeMemory`, `getKeyVersionFor`. Signatures in this review were
+      taken from `classes.jar` inside the shipped AAR with `javap`, not from memory.
+- [ ] Per-card key material, which the comment at `src/applets/desfire/mod.rs:162-178`
+      already asks for: one secret per AID means a key pulled from a single card clones
+      every card and every holder in the fleet, and recall is the only remedy. Derive
+      `HKDF(master, uid || version, info = aid || slot)` so the fleet secret never
+      leaves the authority.
+- [ ] A key version and a revoke path, so a compromised card is re-keyed instead of the
+      fleet recalled. A card identity table does not exist at all.
+- [ ] Audit the applet's state-changing actions through `Ca::audit_record`, which every
+      CA endpoint already uses.
+- [ ] Card key wrapping is ChaCha20-Poly1305 over a PBKDF2-HMAC-SHA256 hash of the
+      *admin login password* at 2048 iterations (`src/tpm2.rs:332`, and `Ca::admin_access`
+      is `admin_access_password`). That is two orders of magnitude below current guidance
+      for a human secret, and it is the same value that authenticates the admin, so one
+      guess is both a login and the unwrap key for every credential in the database.
+      Raise the iterations behind a new format version, and derive the wrapping key into
+      its own domain (`ring::hkdf`) or from a dedicated secret file.
+- [ ] `unwrap_card_key` (`src/applets/desfire/mod.rs:262`) returns any stored blob that
+      lacks the `RTC1` magic unchanged. That keeps pre-wrapping rows readable, which was
+      the point, but it also means stripping the envelope is an accepted way to swap a
+      real key for a known one. Migrate legacy rows to wrapped form, then require the
+      envelope.
+- [ ] `CardApplication::try_from` (`src/applets/desfire/mod.rs:44`) indexes `aid[0..3]`
+      out of a Blob column, so a short row panics the CGI process. Use a checked
+      conversion.
+- [ ] One source of truth for key types. The authority stores `AES` and `TKTDES`; the
+      library's `com.nxp.nfclib.KeyType` offers `THREEDES`, `TWO_KEY_THREEDES`,
+      `THREE_KEY_THREEDES`, `AES128`, `AES256`, `UNKNOWN`, and the client currently
+      invents a fifth (`"AES"` reaches `get_static_field` and can only fail). The
+      mapping belongs in `cert-common`, which both sides already depend on.

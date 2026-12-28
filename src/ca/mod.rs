@@ -906,7 +906,7 @@ async fn ca_main_page2(s: WebPageContext) -> WebResponse {
 /// actor field of an audit record; authorization has already happened against the
 /// whole certificate, so any presented certificate identifies the caller well
 /// enough to record.
-fn caller_identity(s: &WebPageContext) -> String {
+pub(crate) fn caller_identity(s: &WebPageContext) -> String {
     match s.user_certs.all_certs().first() {
         Some(cert) => {
             let rdn: Vec<String> = cert

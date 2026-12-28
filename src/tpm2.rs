@@ -168,16 +168,51 @@ impl From<tss_esapi::Error> for Error {
 /// the [`MAGIC_V1`] prefix and binds the name of the file the data is stored in into the
 /// AEAD, so a ciphertext cannot be moved between configuration files of the same host or
 /// rolled back to an older capture without detection.
-pub const FORMAT_VERSION: u8 = 1;
+///
+/// Version 2 raises the PBKDF2 work factor to [`ITERATIONS_V2`] and widens the salt from
+/// 8 to 16 bytes. 2 048 iterations of HMAC-SHA256 was adequate when the input was a high
+/// entropy secret, but the same routine stretches the admin access password for card key
+/// material, and against a human guess that is two orders of magnitude too cheap.
+/// Version 1 and 0 data is still opened; new writes are version 2.
+///
+/// Note the direction of that compatibility: an older binary cannot read a version 2
+/// file, because it has no magic for it and the version 0 path then fails to
+/// deserialise. Upgrading a deployment is one way.
+pub const FORMAT_VERSION: u8 = 2;
 
 /// The marker introducing version 1 of the encrypted configuration format.
 const MAGIC_V1: &[u8; 4] = b"RTC1";
+
+/// The marker introducing version 2, which raises the work factor and salt size.
+const MAGIC_V2: &[u8; 4] = b"RTC2";
+
+/// PBKDF2 iterations used by version 1, which stays readable so existing installations
+/// and sealed configurations keep opening.
+const ITERATIONS_V1: u32 = 2_048;
+
+/// PBKDF2 iterations for new writes.
+///
+/// This is the order of magnitude OWASP currently recommends for PBKDF2-HMAC-SHA256.
+/// Measured on the slowest target this runs on before it becomes an operational
+/// problem, since every one of these hashes is paid at start up.
+const ITERATIONS_V2: u32 = 600_000;
 
 /// Represents aead encrypted data
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct AeadEncryptedData {
     /// The salt for the aead algorithm
     salt: [u8; 8],
+    /// The nonce for the aead encryption algorithm
+    nonce: [u8; 12],
+    /// Encrypted data
+    data: Vec<u8>,
+}
+
+/// Version 2 of [`AeadEncryptedData`], with a wider salt.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct AeadEncryptedDataV2 {
+    /// The salt for the aead algorithm
+    salt: [u8; 16],
     /// The nonce for the aead encryption algorithm
     nonce: [u8; 12],
     /// Encrypted data
@@ -191,6 +226,13 @@ fn associated_data(file_name: &str) -> Vec<u8> {
     aad
 }
 
+/// As [`associated_data`], for the version 2 format.
+fn associated_data_v2(file_name: &str) -> Vec<u8> {
+    let mut aad = MAGIC_V2.to_vec();
+    aad.extend_from_slice(file_name.as_bytes());
+    aad
+}
+
 /// Whether `data` was written by [`encrypt`] rather than being stored in the clear.
 ///
 /// Readers that have to accept both formats (a configuration written before the file name
@@ -198,7 +240,7 @@ fn associated_data(file_name: &str) -> Vec<u8> {
 /// to tell them apart, so that a corrupt or wrongly keyed file is still an error rather
 /// than a silent fall back to treating ciphertext as plaintext.
 pub fn is_encrypted(data: &[u8]) -> bool {
-    data.starts_with(MAGIC_V1)
+    data.starts_with(MAGIC_V1) || data.starts_with(MAGIC_V2)
 }
 
 /// Resolve [`TCTI_ENV_VAR`] into the address to talk to, refusing an unusable one.
@@ -327,11 +369,11 @@ pub fn master_secret_waived() -> bool {
 /// `file_name` is not secret, it is only the name of the file the returned bytes will be
 /// written to, and it must be passed back unchanged to [`decrypt`].
 pub fn encrypt(data: &[u8], password: &[u8], file_name: &str) -> Vec<u8> {
-    let salt: [u8; 8] = rand::random();
+    let salt: [u8; 16] = rand::random();
     let mut keydata = [0; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        std::num::NonZeroU32::new(2048).unwrap(),
+        std::num::NonZeroU32::new(ITERATIONS_V2).unwrap(),
         &salt,
         password,
         &mut keydata,
@@ -344,16 +386,16 @@ pub fn encrypt(data: &[u8], password: &[u8], file_name: &str) -> Vec<u8> {
     seal_key
         .seal_in_place_append_tag(
             ring::aead::Nonce::assume_unique_for_key(nonce),
-            Aad::from(&associated_data(file_name)),
+            Aad::from(&associated_data_v2(file_name)),
             &mut in_out,
         )
         .unwrap();
-    let stuff = AeadEncryptedData {
+    let stuff = AeadEncryptedDataV2 {
         salt,
         nonce,
         data: in_out,
     };
-    let mut out = MAGIC_V1.to_vec();
+    let mut out = MAGIC_V2.to_vec();
     out.extend_from_slice(&bincode::serialize(&stuff).unwrap());
     out
 }
@@ -366,37 +408,75 @@ pub fn encrypt(data: &[u8], password: &[u8], file_name: &str) -> Vec<u8> {
 /// rather than a panic, as both are attacker controlled inputs to the configuration
 /// loader.
 ///
-/// Data written by the version 0 format, which had no associated data, is still accepted.
+/// Version 1 and version 0 data is still opened, at the work factor and salt size it was
+/// written with.
 pub fn decrypt(edata: Vec<u8>, password: &[u8], file_name: &str) -> Result<Vec<u8>, Error> {
-    let (stuff, aad): (AeadEncryptedData, Vec<u8>) = if edata.starts_with(MAGIC_V1) {
-        (
-            bincode::deserialize(&edata[MAGIC_V1.len()..]).map_err(|_| Error::MalformedData)?,
-            associated_data(file_name),
+    if edata.starts_with(MAGIC_V2) {
+        let stuff: AeadEncryptedDataV2 =
+            bincode::deserialize(&edata[MAGIC_V2.len()..]).map_err(|_| Error::MalformedData)?;
+        open(
+            &stuff.data,
+            password,
+            &stuff.salt,
+            ITERATIONS_V2,
+            &stuff.nonce,
+            &associated_data_v2(file_name),
+        )
+    } else if edata.starts_with(MAGIC_V1) {
+        let stuff: AeadEncryptedData =
+            bincode::deserialize(&edata[MAGIC_V1.len()..]).map_err(|_| Error::MalformedData)?;
+        open(
+            &stuff.data,
+            password,
+            &stuff.salt,
+            ITERATIONS_V1,
+            &stuff.nonce,
+            &associated_data(file_name),
         )
     } else {
         // Version 0: a bare AeadEncryptedData sealed with no associated data.
-        (
-            bincode::deserialize(&edata).map_err(|_| Error::MalformedData)?,
-            Vec::new(),
+        let stuff: AeadEncryptedData =
+            bincode::deserialize(&edata).map_err(|_| Error::MalformedData)?;
+        open(
+            &stuff.data,
+            password,
+            &stuff.salt,
+            ITERATIONS_V1,
+            &stuff.nonce,
+            &[],
         )
-    };
+    }
+}
 
+/// Derive the AEAD key from `password` and open `data`.
+///
+/// `iterations` and `salt` come from the envelope rather than from the constants above,
+/// because which work factor a blob was written at is a property of the blob, not of the
+/// build that is reading it.
+fn open(
+    data: &[u8],
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    nonce: &[u8; 12],
+    aad: &[u8],
+) -> Result<Vec<u8>, Error> {
     let mut keydata = [0; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        std::num::NonZeroU32::new(2048).unwrap(),
-        &stuff.salt,
+        std::num::NonZeroU32::new(iterations).unwrap(),
+        salt,
         password,
         &mut keydata,
     );
     let key = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &keydata)
         .map_err(|_| Error::AuthenticationFailed)?;
     let open_key = ring::aead::LessSafeKey::new(key);
-    let mut in_out = stuff.data.clone();
+    let mut in_out = data.to_vec();
     open_key
         .open_in_place(
-            ring::aead::Nonce::assume_unique_for_key(stuff.nonce),
-            Aad::from(&aad),
+            ring::aead::Nonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
             &mut in_out,
         )
         .map(|d| d.to_vec())
