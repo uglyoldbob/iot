@@ -1434,6 +1434,33 @@ impl std::fmt::Debug for CaCertificateStorage {
     }
 }
 
+/// The subject of the client certificate presented for this request.
+///
+/// Used as the actor field of an audit record; authorization has already happened against
+/// the whole certificate, so any presented certificate identifies the caller well enough to
+/// record.
+///
+/// This sits beside [`Ca::audit_record`] rather than in the request handlers because the file
+/// behind `crate::ca` is not the same in every binary: the tool binaries point it at this
+/// file with `#[path]`, while the server reaches it through the `pub use ca_common::*` in
+/// `ca/mod.rs`. Anything an applet needs in order to record who acted has to live here, or
+/// it silently disappears from half of the build.
+pub(crate) fn caller_identity(s: &crate::utility::WebPageContext) -> String {
+    match s.user_certs.all_certs().first() {
+        Some(cert) => {
+            let rdn: Vec<String> = cert
+                .tbs_certificate
+                .subject
+                .0
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            rdn.join(",")
+        }
+        None => "no client certificate".to_string(),
+    }
+}
+
 /// Errors while talking to the storage backend
 #[derive(Debug)]
 pub enum DbError {

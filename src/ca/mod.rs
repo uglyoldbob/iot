@@ -902,26 +902,6 @@ async fn ca_main_page2(s: WebPageContext) -> WebResponse {
     }
 }
 
-/// The subject of the client certificate presented for this request. Used as the
-/// actor field of an audit record; authorization has already happened against the
-/// whole certificate, so any presented certificate identifies the caller well
-/// enough to record.
-pub(crate) fn caller_identity(s: &WebPageContext) -> String {
-    match s.user_certs.all_certs().first() {
-        Some(cert) => {
-            let rdn: Vec<String> = cert
-                .tbs_certificate
-                .subject
-                .0
-                .iter()
-                .map(|l| l.to_string())
-                .collect();
-            rdn.join(",")
-        }
-        None => "no client certificate".to_string(),
-    }
-}
-
 /// Reject a specified request for a certificate authority
 async fn handle_ca_revoke_certificate(ca: &mut Ca, s: &WebPageContext) -> WebResponse {
     let pki = ca.config.get_pki_name().to_owned();
