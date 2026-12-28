@@ -135,6 +135,8 @@ pub struct CsrWork {
     private_key_password: Zeroizing<String>,
     /// The rcgen parameters for the certificate
     params: rcgen::CertificateParams,
+    /// The PKCS #10 attributes to carry into the request, such as the challenge password
+    attributes: Vec<rcgen::Attribute>,
     /// The signature method
     signing: cert_common::HttpsSigningMethod,
 }
@@ -144,6 +146,7 @@ fn do_csr_work(work: CsrWork) {
     let CsrWork {
         private_key_password,
         params,
+        attributes,
         signing,
     } = work;
 
@@ -151,7 +154,7 @@ fn do_csr_work(work: CsrWork) {
     let d = w.document().unwrap();
 
     if let Some((key_pair, private)) = signing.generate_keypair(4096) {
-        if let Ok(cert) = params.serialize_request(&key_pair) {
+        if let Ok(cert) = params.serialize_request_with_attributes(&key_pair, attributes) {
             if let Ok(pem_serialized) = cert.pem() {
                 if let Some(csr) = get_html_input_by_name(&d, "csr") {
                     csr.set_value(&pem_serialized);
@@ -247,17 +250,18 @@ fn generate_csr_with_form(
             .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
     }
 
+    let mut attributes = Vec::new();
     if !cpassword.is_empty() {
         let s: &String = &cpassword;
         let attr = cert_common::CsrAttribute::ChallengePassword(s.to_owned());
         if let Some(a) = attr.to_custom_attribute() {
-            params.extra_attributes.push(a);
+            attributes.push(a);
         }
     }
     if !challenge_name.is_empty() {
         let attr = cert_common::CsrAttribute::UnstructuredName(challenge_name);
         if let Some(a) = attr.to_custom_attribute() {
-            params.extra_attributes.push(a);
+            attributes.push(a);
         }
     }
 
@@ -278,6 +282,7 @@ fn generate_csr_with_form(
     let work = CsrWork {
         private_key_password,
         params,
+        attributes,
         signing,
     };
 

@@ -54,31 +54,25 @@ impl KeyPair {
 /// A trait used to get rcgen keypairs and labels for keypairs on the hsm
 #[enum_dispatch::enum_dispatch]
 pub trait KeyPairTrait {
-    /// Get an rcgen version of the keypair
-    fn keypair(&self) -> rcgen::KeyPair;
     /// Get the label of the key
     fn label(&self) -> String;
     /// Get the https signing algorithm
     fn https_algorithm(&self) -> Option<HttpsSigningMethod>;
 }
 
-//TODO try to use enum_dispatch for this impl
-impl rcgen::RemoteKeyPair for KeyPair {
-    fn public_key(&self) -> &[u8] {
-        match self {
-            KeyPair::RsaSha256(m) => m.public_key(),
-            KeyPair::EcdsaSha384(m) => m.public_key(),
-            KeyPair::SoftRsaSha256(m) => m.public_key(),
-            KeyPair::SoftEcdsaSha384(m) => m.public_key(),
-        }
-    }
+// `rcgen` 0.14 replaced its single `RemoteKeyPair` trait with a `PublicKeyData`/`SigningKey`
+// pair, and dropped `KeyPair::from_remote`: anything implementing `SigningKey` can now be
+// handed to `serialize_request`/`self_signed`/`Issuer` directly. `public_key` became
+// `der_bytes`, which means exactly what it did before, the raw subject public key.
 
-    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+//TODO try to use enum_dispatch for these impls
+impl rcgen::PublicKeyData for KeyPair {
+    fn der_bytes(&self) -> &[u8] {
         match self {
-            KeyPair::RsaSha256(m) => m.sign(msg),
-            KeyPair::EcdsaSha384(m) => m.sign(msg),
-            KeyPair::SoftRsaSha256(m) => m.sign(msg),
-            KeyPair::SoftEcdsaSha384(m) => m.sign(msg),
+            KeyPair::RsaSha256(m) => m.der_bytes(),
+            KeyPair::EcdsaSha384(m) => m.der_bytes(),
+            KeyPair::SoftRsaSha256(m) => m.der_bytes(),
+            KeyPair::SoftEcdsaSha384(m) => m.der_bytes(),
         }
     }
 
@@ -88,6 +82,17 @@ impl rcgen::RemoteKeyPair for KeyPair {
             KeyPair::EcdsaSha384(m) => m.algorithm(),
             KeyPair::SoftRsaSha256(m) => m.algorithm(),
             KeyPair::SoftEcdsaSha384(m) => m.algorithm(),
+        }
+    }
+}
+
+impl rcgen::SigningKey for KeyPair {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        match self {
+            KeyPair::RsaSha256(m) => m.sign(msg),
+            KeyPair::EcdsaSha384(m) => m.sign(msg),
+            KeyPair::SoftRsaSha256(m) => m.sign(msg),
+            KeyPair::SoftEcdsaSha384(m) => m.sign(msg),
         }
     }
 }
@@ -113,13 +118,6 @@ pub struct SsmEcdsaSha384Keypair {
 }
 
 impl KeyPairTrait for SsmEcdsaSha384Keypair {
-    fn keypair(&self) -> rcgen::KeyPair {
-        let alg = rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components())
-            .unwrap();
-        let p = rustls_pki_types::PrivatePkcs8KeyDer::from(self.cert.clone());
-        rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&p, alg).unwrap()
-    }
-
     fn label(&self) -> String {
         self.label.clone()
     }
@@ -129,11 +127,17 @@ impl KeyPairTrait for SsmEcdsaSha384Keypair {
     }
 }
 
-impl rcgen::RemoteKeyPair for SsmEcdsaSha384Keypair {
-    fn public_key(&self) -> &[u8] {
+impl rcgen::PublicKeyData for SsmEcdsaSha384Keypair {
+    fn der_bytes(&self) -> &[u8] {
         &self.pubkey
     }
 
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
+    }
+}
+
+impl rcgen::SigningKey for SsmEcdsaSha384Keypair {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         use p384::ecdsa::{signature::Signer, Signature, SigningKey};
         use p384::pkcs8::DecodePrivateKey;
@@ -147,10 +151,6 @@ impl rcgen::RemoteKeyPair for SsmEcdsaSha384Keypair {
 
         // Return the signature in DER format
         Ok(signature.to_der().as_bytes().to_vec())
-    }
-
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
     }
 }
 
@@ -170,10 +170,6 @@ pub struct EcdsaSha384Keypair {
 }
 
 impl KeyPairTrait for EcdsaSha384Keypair {
-    fn keypair(&self) -> rcgen::KeyPair {
-        rcgen::KeyPair::from_remote(Box::new(self.clone())).unwrap()
-    }
-
     fn label(&self) -> String {
         self.label.clone()
     }
@@ -183,17 +179,9 @@ impl KeyPairTrait for EcdsaSha384Keypair {
     }
 }
 
-impl rcgen::RemoteKeyPair for SsmRsaSha256Keypair {
-    fn public_key(&self) -> &[u8] {
+impl rcgen::PublicKeyData for SsmRsaSha256Keypair {
+    fn der_bytes(&self) -> &[u8] {
         &self.pubkey
-    }
-
-    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        use rsa::pkcs1v15::SigningKey;
-        use rsa::signature::SignatureEncoding;
-        use rsa::signature::Signer;
-        let signing_key = SigningKey::<sha2::Sha256>::new(self.rsa_priv_key.clone());
-        Ok(signing_key.sign(msg).to_vec())
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
@@ -201,11 +189,27 @@ impl rcgen::RemoteKeyPair for SsmRsaSha256Keypair {
     }
 }
 
-impl rcgen::RemoteKeyPair for EcdsaSha384Keypair {
-    fn public_key(&self) -> &[u8] {
+impl rcgen::SigningKey for SsmRsaSha256Keypair {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        use rsa::pkcs1v15::SigningKey;
+        use rsa::signature::SignatureEncoding;
+        use rsa::signature::Signer;
+        let signing_key = SigningKey::<sha2::Sha256>::new(self.rsa_priv_key.clone());
+        Ok(signing_key.sign(msg).to_vec())
+    }
+}
+
+impl rcgen::PublicKeyData for EcdsaSha384Keypair {
+    fn der_bytes(&self) -> &[u8] {
         &self.pubkey
     }
 
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
+    }
+}
+
+impl rcgen::SigningKey for EcdsaSha384Keypair {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         let session = self.hsm.session.lock().unwrap();
         let hash = session
@@ -227,10 +231,6 @@ impl rcgen::RemoteKeyPair for EcdsaSha384Keypair {
         let yder = sig.to_der().unwrap();
 
         Ok(yder)
-    }
-
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        rcgen::SignatureAlgorithm::from_oid(&OID_ECDSA_P384_SHA384_SIGNING.components()).unwrap()
     }
 }
 
@@ -263,10 +263,6 @@ pub struct RsaSha256Keypair {
 }
 
 impl KeyPairTrait for RsaSha256Keypair {
-    fn keypair(&self) -> rcgen::KeyPair {
-        rcgen::KeyPair::from_remote(Box::new(self.clone())).unwrap()
-    }
-
     fn label(&self) -> String {
         self.label.clone()
     }
@@ -276,11 +272,17 @@ impl KeyPairTrait for RsaSha256Keypair {
     }
 }
 
-impl rcgen::RemoteKeyPair for RsaSha256Keypair {
-    fn public_key(&self) -> &[u8] {
+impl rcgen::PublicKeyData for RsaSha256Keypair {
+    fn der_bytes(&self) -> &[u8] {
         &self.pubkey
     }
 
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        rcgen::SignatureAlgorithm::from_oid(&OID_PKCS1_SHA256_RSA_ENCRYPTION.components()).unwrap()
+    }
+}
+
+impl rcgen::SigningKey for RsaSha256Keypair {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         let session = self.hsm.session.lock().unwrap();
         let hash = session
@@ -293,10 +295,6 @@ impl rcgen::RemoteKeyPair for RsaSha256Keypair {
             &hashed,
         );
         r.map_err(|_| rcgen::Error::RemoteKeyError)
-    }
-
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        rcgen::SignatureAlgorithm::from_oid(&OID_PKCS1_SHA256_RSA_ENCRYPTION.components()).unwrap()
     }
 }
 
@@ -436,10 +434,6 @@ impl Ssm {
 }
 
 impl KeyPairTrait for SsmRsaSha256Keypair {
-    fn keypair(&self) -> rcgen::KeyPair {
-        rcgen::KeyPair::from_remote(Box::new(self.clone())).unwrap()
-    }
-
     fn https_algorithm(&self) -> Option<HttpsSigningMethod> {
         Some(HttpsSigningMethod::RsaSha256)
     }

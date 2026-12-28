@@ -85,6 +85,52 @@ pub enum CsrStatus {
     Rejected(String),
 }
 
+/// A smartcard held keypair, as `rcgen` sees it.
+///
+/// `card` is still built against the `attributes` branch of the rcgen fork, so
+/// [`card::KeyPair::rcgen`] hands back a keypair belonging to the other rcgen major
+/// version and it cannot be handed to any of the functions here. This newtype speaks
+/// rcgen's current `SigningKey` trait instead, which only needs the raw subject public key
+/// and a way to sign, both of which `card` provides.
+pub struct CardSigningKey {
+    /// The raw subject public key, read off the card keypair
+    pubkey: Vec<u8>,
+    /// The keypair that lives on the card
+    keypair: card::KeyPair,
+}
+
+impl CardSigningKey {
+    /// Wrap a keypair generated on a smartcard
+    pub fn new(keypair: &card::KeyPair) -> Self {
+        Self {
+            // `rcgen()` is only used here to reach the public key; signing goes straight
+            // through `card` below.
+            pubkey: keypair.rcgen().public_key_raw().to_vec(),
+            keypair: keypair.clone(),
+        }
+    }
+}
+
+impl rcgen::PublicKeyData for CardSigningKey {
+    fn der_bytes(&self) -> &[u8] {
+        &self.pubkey
+    }
+
+    /// The card only generates RSA authentication keys; every other algorithm it knows about
+    /// is unimplemented on the `card` side.
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_RSA_SHA256
+    }
+}
+
+impl rcgen::SigningKey for CardSigningKey {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        self.keypair
+            .sign_with_pin(msg)
+            .map_err(|_| rcgen::Error::RemoteKeyError)
+    }
+}
+
 /// A response from the async code
 pub enum Response {
     /// The async code is about to exit
@@ -92,7 +138,7 @@ pub enum Response {
     /// The card was erased with the given status, true if successful
     Erased(bool),
     /// A keypair generated
-    KeypairGenerated(Option<rcgen::KeyPair>),
+    KeypairGenerated(Option<CardSigningKey>),
     /// Csr Submit status, request serial if it was successfully submitted
     CsrSubmitStatus(Option<Vec<u8>>),
     /// Csr status
@@ -138,7 +184,7 @@ pub struct RootWindow {
     /// The erase status of the smartcard
     erase_status: EraseStatus,
     /// The keypair of the smartcard
-    keypair: Option<rcgen::KeyPair>,
+    keypair: Option<CardSigningKey>,
     /// Waiting on the keypair to be generated
     keypair_generating: bool,
     /// Notes to present to the user
@@ -199,7 +245,14 @@ impl RootWindow {
     fn send_request(&self, pem: &String, srv: &String) {}
 
     /// Update the given certificateparams object with the fields input by the user.
-    fn build_params(&self, params: &mut rcgen::CertificateParams) {
+    ///
+    /// The PKCS #10 attributes the user asked for are collected in `attributes` rather than
+    /// the parameters, because `rcgen` takes them when the request is serialized.
+    fn build_params(
+        &self,
+        params: &mut rcgen::CertificateParams,
+        attributes: &mut Vec<rcgen::Attribute>,
+    ) {
         params.distinguished_name = rcgen::DistinguishedName::new();
         if !self.csr_data.name.is_empty() {
             params
@@ -251,14 +304,14 @@ impl RootWindow {
             let s: &String = &self.csr_data.cpassword;
             let attr = cert_common::CsrAttribute::ChallengePassword(s.to_owned());
             if let Some(a) = attr.to_custom_attribute() {
-                params.extra_attributes.push(a);
+                attributes.push(a);
             }
         }
         if !self.csr_data.challenge_name.is_empty() {
             let attr =
                 cert_common::CsrAttribute::UnstructuredName(self.csr_data.challenge_name.clone());
             if let Some(a) = attr.to_custom_attribute() {
-                params.extra_attributes.push(a);
+                attributes.push(a);
             }
         }
     }
@@ -526,8 +579,10 @@ impl TrackedWindow for RootWindow {
                                             .name
                                             .clone()]);
                                         if let Ok(mut csrp) = csrp {
-                                            self.build_params(&mut csrp);
-                                            let pem = csrp.serialize_request(kp);
+                                            let mut attributes = Vec::new();
+                                            self.build_params(&mut csrp, &mut attributes);
+                                            let pem = csrp
+                                                .serialize_request_with_attributes(kp, attributes);
                                             if let Ok(pem) = pem {
                                                 match pem.pem() {
                                                     Ok(pem) => {
@@ -567,8 +622,10 @@ impl TrackedWindow for RootWindow {
                                             .name
                                             .clone()]);
                                         if let Ok(mut csrp) = csrp {
-                                            self.build_params(&mut csrp);
-                                            let pem = csrp.serialize_request(kp);
+                                            let mut attributes = Vec::new();
+                                            self.build_params(&mut csrp, &mut attributes);
+                                            let pem = csrp
+                                                .serialize_request_with_attributes(kp, attributes);
                                             if let Ok(pem) = pem {
                                                 match pem.pem() {
                                                     Ok(pem) => {

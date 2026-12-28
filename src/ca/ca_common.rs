@@ -18,7 +18,7 @@ use chrono::Timelike;
 use der::asn1::UtcTime;
 use der::Decode;
 use ocsp::response::RevokedInfo;
-use rcgen::RemoteKeyPair;
+use rcgen::SigningKey;
 use rustls_pki_types::pem::PemObject;
 use serde::ser::SerializeStructVariant;
 use serde::Serialize;
@@ -2770,12 +2770,14 @@ impl CertificateDataTrait for HttpsCertificate {
         &self,
         csr: CaCertificateToBeSigned,
     ) -> Result<CaCertificate, CertificateSigningError> {
-        let (issuer, issuer_key) = &self
+        let (ca_cert_der, issuer_key) = self
             .get_rcgen_cert_and_keypair()
             .ok_or(CertificateSigningError::UnableToSign)?;
+        let issuer = rcgen::Issuer::from_ca_cert_der(&ca_cert_der, issuer_key)
+            .map_err(|_| CertificateSigningError::UnableToSign)?;
         let rc_cert = csr
             .csr
-            .signed_by(issuer, issuer_key)
+            .signed_by(&issuer)
             .map_err(|_| CertificateSigningError::UnableToSign)?;
         let der = rc_cert.der().to_vec();
         use der::Decode;
@@ -2857,25 +2859,29 @@ impl HttpsCertificate {
         })
     }
 
-    /// Get the rcgen certificate and keypair at the same time
-    pub fn get_rcgen_cert_and_keypair(&self) -> Option<(rcgen::Certificate, rcgen::KeyPair)> {
-        if let Some(keypair) = self.keypair() {
-            let ca_cert_der = rustls_pki_types::CertificateDer::from(self.cert.clone());
-            let p = rcgen::CertificateParams::from_ca_cert_der(&ca_cert_der).ok()?;
-            //TODO unsure if this is correct
-            let rc_cert = p.self_signed(&keypair).ok()?;
-            Some((rc_cert, keypair))
-        } else {
-            None
-        }
+    /// Get the der of this certificate together with the keypair that can sign with it
+    ///
+    /// rcgen 0.14 builds an [`rcgen::Issuer`] straight from a ca certificate and its signing
+    /// key, so the certificate no longer has to be turned into parameters and re-created
+    /// just to be named as an issuer.
+    pub fn get_rcgen_cert_and_keypair(
+        &self,
+    ) -> Option<(
+        rustls_pki_types::CertificateDer<'static>,
+        &crate::hsm2::KeyPair,
+    )> {
+        let keypair = self.keypair()?;
+        Some((
+            rustls_pki_types::CertificateDer::from(self.cert.clone()),
+            keypair,
+        ))
     }
 
-    /// Returns the keypair for this certificate
-    pub fn keypair(&self) -> Option<rcgen::KeyPair> {
-        use crate::hsm2::KeyPairTrait;
+    /// Returns the keypair for this certificate, for use as an rcgen signing key
+    pub fn keypair(&self) -> Option<&crate::hsm2::KeyPair> {
         self.keypair.as_ref().and_then(|a| {
             if let Keypair::Hsm(a) = a {
-                Some(a.keypair())
+                Some(a)
             } else {
                 todo!()
             }
@@ -5449,8 +5455,7 @@ impl Ca {
                     let basic_constraints = rcgen::BasicConstraints::Constrained(chain_length);
                     certparams.is_ca = rcgen::IsCa::Ca(basic_constraints);
                     let rootcert = if settings.inferior_to.is_none() {
-                        use crate::hsm2::KeyPairTrait;
-                        let cert = certparams.self_signed(&key_pair.keypair()).unwrap();
+                        let cert = certparams.self_signed(&key_pair).unwrap();
                         let cert_der = cert.der().to_owned();
                         CaCertificate::from_existing_https(
                             m,
@@ -7497,9 +7502,7 @@ impl SigningRequestParams {
             let keypair = hsm
                 .generate_https_keypair(&self.name, self.t, 4096)
                 .unwrap();
-            use crate::hsm2::KeyPairTrait;
-            let rckeypair = keypair.keypair();
-            let csr = params.serialize_request(&rckeypair).unwrap();
+            let csr = params.serialize_request(&keypair).unwrap();
             let csr_der = csr.der();
             let mut csr = rcgen::CertificateSigningRequestParams::from_der(csr_der).unwrap();
             let snr = rcgen::SerialNumber::from_slice(&sn);

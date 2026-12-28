@@ -516,7 +516,6 @@ async fn build_https_server() -> (
     certparams.not_after = certparams.not_before + time::Duration::days(5i64);
     let basic_constraints = rcgen::BasicConstraints::Constrained(2);
     certparams.is_ca = rcgen::IsCa::Ca(basic_constraints);
-    use crate::hsm2::KeyPairTrait;
     let cert = certparams.self_signed(&key_pair).unwrap();
     let cert_der = cert.der().to_owned();
 

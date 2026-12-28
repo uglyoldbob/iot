@@ -43,9 +43,7 @@ version = "0.2.5"
 git = "https://github.com/uglyoldbob/cert-common.git"
 
 [dependencies.rcgen]
-version = "0.13.0"
-git = "https://github.com/uglyoldbob/rcgen.git"
-branch = "attributes"
+version = "0.14"
 features = ["ring", "pem", "x509-parser"]
 
 [target.'cfg(target_os = "android")'.dependencies]

@@ -160,7 +160,9 @@ async fn handle_card_stuff(
                     false,
                 )
                 .await;
-                let kp = keypair.map(|a| a.rcgen());
+                let kp = keypair
+                    .as_ref()
+                    .map(|a| smartcard_root::CardSigningKey::new(a));
                 service::log::info!("Got the keypair");
                 send.send(smartcard_root::Response::KeypairGenerated(kp))
                     .await

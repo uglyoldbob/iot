@@ -38,7 +38,7 @@ use std::{io::Write, sync::Arc};
 
 use crate::hsm2::SecurityModuleTrait;
 use der::{Decode, Encode};
-use rcgen::RemoteKeyPair;
+use rcgen::{PublicKeyData, SigningKey};
 use ring::signature::EcdsaSigningAlgorithm;
 
 /// Test ECDSA signature generation using the rcgen library for X.509 certificates
@@ -304,7 +304,7 @@ library.reset_on_fork = false
     println!("The signature is also {:02X?}", sig2);
 
     // Extract public key for verification
-    let peer_public_key_bytes = kp.public_key();
+    let peer_public_key_bytes = kp.der_bytes();
     println!(
         "The public key is {} {:02X?}",
         peer_public_key_bytes.len(),
@@ -359,7 +359,7 @@ fn ssm_stores_private_keys_encrypted() {
     let loaded = ssm
         .load_with_label("encrypted-key")
         .expect("Failed to reload the encrypted private key");
-    assert_eq!(kp.public_key(), loaded.public_key());
+    assert_eq!(kp.der_bytes(), loaded.der_bytes());
 
     // The reloaded key can actually sign with the reloaded private key.
     let msg = b"data to be signed";
@@ -421,7 +421,7 @@ fn ssm_reads_private_keys_written_in_the_clear() {
     let loaded = ssm
         .load_with_label("legacy-key")
         .expect("Failed to read a key stored in the clear");
-    assert_eq!(kp.public_key(), loaded.public_key());
+    assert_eq!(kp.der_bytes(), loaded.der_bytes());
 }
 
 /// Test that a private key cannot be recovered with the wrong key
