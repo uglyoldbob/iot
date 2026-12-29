@@ -12,9 +12,10 @@
 //! comes back is a [`CertSummary`] built to be shown: the caller must get an explicit yes
 //! from the user before storing anything.
 //!
-//! The certificate is not path-verified here. The channel it arrived on is already pinned
-//! to the issuing CA by [`super::provisioning`], and the serial plus key-ownership checks
-//! are what establish that this response is the certificate for this device.
+//! The certificate is not path-verified here. The channel it arrived on is already pinned to
+//! a certificate authority the holder approved (see [`super::provisioning`]), and the serial
+//! plus key-ownership checks are what establish that this response is the certificate for this
+//! device.
 
 use sha2::{Digest, Sha256};
 use x509_cert::der::{Decode, Encode};
@@ -85,9 +86,9 @@ fn serials_match(cert_serial: &[u8], expected: &[u8]) -> bool {
 /// A certificate summary for display, with no checks beyond "this parses".
 pub fn summarize(pem: &str) -> Result<CertSummary, String> {
     let (_label, der) = pem_rfc7468::decode_vec(pem.as_bytes())
-        .map_err(|e| format!("the authority did not return a PEM certificate: {e}"))?;
-    let cert = Certificate::from_der(&der)
-        .map_err(|e| format!("the certificate returned by the authority did not parse: {e}"))?;
+        .map_err(|e| format!("the text is not a PEM certificate: {e}"))?;
+    let cert =
+        Certificate::from_der(&der).map_err(|e| format!("the certificate did not parse: {e}"))?;
     let tbs = &cert.tbs_certificate;
     let mut hasher = Sha256::new();
     hasher.update(&der);

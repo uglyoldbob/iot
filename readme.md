@@ -519,24 +519,45 @@ expensive after cards are in wallets.
 *P0 - before any card is issued*
 
 - [x] Removed `danger_accept_invalid_hostnames(true)` from the three clients built in
-      `nfc-desfire/src/android_nfc/mod.rs`. There is now one way to get an http client,
-      `Provisioning::client`, so there is no client that can be built without the pinning
-      and with hostname verification left off.
-- [x] Trust the issuer explicitly instead of trusting the hostname check away: the issuing
-      CA is bundled with `include_str!` from `nfc-desfire/provisioning/issuer-ca.pem` and is
-      the only trust anchor - `tls_built_in_root_certs(false)` removes the public bundle too,
-      so a certificate for the authority's hostname issued by a public CA is refused as well.
-      Both files ship as placeholders and an unprovisioned build **fails closed**: it makes no
-      request at all and shows the reason, rather than falling back to trusting whatever
-      answers. Note that `reqwest::Certificate::from_pem` does not parse anything on the
-      rustls backend (it defers to client construction), so each block is decoded with
-      `x509-cert` before it is accepted as an anchor.
-- [x] Allow-list issuer hosts. `provisioning/allowed_hosts.txt` is bundled the same way and
-      checked in `start_registration` before anything is written to the settings, so the
-      exported `registerscheme:` deep link can no longer choose the authority. Matching is
-      exact against the URL authority after `issuer_host()` has stripped scheme, path, query
-      and userinfo, so `pki.example.com.attacker.invalid` and
-      `https://pki.example.com@attacker.invalid/` are both seen for what they are.
+      `nfc-desfire/src/android_nfc/mod.rs`. Enrolment traffic goes through one builder,
+      `Provisioning::client(builder, host)`, which cannot be asked for a client that skips the
+      hostname check. The one exception in the app is `provisioning::discover`, whose handshake
+      ignores the certificate solely to read the peer certificate off it: nothing else is taken
+      from that connection, it cannot store anything, and it is only reached once a fully
+      verified attempt has already failed on certificate grounds. A host that is simply down or
+      unreachable stays an error rather than becoming a confirmation screen - see the tests in
+      `nfc-desfire` for both halves of that.
+- [x] Trust the issuer explicitly instead of trusting the hostname check away - **amended: the
+      issuer is chosen by the holder of the phone, not baked into the build.** The original fix
+      read the issuing CA with `include_str!` from `nfc-desfire/provisioning/issuer-ca.pem`, and
+      it could not work: `*.pem` is gitignored, so the file was never in the repository and a
+      fresh clone did not compile - and it required a separate APK for every authority. Trust now
+      lives in `authorities.toml` in the app's own directory, granted per host on the device:
+      a pinned host gets `tls_built_in_root_certs(false)` and only the certificate the holder
+      approved, so a certificate for the authority's hostname issued by some random public CA is
+      still refused, and a host whose certificate chains to a public root is used as a browser
+      would use it. A device with nothing approved makes no request at all, so it still **fails
+      closed**. Note that `reqwest::Certificate::from_pem` does not parse anything on the rustls
+      backend (it defers to client construction), so each block is decoded with `x509-cert`
+      before it is accepted as an anchor, at the moment the approval is made rather than at the
+      first request.
+- [x] Allow-list issuer hosts - now the approved-authority list, and a question rather than a
+      table. The exported `registerscheme:` deep link can no longer choose the authority either:
+      a host the holder has approved goes through, and one they have not becomes an on-screen
+      ask before anything contacts it, so an attacker who can fire deep links or print a QR code
+      cannot enrol a device without the holder tapping "Trust". Matching is still exact against
+      the URL authority after `issuer_host()` has stripped scheme, path, query and userinfo, so
+      `pki.example.com.attacker.invalid` and `https://pki.example.com@attacker.invalid/` are both
+      seen for what they are.
+- [ ] Hardening the first-contact trust decision. It is trust on first use, and it is only as
+      strong as the holder's fingerprint comparison; a holder who approves whatever appears has
+      enrolled with a machine-in-the-middle. Two ways to close that, both needing the authority's
+      cooperation: publish the CA certificate (the app already accepts one by hand, which
+      removes the network from the decision and survives certificate rotation), or carry the
+      expected fingerprint in the enrolment link built by
+      `nfc-desfire`'s counterpart in `src/ca/main_page.rs` so the app can refuse a mismatch
+      itself. Note also that a fingerprint approved today pins the *server* certificate, so a
+      rotation asks the holder again - publishing the CA avoids that as well as the TOFU window.
 - [x] Validate the certificate the authority sends back before storing it
       (`nfc-desfire/src/android_nfc/certificate.rs`): the response must parse, its serial
       must be the one acknowledged at submission, and its `subjectPublicKeyInfo` must be the

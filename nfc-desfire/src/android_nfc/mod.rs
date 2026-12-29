@@ -17,7 +17,7 @@ pub mod provisioning;
 
 use certificate::CertSummary;
 use keytypes::{CardKeyAuth, CardKeyType};
-use provisioning::{issuer_host, Provisioning};
+use provisioning::{issuer_host, Authority, Discovery, Provisioning};
 
 /// Where registration has got to.
 ///
@@ -26,9 +26,28 @@ use provisioning::{issuer_host, Provisioning};
 /// ([`RegistrationStep::Submitting`] and [`RegistrationStep::CheckingStatus`]) hold no work
 /// of their own because the work happens on a worker thread.
 pub enum RegistrationStep {
+    /// A link has arrived and has not been looked at yet.
+    ///
+    /// `RegisterActivity` runs `nativeDoCustomization` before it starts the activity that runs
+    /// `android_main`, so on a cold start the deep link arrives while this app has no private
+    /// directory open and cannot read who it has been told to trust. The link is recorded here
+    /// and resolved by [`handle_register`], on the thread that has the trust list.
+    Pending(String),
     /// Registration could not go ahead; the string is the reason to show the holder.
     Refused(String),
-    /// A deep link named an authority this build is willing to talk to.
+    /// A deep link named a host this device has never been told to trust. Nothing has been
+    /// sent and nothing has been stored; the holder decides whether to ask it what certificate
+    /// it uses.
+    OfferAuthority(String),
+    /// Asking the host for its certificate; still nothing stored.
+    LearningAuthority(String),
+    /// The host presented a certificate this device does not already trust, and the holder has
+    /// to agree that it is the right one before anything is stored.
+    ConfirmAuthority {
+        host: String,
+        presented: Box<CertSummary>,
+    },
+    /// A host the holder has agreed to trust.
     GotUrl(String),
     /// Asking who the device belongs to.
     GettingUserInput {
@@ -89,6 +108,8 @@ pub enum Job {
         url: String,
         identity_pem: Zeroizing<Vec<u8>>,
     },
+    /// Ask a host what certificate it presents, so the holder can decide whether to trust it.
+    LearnAuthority { host: String },
 }
 
 /// What a [`Job`] came back with.
@@ -98,6 +119,8 @@ pub enum JobResult {
     /// `Ok(None)` means the request is still waiting for approval.
     Status(Result<Option<CertSummary>, String>),
     Ping(Result<String, String>),
+    /// What a host answered when asked for its certificate.
+    Authority(Result<Discovery, String>),
 }
 
 lazy_static::lazy_static! {
@@ -122,39 +145,34 @@ pub fn error_colour() -> egui::Color32 {
 
 /// Hand the registration deep link to the flow.
 ///
-/// `RegisterActivity` is `exported` on the custom `registerscheme:` uri, so any page, QR
-/// code or application on the device can arrive here with any host. It used to be stored
-/// verbatim as the authority to register against. Only a host named in
-/// `provisioning/allowed_hosts.txt` gets further, and the refusal says why.
+/// `RegisterActivity` is `exported` on the custom `registerscheme:` uri, so any page, QR code
+/// or application on the device can fire it with any host. Nothing is decided here: the link
+/// goes on the queue for [`handle_register`], which has the trust list and the screens, and no
+/// host reaches the network or the settings until the holder has agreed to it.
 pub fn start_registration(url: String) {
-    let provisioning = Provisioning::bundled();
-    let host = url.strip_prefix("registerscheme://").unwrap_or(&url);
-    let step = match provisioning.problem() {
-        Some(problem) => {
-            log::warn!("refusing registration, this build is not provisioned: {problem}");
-            RegistrationStep::Refused(problem.to_string())
-        }
-        None => match issuer_host(host) {
-            Some(host) if provisioning.allows(&host) => {
-                log::info!("registering against the provisioned issuer {host}");
-                RegistrationStep::GotUrl(host)
-            }
-            Some(host) => {
-                log::warn!("refusing registration against unprovisioned host {host}");
-                RegistrationStep::Refused(format!(
-                    "{host} is not this build's certificate authority. Registration was \
-                     refused; nothing was stored."
-                ))
-            }
-            None => {
-                log::warn!("refusing registration with an unusable host");
-                RegistrationStep::Refused(
-                    "the registration link did not name a usable host".to_string(),
-                )
-            }
-        },
+    log::info!("a registration link arrived, waiting for the application to look at it");
+    *lock(&RegisterData) = Some(RegistrationStep::Pending(url));
+}
+
+/// Decide what to do with a link the holder has just delivered.
+///
+/// A host already approved goes straight through. One nobody has approved does not reach the
+/// network: it becomes a question, which is what keeps an attacker who can fire deep links,
+/// or print a QR code, from choosing this device's certificate authority.
+fn resolve_link(trust: &Provisioning, url: &str) -> RegistrationStep {
+    let host = url.strip_prefix("registerscheme://").unwrap_or(url);
+    let Some(host) = issuer_host(host) else {
+        log::warn!("refusing registration with an unusable host");
+        return RegistrationStep::Refused(
+            "the registration link did not name a usable host".to_string(),
+        );
     };
-    *lock(&RegisterData) = Some(step);
+    if trust.allows(&host) {
+        log::info!("registering against {host}, an authority this device trusts");
+        return RegistrationStep::GotUrl(host);
+    }
+    log::info!("{host} is not trusted here yet; asking the holder about it");
+    RegistrationStep::OfferAuthority(host)
 }
 
 /// The device key pair for a new registration.
@@ -258,8 +276,8 @@ pub fn encode_hex(d: &[u8]) -> String {
 
 /// Run a job on a worker thread, sending the outcome back to the application.
 ///
-/// Every request goes through the pinned client built from this build's provisioning, so
-/// there is no path to the network that accepts an unverified server.
+/// Every request goes through the pinned client built from the authorities this device's
+/// holder approved, so there is no path to the network that accepts an unverified server.
 pub(crate) fn dispatch(
     provisioning: &Provisioning,
     results: &std::sync::mpsc::Sender<JobResult>,
@@ -290,7 +308,7 @@ fn run_job(provisioning: &Provisioning, job: Job) -> JobResult {
             email,
             phone,
         } => {
-            let client = match provisioning.client(reqwest::blocking::ClientBuilder::new()) {
+            let client = match provisioning.client(reqwest::blocking::ClientBuilder::new(), &url) {
                 Ok(c) => c,
                 Err(e) => return JobResult::Submitted(Err(e)),
             };
@@ -345,7 +363,7 @@ fn run_job(provisioning: &Provisioning, job: Job) -> JobResult {
             serial,
             key_der,
         } => {
-            let client = match provisioning.client(reqwest::blocking::ClientBuilder::new()) {
+            let client = match provisioning.client(reqwest::blocking::ClientBuilder::new(), &url) {
                 Ok(c) => c,
                 Err(e) => return JobResult::Status(Err(e)),
             };
@@ -387,9 +405,10 @@ fn run_job(provisioning: &Provisioning, job: Job) -> JobResult {
                     ))
                 }
             };
-            let client = match provisioning
-                .client(reqwest::blocking::ClientBuilder::new().identity(identity))
-            {
+            let client = match provisioning.client(
+                reqwest::blocking::ClientBuilder::new().identity(identity),
+                &url,
+            ) {
                 Ok(c) => c,
                 Err(e) => return JobResult::Ping(Err(e)),
             };
@@ -401,6 +420,13 @@ fn run_job(provisioning: &Provisioning, job: Job) -> JobResult {
                     JobResult::Ping(Ok(format!("the authority answered with {status}")))
                 }
             }
+        }
+        Job::LearnAuthority { host } => {
+            // The whole of this job is one handshake and one certificate; see
+            // `provisioning::discover` for why it is the only place a certificate goes
+            // unchecked, and note that it cannot store anything.
+            log::info!("asking {host} which certificate authority it uses");
+            JobResult::Authority(provisioning::discover(&host))
         }
     }
 }
@@ -457,23 +483,145 @@ pub fn handle_register(app: &mut super::DemoApp, ui: &mut eframe::egui::Ui) -> b
                 Ok(message) => app.note(message),
                 Err(e) => app.note(e),
             },
+            JobResult::Authority(res) => {
+                if let RegistrationStep::LearningAuthority(host) = a {
+                    let host = host.clone();
+                    match res {
+                        // The host's certificate chained to a root this phone already trusts,
+                        // so there is no fingerprint that would mean anything to compare and
+                        // nothing to decide beyond the host itself. The choice is still
+                        // recorded, because every later request has to be pinned to it.
+                        Ok(Discovery::Public) => {
+                            match app.provisioning.grant(Authority::public(host.clone())) {
+                                Ok(()) => *a = RegistrationStep::GotUrl(host),
+                                Err(e) => {
+                                    *a = RegistrationStep::Refused(format!(
+                                        "{host} could not be added to this device: {e}. Nothing \
+                                         was stored."
+                                    ))
+                                }
+                            }
+                        }
+                        Ok(Discovery::Presented(presented)) => {
+                            *a = RegistrationStep::ConfirmAuthority {
+                                host,
+                                presented: Box::new(presented),
+                            };
+                        }
+                        Err(e) => *a = RegistrationStep::Refused(e),
+                    }
+                }
+            }
         }
+    }
+
+    // A link that has not been looked at yet is decided here rather than in the deep link
+    // handler, which can run before this thread has a trust list to consult. Resolving it now
+    // means the holder sees the question about it in the same frame it arrived.
+    if let RegistrationStep::Pending(url) = a {
+        let url = url.clone();
+        *a = resolve_link(&app.provisioning, &url);
     }
 
     // Set by a button handler and applied once the borrow of the state above is over.
     let mut dismiss = false;
 
     match a {
+        RegistrationStep::Pending(_) => {
+            // Resolved just above; this only shows if the resolution was reached with a link
+            // still queued, which a frame later is not.
+            ui.label("Checking the authorities this device trusts…");
+        }
         RegistrationStep::Refused(reason) => {
             ui.colored_label(
                 error_colour(),
                 egui::RichText::new(reason.clone()).size(crate::DemoApp::font_size()),
             );
             ui.label(
-                "Nothing was stored. If you expected to register here, the authority for \
-                 this installation has to be provisioned in the build.",
+                "Nothing was stored. To enrol here, this device has to be told to trust the \
+                 authority: scan the code it provides, or add its certificate under \"Trusted \
+                 authorities\" on the main screen.",
             );
             if ui.button("Dismiss").clicked() {
+                dismiss = true;
+            }
+        }
+        RegistrationStep::OfferAuthority(host) => {
+            // Copied out before anything reassigns the state, which borrows `host`.
+            let host = host.clone();
+            ui.label(
+                egui::RichText::new(format!("Something wants this device to enrol with {host}."))
+                    .size(crate::DemoApp::font_size()),
+            );
+            ui.label(
+                "This device has not been told to trust that host. Nothing has been sent to it \
+                 and nothing has been stored.",
+            );
+            ui.label("If you did not start this, choose Ignore.");
+            let ask = ui
+                .button(format!("Ask {host} which certificate it uses"))
+                .clicked();
+            let ignore = ui.button("Ignore").clicked();
+            if ask {
+                dispatch(
+                    &app.provisioning,
+                    &app.job_results_send,
+                    Job::LearnAuthority { host: host.clone() },
+                );
+                *a = RegistrationStep::LearningAuthority(host);
+            } else if ignore {
+                log::info!("the holder declined to contact {host}");
+                dismiss = true;
+            }
+        }
+        RegistrationStep::LearningAuthority(_) => {
+            ui.label("Asking the authority which certificate it uses…");
+        }
+        RegistrationStep::ConfirmAuthority { host, presented } => {
+            let host = host.clone();
+            let presented = presented.clone();
+            ui.label(
+                egui::RichText::new("This device does not trust this authority yet.")
+                    .size(crate::DemoApp::font_size()),
+            );
+            ui.label(format!("Host: {host}"));
+            ui.label(format!("Certificate: {}", presented.subject));
+            ui.label(format!("Issued by: {}", presented.issuer));
+            ui.label(format!(
+                "Valid: {} to {}",
+                presented.not_before, presented.not_after,
+            ));
+            ui.label(format!("Fingerprint: {}", presented.fingerprint));
+            ui.label(format!(
+                "Compare the fingerprint with the one your authority published, over a channel \
+                 an attacker does not control. Trusting it means this device accepts this \
+                 certificate as the authority for {host} until you remove it.",
+            ));
+            let trust = ui.button("Trust this authority").clicked();
+            let refuse = ui.button("Not this authority").clicked();
+            if trust {
+                match app
+                    .provisioning
+                    .grant(Authority::pinned(host.clone(), &presented))
+                {
+                    Ok(()) => {
+                        log::info!(
+                            "the holder approved {} as the authority for {host}",
+                            presented.fingerprint
+                        );
+                        *a = RegistrationStep::GotUrl(host);
+                    }
+                    Err(e) => {
+                        log::error!("unable to record the approval for {host}: {e}");
+                        *a = RegistrationStep::Refused(format!(
+                            "{host} could not be recorded on this device: {e}. Nothing was \
+                             stored."
+                        ));
+                    }
+                }
+            } else if refuse {
+                log::info!("the holder refused to trust {host}");
+                app.note("The authority was not trusted. Nothing was stored.");
                 dismiss = true;
             }
         }

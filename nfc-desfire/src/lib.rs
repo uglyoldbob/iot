@@ -269,8 +269,13 @@ pub struct DemoApp {
     local_storage: Option<std::path::PathBuf>,
     pub settings: Result<AppConfig, AppConfigError>,
     pub nfc: TapLinx,
-    /// What this build was provisioned to trust.
+    /// The authorities the holder of this device has agreed to trust.
     pub provisioning: android_nfc::provisioning::Provisioning,
+    /// An authority being typed in on the main screen, before it is checked or saved.
+    draft: android_nfc::provisioning::Draft,
+    /// A host the holder has asked to enrol against by hand, with the deep link's job done by
+    /// the keyboard instead of a QR code.
+    enrol_host: String,
     /// Jobs handed to the network thread.
     pub job_results_send: std::sync::mpsc::Sender<android_nfc::JobResult>,
     /// Outcomes waiting to be drawn.
@@ -474,14 +479,17 @@ impl DemoApp {
         resp: std::sync::mpsc::Receiver<NfcCardResponse>,
     ) -> Self {
         let (job_results_send, job_results) = std::sync::mpsc::channel();
+        let local_storage = options
+            .android_app
+            .as_ref()
+            .and_then(|a| a.internal_data_path());
         let mut s = Self {
-            local_storage: options
-                .android_app
-                .as_ref()
-                .and_then(|a| a.internal_data_path()),
+            provisioning: android_nfc::provisioning::Provisioning::load(local_storage.clone()),
+            draft: android_nfc::provisioning::Draft::default(),
+            enrol_host: String::new(),
+            local_storage,
             settings: Err(AppConfigError::NotLoaded),
             nfc,
-            provisioning: android_nfc::provisioning::Provisioning::bundled(),
             job_results_send,
             job_results,
             notes: Vec::new(),
@@ -503,8 +511,20 @@ impl DemoApp {
                 "The card library did not accept this installation's registration key: {e}"
             ));
         }
-        if let Some(problem) = s.provisioning.problem() {
-            log::warn!("this build cannot reach an authority: {problem}");
+        match s.provisioning.problem() {
+            Some(problem) => log::warn!("this device cannot consult its approvals: {problem}"),
+            None if s.provisioning.is_empty() => {
+                log::info!("this device has not been told to trust any authority yet")
+            }
+            None => log::info!(
+                "this device trusts: {}",
+                s.provisioning
+                    .authorities()
+                    .iter()
+                    .map(|a| a.host.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
         s
     }
@@ -561,6 +581,123 @@ impl eframe::App for DemoApp {
 }
 
 impl DemoApp {
+    /// The authorities this device trusts, and the two ways the holder changes that list.
+    ///
+    /// Trust belongs to the holder, so it is the holder's screen: what is trusted, what it was
+    /// approved as, and how to take it away again. An approval made here is exactly what a
+    /// registration deep link is checked against, so a device can be set up from this screen
+    /// alone, with no QR code and no build made for the authority.
+    fn trust_section(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Trusted authorities", |ui| {
+            if self.provisioning.is_empty() {
+                ui.label(
+                    "No certificate authority is trusted on this device yet, so it cannot \
+                     enrol with one.",
+                );
+            }
+            let mut remove: Option<String> = None;
+            for authority in self.provisioning.authorities() {
+                ui.separator();
+                ui.label(egui::RichText::new(authority.host.clone()).strong());
+                if !authority.label.is_empty() {
+                    ui.label(authority.label.clone());
+                }
+                if authority.fingerprint.is_empty() {
+                    ui.label(
+                        "Checked against the certificate authorities this phone already trusts.",
+                    );
+                } else {
+                    ui.label(format!("Fingerprint: {}", authority.fingerprint));
+                }
+                if ui.button("Remove").clicked() {
+                    remove = Some(authority.host.clone());
+                }
+            }
+            // Applied once the loop above has stopped borrowing the list.
+            if let Some(host) = remove {
+                match self.provisioning.revoke(&host) {
+                    Ok(()) => {
+                        log::info!("{host} is no longer trusted");
+                        self.note(format!("{host} is no longer trusted."));
+                    }
+                    Err(e) => {
+                        log::error!("unable to withdraw trust from {host}: {e}");
+                        self.note(format!("The change could not be saved: {e}"));
+                    }
+                }
+            }
+            if !self.provisioning.is_empty() {
+                ui.label(
+                    "If an authority has replaced the certificate recorded here, remove it and \
+                     approve the one it uses now.",
+                );
+            }
+            ui.separator();
+            ui.label("Add an authority by hand");
+            ui.label(
+                "Use this when the operator gives you their certificate: the decision then \
+                 belongs to you and to nothing on the network, and it survives the authority \
+                 replacing certificates below that one.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Host");
+                ui.text_edit_singleline(&mut self.draft.host);
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut self.draft.pem)
+                    .hint_text("-----BEGIN CERTIFICATE-----")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            if ui.button("Trust this certificate").clicked() {
+                match self.draft.build() {
+                    Ok(authority) => {
+                        let host = authority.host.clone();
+                        match self.provisioning.grant(authority) {
+                            Ok(()) => {
+                                log::info!("the holder added {host} by hand");
+                                self.draft = Default::default();
+                                self.note(format!("{host} is trusted."));
+                            }
+                            Err(e) => {
+                                log::error!("unable to record {host}: {e}");
+                                self.note(format!("{host} could not be saved: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => self.note(e),
+                }
+            }
+        });
+    }
+
+    /// Enrolment started from the keyboard, for an authority reached by name rather than by
+    /// deep link.
+    ///
+    /// It joins the flow the QR code enters, so the same question is asked about a host this
+    /// device does not trust yet and the same confirmation has to be answered before anything
+    /// is stored.
+    fn enrol_by_host(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Enrol with");
+            ui.text_edit_singleline(&mut self.enrol_host);
+            if ui.button("Start").clicked() {
+                let entered = self.enrol_host.clone();
+                match android_nfc::provisioning::issuer_host(&entered) {
+                    Some(host) => {
+                        self.enrol_host.clear();
+                        // Queued as a link rather than acted on here, so that a host typed on
+                        // this screen and one scanned as a QR code are trusted or questioned by
+                        // exactly the same code.
+                        *lock(&android_nfc::RegisterData) =
+                            Some(android_nfc::RegistrationStep::Pending(host));
+                    }
+                    None => self.note("That is not a host an authority can be reached at."),
+                }
+            }
+        });
+    }
+
     /// The screen a holder sees when nothing is in progress.
     fn main_screen(&mut self, ui: &mut egui::Ui) {
         let server = self
@@ -587,6 +724,8 @@ impl DemoApp {
         if let Some(problem) = self.provisioning.problem() {
             ui.colored_label(android_nfc::error_colour(), problem.to_string());
         }
+        self.trust_section(ui);
+        self.enrol_by_host(ui);
         ui.add_space(Self::min_size(ui).y);
 
         if ui.button("Read a card").clicked() {

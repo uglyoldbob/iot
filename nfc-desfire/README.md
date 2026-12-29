@@ -18,18 +18,51 @@ and the build stops with an unknown key error.
 
 ## Provisioning
 
-Before a build can reach an authority, two files have to be filled in:
+The authority runs a private certificate authority, invisible to the system trust store, so the
+phone has to know what to trust before it can enrol. **That decision belongs to the holder of
+the phone, not to whoever built the APK.** One build works against every authority, and adding
+an authority is something you do on the device.
 
-- `provisioning/issuer-ca.pem` - the authority's issuing CA, PEM. This is the only TLS trust
-  anchor; the public root certificates are removed, so the phone accepts nothing it was not
-  built to trust.
-- `provisioning/allowed_hosts.txt` - the authority host, one per line. Registration arrives
-  over an exported deep link that any page, QR code or app can fire, so a host that is not
-  listed here is refused.
+There are three ways to add one, all from the main screen:
 
-Both ship as placeholders. A placeholder fails closed: the app makes no request at all and
-says on screen that the installation is unprovisioned. Do not "fix" that by re-adding
-hostname verification exceptions; put the CA in and rebuild.
+- **The authority's link.** The "Open in Android App" link (or QR code) on the authority's page
+  names its host. If this device already trusts that host it goes straight through; if not, the
+  app asks before it contacts anything.
+- **A host typed in.** For an authority reached by name rather than by link.
+- **The CA certificate entered by hand.** Under "Trusted authorities", when the operator hands
+  over their certificate on a web page, on paper or by mail. Nothing on the network takes part
+  in the decision at all, and the approval survives every rotation of the certificates below
+  that CA.
+
+When a host is not trusted yet, the app makes one ordinary, fully verified connection to it.
+If the certificate chains to a root this phone already trusts, that is that: it is used the way
+a browser would use it. If it does not, the app asks the holder about the certificate the host
+presented - subject, issuer, validity dates and SHA-256 fingerprint - and stores nothing until
+they agree that the fingerprint matches what their authority published.
+
+What is approved is kept in the app's own directory (`authorities.toml`, next to the settings),
+per host:
+
+- a pinned authority is the only trust anchor for that host; the public roots are switched off
+  for it, so a certificate for `pki.example.com` issued by some random public CA is refused
+  even after the real one was trusted;
+- the hostname check is never switched off anywhere, which is the check the old
+  `danger_accept_invalid_hostnames(true)` threw away, and it stays on for pinned certificates
+  too;
+- "Remove" on the same screen takes the trust away, and it stays away across restarts.
+
+Trust on first use is only as strong as the fingerprint comparison, and the app does not pretend
+otherwise: it is the same contract SSH puts in front of you. That is why an unapproved host is a
+question rather than a request, why nothing is stored on the holder's behalf, and why the CA
+certificate can be entered by hand instead. Do not "fix" a refusal by reaching for hostname
+exceptions; there is one place in the app that ignores a certificate - `provisioning::discover`,
+which uses it only to read the peer certificate off the handshake - and widening it is the way
+this stops working.
+
+The earlier design baked the issuing CA into the binary with `include_str!`. It could not work:
+`*.pem` is gitignored, so the certificate was not in the repository and a fresh clone did not
+compile at all, and worse, every authority needed its own build. There is no build-time input
+left to fill in; the `provisioning/` directory that held one has been removed.
 
 ## Dependencies
 
