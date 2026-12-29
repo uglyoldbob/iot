@@ -6,6 +6,7 @@ mod android_nfc;
 use android_nfc::*;
 
 use jni_min_helper::*;
+use zeroize::Zeroizing;
 
 /// The api key for nxpnfclib
 const NFC_KEY: &str = include_str!("../nfc_key.txt");
@@ -17,7 +18,13 @@ pub enum NfcCardCommand {
 }
 
 pub enum NfcCardResponse {
-    BasicInfo { applications: Vec<Vec<u8>> },
+    BasicInfo {
+        applications: Vec<Vec<u8>>,
+    },
+    /// A card operation did not complete. The text is for the holder, not only for logcat.
+    Failed {
+        message: String,
+    },
 }
 
 lazy_static::lazy_static! {
@@ -27,6 +34,11 @@ lazy_static::lazy_static! {
 
 const CONFIGURATION_FILE: &str = "config.toml";
 
+/// Lock a static, tolerating a poisoned mutex.
+fn lock<T>(m: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[allow(non_snake_case)]
 #[no_mangle]
 pub extern "C" fn Java_com_uglyoldbob_RustIotNfc_RegisterActivity_nativeDoCustomization(
@@ -34,115 +46,188 @@ pub extern "C" fn Java_com_uglyoldbob_RustIotNfc_RegisterActivity_nativeDoCustom
     _: jni::objects::JClass,
     jurl: jni::objects::JString,
 ) {
-    let url: String = env.get_string(&jurl).expect("invalid string").into();
+    let url: String = match env.get_string(&jurl) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            log::error!("the registration intent did not carry a readable url: {e}");
+            return;
+        }
+    };
     android_nfc::start_registration(url);
 }
 
+/// Called from Java when a tag comes into range.
+///
+/// Everything is wrapped so no panic can cross back into the JVM: this runs during a tap,
+/// and a panic here used to take the application down with the card half read.
 #[allow(non_snake_case)]
 #[no_mangle]
 pub extern "C" fn Java_com_uglyoldbob_RustIotNfc_ModdedActivity_notifyOnTag(
     mut env: jni::JNIEnv,
-    this: jni::objects::JObject,
-    ma: jni::objects::JObject,
+    _this: jni::objects::JObject,
+    _ma: jni::objects::JObject,
     tag: jni::objects::JObject,
 ) {
-    let mut m = NxpNfcInstance.lock().unwrap();
-    let m: Option<&mut NxpNfcLib> = m.as_mut();
-    if let Some(i) = m {
-        match i.get_card_type_from_tag(&mut env, tag) {
-            Ok(t) => match t.process(&mut env, i) {
-                Ok(card) => {
-                    log::error!("There is a nxpnfclib to use with {:?}", t);
-                    let mut q = NFC_CARD_COMMAND.lock().unwrap();
-                    if let Some(q) = q.as_mut() {
-                        let mut r = NFC_CARD_RESPONSE.lock().unwrap();
-                        if let Some(r) = r.as_mut() {
-                            if let Ok(cmd) = q.try_recv() {
-                                match cmd {
-                                    NfcCardCommand::BasicInfo => {
-                                        log::error!(
-                                            "App select is {:?}",
-                                            card.select_application(&mut env, None)
-                                        );
-                                        log::error!(
-                                            "Authenticate is {:?}",
-                                            card.authenticate(
-                                                &mut env,
-                                                "Native",
-                                                "TWO_KEY_THREEDES",
-                                                None
-                                            )
-                                        );
-                                        if let Ok(apps) = card.list_applications(&mut env) {
-                                            let _ = r.send(NfcCardResponse::BasicInfo {
-                                                applications: apps,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::error!("There was an error processing the card type: {e:?}");
-                }
-            },
-            Err(e) => {
-                log::error!("There was an error reading the card type: {e:?}");
-            }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_tag(&mut env, tag)));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            log::warn!("the card could not be read: {e}");
+            report_card_failure(format!("The card could not be read: {e}"));
+        }
+        Err(_) => {
+            log::error!("the card handler hit a bug and was stopped");
+            report_card_failure(
+                "Something went wrong reading the card. Try again, and if it keeps happening \
+                 report it with the card's serial."
+                    .to_string(),
+            );
         }
     }
 }
 
+/// Report a card failure to the UI so the holder sees why nothing happened.
+fn report_card_failure(message: String) {
+    let r = lock(&NFC_CARD_RESPONSE);
+    if let Some(r) = r.as_ref() {
+        let _ = r.send(NfcCardResponse::Failed { message });
+    }
+}
+
+fn on_tag(env: &mut jni::JNIEnv, tag: jni::objects::JObject) -> Result<(), std::io::Error> {
+    let mut m = lock(&NxpNfcInstance);
+    let Some(i) = m.as_mut() else {
+        return Err(std::io::Error::other("the card library is not ready yet"));
+    };
+    let card_type = i.get_card_type_from_tag(env, tag)?;
+    log::info!("a card came into range");
+    let card = card_type.process(env, i)?;
+
+    let cmd = {
+        let mut q = lock(&NFC_CARD_COMMAND);
+        q.as_mut().and_then(|q| q.try_recv().ok())
+    };
+    let Some(cmd) = cmd else {
+        // The tag arrived with nobody asking for anything; that is not a failure.
+        return Ok(());
+    };
+    match cmd {
+        NfcCardCommand::BasicInfo => {
+            // Listing a DESFire application's contents is only meaningful once the card has
+            // authenticated us, and the authority has no way to hand a phone the application
+            // key yet: see "Per-card key material" in the roadmap. The prototype filled that
+            // gap with the all-zero factory key, which is not authentication.
+            let credentials: Option<CardCredentials> = None;
+            let outcome = match credentials {
+                None => Err(std::io::Error::other(
+                    "this card's application key is not available on the phone yet, so it \
+                     cannot be read",
+                )),
+                Some(creds) => read_card(env, &card, &creds),
+            };
+            let response = match outcome {
+                Ok(applications) => NfcCardResponse::BasicInfo { applications },
+                Err(e) => NfcCardResponse::Failed {
+                    message: format!("{e}"),
+                },
+            };
+            let r = lock(&NFC_CARD_RESPONSE);
+            if let Some(r) = r.as_ref() {
+                let _ = r.send(response);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Select an application, authenticate to its key slot, and list what is on the card.
+///
+/// A failed authentication is terminal: the old code logged it and listed applications
+/// anyway, so a card that refused the key still produced output that looked like a reading.
+fn read_card(
+    env: &mut jni::JNIEnv,
+    card: &CardInstance,
+    creds: &CardCredentials,
+) -> Result<Vec<Vec<u8>>, std::io::Error> {
+    card.select_application(env, Some(&creds.aid))?;
+    card.authenticate(
+        env,
+        creds.auth,
+        creds.key_type,
+        creds.slot,
+        creds.key.as_slice(),
+    )?;
+    card.list_applications(env)
+}
+
 #[cfg(target_os = "android")]
 use egui_winit::winit;
-use pkcs8::der::{self, Decode};
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use eframe::Renderer;
 
-    std::env::set_var("RUST_BACKTRACE", "full");
-    android_logger::init_once(
-        android_logger::Config::default().with_max_level(log::LevelFilter::Error),
-    );
+    if cfg!(debug_assertions) {
+        // A backtrace is for a developer machine. On a fleet device it puts paths and
+        // internals into logcat, which is read by anything with adb.
+        std::env::set_var("RUST_BACKTRACE", "full");
+    }
+    let filter = if cfg!(debug_assertions) {
+        log::LevelFilter::Info
+    } else {
+        log::LevelFilter::Warn
+    };
+    android_logger::init_once(android_logger::Config::default().with_max_level(filter));
 
     let chan_1 = std::sync::mpsc::channel();
     {
-        let mut q = NFC_CARD_COMMAND.lock().unwrap();
+        let mut q = lock(&NFC_CARD_COMMAND);
         q.replace(chan_1.1);
     }
 
     let chan_2 = std::sync::mpsc::channel();
     {
-        let mut r = NFC_CARD_RESPONSE.lock().unwrap();
+        let mut r = lock(&NFC_CARD_RESPONSE);
         r.replace(chan_2.0);
     }
 
-    let mut nfc = TapLinx::make_new(&app);
+    let nfc = TapLinx::make_new(&app);
 
     let options = NativeOptions {
         android_app: Some(app),
         renderer: Renderer::Wgpu,
         ..Default::default()
     };
-    DemoApp::run(options, nfc, chan_1.0, chan_2.1).unwrap();
+    match DemoApp::run(options, nfc, chan_1.0, chan_2.1) {
+        Ok(()) => log::info!("the application exited"),
+        Err(e) => log::error!("the application could not start: {e}"),
+    }
 }
 
 #[derive(Debug)]
 pub enum AppConfigError {
     NotLoaded,
-    Corrupt,
+    /// The configuration file could not be read as this app's settings.
+    Corrupt(std::path::PathBuf),
     UnableToCreate,
 }
 
+/// A device private key sealed by the Android Keystore.
+///
+/// `cert_keypair` is the field the prototype wrote, and it held the PKCS#8 document in the
+/// clear. It stays in the structure so an existing installation can be migrated on load -
+/// the key material is already on that device and losing it would mean re-registration - and
+/// it is cleared as part of that migration.
 #[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppConfig {
     /// The csr for registration
     pub csr_der: Option<String>,
-    /// The keypair for the certificate
+    /// The keypair for the certificate. Plaintext, and only read to move it into
+    /// [`Self::device_key`].
     pub cert_keypair: Option<Vec<u8>>,
+    /// The keypair for the certificate, sealed by a key this app cannot export.
+    #[serde(default)]
+    pub device_key: Option<android_nfc::keystore::Wrapped>,
     /// The serial number of the certificate
     cert_serial: Option<Vec<u8>>,
     /// The der format of x509_cert::Certificate
@@ -160,35 +245,44 @@ impl AppConfig {
         })
     }
 
-    pub fn get_identity(&self) -> Option<reqwest::Identity> {
-        let pem = if let Some(cert) = &self.certificate {
-            if let Some(d) = &self.cert_keypair {
-                let der = der::Document::from_der(d).unwrap();
-                let p = der
-                    .to_pem("PRIVATE KEY", der::pem::LineEnding::CRLF)
-                    .unwrap();
-                let mut res = cert.to_owned();
-                res.push_str(&p);
-                Some(res)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        pem.and_then(|pem| reqwest::Identity::from_pem(pem.as_bytes()).ok())
+    /// The certificate and private key together, as the PEM a TLS identity is built from.
+    ///
+    /// The key is zeroized when the returned value is dropped.
+    fn identity_pem(&self, key_der: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        use pkcs8::der::Decode;
+        let cert = self
+            .certificate
+            .as_ref()
+            .ok_or("no certificate installed")?;
+        let key_pem = pkcs8::der::Document::from_der(key_der)
+            .map_err(|e| format!("the device key could not be read: {e}"))?
+            .to_pem("PRIVATE KEY", pkcs8::der::pem::LineEnding::CRLF)
+            .map_err(|e| format!("the device key could not be encoded: {e}"))?;
+        let mut combined = String::new();
+        combined.push_str(cert);
+        combined.push_str(&key_pem);
+        Ok(Zeroizing::new(combined.into_bytes()))
     }
 }
 
 pub struct DemoApp {
     local_storage: Option<std::path::PathBuf>,
     pub settings: Result<AppConfig, AppConfigError>,
-    nfc: TapLinx,
-    test: String,
+    pub nfc: TapLinx,
+    /// What this build was provisioned to trust.
+    pub provisioning: android_nfc::provisioning::Provisioning,
+    /// Jobs handed to the network thread.
+    pub job_results_send: std::sync::mpsc::Sender<android_nfc::JobResult>,
+    /// Outcomes waiting to be drawn.
+    pub job_results: std::sync::mpsc::Receiver<android_nfc::JobResult>,
+    /// One line messages about what just happened, shown until the next screen change.
+    notes: Vec<String>,
     send: std::sync::mpsc::Sender<NfcCardCommand>,
     resp: std::sync::mpsc::Receiver<NfcCardResponse>,
     waiting_nfc_response: bool,
     nfc_response: Option<NfcCardResponse>,
+    /// Why the card library could not be started, if it could not.
+    startup_error: Option<String>,
 }
 
 impl DemoApp {
@@ -205,15 +299,59 @@ impl DemoApp {
         )
     }
 
+    /// Unwrap the device private key, for the calls that have to prove who this device is.
+    ///
+    /// The Keystore operation is local to the device, so it runs here rather than on the
+    /// network thread; everything that talks to the authority does not.
+    pub fn device_key_der(&self) -> Result<Zeroizing<Vec<u8>>, String> {
+        let settings = self
+            .settings
+            .as_ref()
+            .map_err(|_| "the app could not read its own settings".to_string())?;
+        let wrapped = settings
+            .device_key
+            .as_ref()
+            .ok_or("this device has no private key yet")?;
+        self.nfc
+            .unwrap_device_key(wrapped)
+            .map_err(|e| format!("the device key could not be opened: {e}"))
+    }
+
+    /// The installed certificate plus the device key, ready for a TLS identity.
+    pub fn identity_pem(&self) -> Result<Zeroizing<Vec<u8>>, String> {
+        let settings = self
+            .settings
+            .as_ref()
+            .map_err(|_| "the app could not read its own settings".to_string())?;
+        let key = self.device_key_der()?;
+        settings.identity_pem(key.as_slice())
+    }
+
+    /// Say something to the holder. Replaces the previous notes rather than accumulating.
+    pub fn note<S: Into<String>>(&mut self, message: S) {
+        let message = message.into();
+        log::info!("reporting to the holder: {message}");
+        self.notes.clear();
+        self.notes.push(message);
+    }
+
+    pub fn save_settings(&mut self) {
+        if let Err(e) = self.save_config() {
+            log::error!("unable to save the settings: {e}");
+            self.note("The change could not be saved to this device.");
+        }
+    }
+
     fn save_config(&self) -> Result<(), std::io::Error> {
         if let Some(p) = &self.local_storage {
             if let Ok(settings) = &self.settings {
                 let mut config = p.clone();
                 config.push(CONFIGURATION_FILE);
-                let encoded: Vec<u8> = toml::to_string_pretty(settings)
-                    .unwrap()
-                    .as_bytes()
-                    .to_vec();
+                let encoded = toml::to_string_pretty(settings)
+                    .map_err(|e| {
+                        std::io::Error::other(format!("settings could not be encoded: {e}"))
+                    })?
+                    .into_bytes();
                 let mut f = std::fs::File::create(&config)?;
                 use std::io::Write;
                 match f.write_all(&encoded) {
@@ -231,19 +369,28 @@ impl DemoApp {
         }
     }
 
+    /// Read the configuration, rebuilding it when it cannot be understood.
+    ///
+    /// The file is the app's own state, and the old behaviour was to `unwrap()` the UTF-8
+    /// conversion of it: one corrupt byte made every later launch crash. A file that cannot
+    /// be read is moved aside under a `.corrupt` name - so it can still be looked at, and so
+    /// the key inside it is not silently destroyed - and a fresh one is written.
     fn load_config(&mut self) {
-        if let Some(p) = &self.local_storage {
-            log::error!("Got local storage path: {}", p.display());
-            let mut config = p.clone();
-            config.push(CONFIGURATION_FILE);
-            let settings = if let Ok(false) = std::fs::exists(&config) {
-                let settings = AppConfig::default();
-                let encoded: Vec<u8> = toml::to_string_pretty(&settings)
-                    .unwrap()
-                    .as_bytes()
-                    .to_vec();
-                let f = std::fs::File::create(&config);
-                if let Ok(mut f) = f {
+        let Some(p) = self.local_storage.clone() else {
+            log::error!("NO LOCAL SETTINGS DIR?");
+            self.settings = Err(AppConfigError::NotLoaded);
+            return;
+        };
+        let mut config = p;
+        config.push(CONFIGURATION_FILE);
+
+        let fresh = || -> Result<AppConfig, AppConfigError> {
+            let settings = AppConfig::default();
+            let encoded = toml::to_string_pretty(&settings)
+                .map_err(|_| AppConfigError::UnableToCreate)?
+                .into_bytes();
+            match std::fs::File::create(&config) {
+                Ok(mut f) => {
                     use std::io::Write;
                     match f.write_all(&encoded) {
                         Ok(_l) => Ok(settings),
@@ -252,27 +399,72 @@ impl DemoApp {
                             Err(AppConfigError::UnableToCreate)
                         }
                     }
-                } else {
-                    log::error!("Unable to create config file2: {:?}", f);
+                }
+                Err(e) => {
+                    log::error!("Unable to create config file: {:?}", e);
                     Err(AppConfigError::UnableToCreate)
                 }
-            } else {
-                let f = std::fs::read(&config);
-                if let Ok(a) = f {
-                    let s = toml::from_str::<AppConfig>(str::from_utf8(&a).unwrap());
-                    if let Ok(s) = s {
-                        Ok(s)
-                    } else {
-                        Err(AppConfigError::Corrupt)
-                    }
-                } else {
-                    Err(AppConfigError::Corrupt)
-                }
-            };
-            self.settings = settings;
-        } else {
-            log::error!("NO LOCAL SETTINGS DIR?");
+            }
+        };
+
+        if !std::fs::exists(&config).unwrap_or(false) {
+            self.settings = fresh();
+            return;
         }
+
+        let read = match std::fs::read(&config) {
+            Ok(a) => a,
+            Err(e) => {
+                log::error!("the settings file could not be read: {e}");
+                self.settings = Err(AppConfigError::Corrupt(config.clone()));
+                return;
+            }
+        };
+        let parsed = std::str::from_utf8(&read)
+            .ok()
+            .and_then(|s| toml::from_str::<AppConfig>(s).ok());
+        self.settings = match parsed {
+            Some(settings) => {
+                let mut settings = settings;
+                // Migrate a key written in the clear by an older version of this app.
+                if settings.device_key.is_none() {
+                    if let Some(plaintext) = settings.cert_keypair.take() {
+                        match self.nfc.wrap_device_key(&plaintext) {
+                            Ok(wrapped) => {
+                                settings.device_key.replace(wrapped);
+                                log::info!("moved the device key into the android keystore");
+                                self.settings = Ok(settings);
+                                self.save_settings();
+                                return;
+                            }
+                            Err(e) => {
+                                // The plaintext key stays where it is rather than being
+                                // dropped: losing it would cost a re-enrolment, and the
+                                // failure to seal it is reported instead.
+                                log::error!("could not move the device key into the keystore: {e}");
+                                settings.cert_keypair.replace(plaintext);
+                            }
+                        }
+                    }
+                }
+                Ok(settings)
+            }
+            None => {
+                let aside = config.with_extension("corrupt");
+                match std::fs::rename(&config, &aside) {
+                    Ok(()) => {
+                        log::error!("the settings file was unreadable and has been set aside");
+                        let rebuilt = fresh();
+                        self.settings = rebuilt;
+                        Err(AppConfigError::Corrupt(aside))
+                    }
+                    Err(e) => {
+                        log::error!("the unreadable settings file could not be set aside: {e}");
+                        Err(AppConfigError::Corrupt(config.clone()))
+                    }
+                }
+            }
+        };
     }
 
     fn new(
@@ -281,21 +473,39 @@ impl DemoApp {
         send: std::sync::mpsc::Sender<NfcCardCommand>,
         resp: std::sync::mpsc::Receiver<NfcCardResponse>,
     ) -> Self {
+        let (job_results_send, job_results) = std::sync::mpsc::channel();
         let mut s = Self {
-            local_storage: options.android_app.unwrap().internal_data_path(),
+            local_storage: options
+                .android_app
+                .as_ref()
+                .and_then(|a| a.internal_data_path()),
             settings: Err(AppConfigError::NotLoaded),
             nfc,
-            test: String::new(),
+            provisioning: android_nfc::provisioning::Provisioning::bundled(),
+            job_results_send,
+            job_results,
+            notes: Vec::new(),
             send,
             resp,
             waiting_nfc_response: false,
             nfc_response: None,
+            startup_error: None,
         };
         s.load_config();
-        s.nfc.load_instance().expect("Failed to load instance");
-        s.nfc
-            .register_activity(NFC_KEY, NFC_KEY_OFFLINE)
-            .expect("Failed to register activity with NxpNfcLib");
+        // A failure here leaves the app usable enough to say what is wrong, rather than
+        // panicking on the way to the screen that would have explained it.
+        if let Err(e) = s.nfc.load_instance() {
+            log::error!("the card library could not be started: {e}");
+            s.startup_error = Some(format!("The card library could not be started: {e}"));
+        } else if let Err(e) = s.nfc.register_activity(NFC_KEY, NFC_KEY_OFFLINE) {
+            log::error!("the card library refused to register this activity: {e}");
+            s.startup_error = Some(format!(
+                "The card library did not accept this installation's registration key: {e}"
+            ));
+        }
+        if let Some(problem) = s.provisioning.problem() {
+            log::warn!("this build cannot reach an authority: {problem}");
+        }
         s
     }
 }
@@ -314,56 +524,119 @@ impl DemoApp {
 }
 
 impl eframe::App for DemoApp {
+    /// One screen at a time, saying what to do and then whether it worked.
+    ///
+    /// This used to print `Size 1: {pixels_per_point}`, the TapLinx version, a `{applications:x?}`
+    /// dump and the whole CSR as hex, which is the developer's view of the internals rather
+    /// than the holder's view of a task. Diagnostics are still available, folded away.
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(10));
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new(format!("Size 1: {}", ui.pixels_per_point()))
-                    .size(Self::font_size()),
-            );
-            let min_size = Self::min_size(ui);
+            ui.heading(egui::RichText::new("Rust IoT NFC").size(Self::font_size()));
+            ui.add_space(Self::min_size(ui).y);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if let Ok(resp) = self.resp.try_recv() {
                     self.waiting_nfc_response = false;
                     self.nfc_response.replace(resp);
                 }
-                let ver = self.nfc.get_version();
-                ui.label(format!("TAPLINX VERSION: {:#?}", ver));
-                android_nfc::handle_register(self, ui);
-                if let Some(client) = android_nfc::get_client(self) {
-                    if let Ok(Some(url)) = self.settings.as_ref().map(|a| a.server_url.clone()) {
-                        if ui.button("Check login").clicked() {
-                            let res = client.get(format!("https://{url}")).send();
-                            log::error!("Check returned {res:?}");
-                            if let Ok(r) = res {
-                                if let Ok(data) = r.bytes() {
-                                    let data = data.to_vec();
-                                    if let Ok(s) = str::from_utf8(&data) {
-                                        self.test = s.to_string();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ui.label(&self.test);
+
+                if let Some(error) = &self.startup_error {
+                    ui.colored_label(android_nfc::error_colour(), error.clone());
                 }
-                if ui.button("Check card").clicked() {
-                    self.nfc_response = None;
-                    if self.send.send(NfcCardCommand::BasicInfo).is_ok() {
-                        self.waiting_nfc_response = true;
-                    }
+
+                let notes = self.notes.clone();
+                for note in notes {
+                    ui.label(note);
                 }
-                if self.waiting_nfc_response {
-                    ui.label("Waiting for nfc tag");
+
+                if android_nfc::handle_register(self, ui) {
+                    // Registration is in progress; it owns the screen.
+                } else {
+                    self.main_screen(ui);
                 }
-                if let Some(resp) = &self.nfc_response {
-                    match resp {
-                        NfcCardResponse::BasicInfo { applications } => {
-                            ui.label(format!("Response is: {applications:x?}"));
-                        }
-                    }
-                }
+                self.diagnostics(ui);
             });
+        });
+    }
+}
+
+impl DemoApp {
+    /// The screen a holder sees when nothing is in progress.
+    fn main_screen(&mut self, ui: &mut egui::Ui) {
+        let server = self
+            .settings
+            .as_ref()
+            .ok()
+            .and_then(|s| s.server_url.clone());
+        let enrolled = self
+            .settings
+            .as_ref()
+            .ok()
+            .and_then(|s| s.certificate.clone())
+            .is_some();
+
+        ui.label(if enrolled {
+            "This device holds a certificate from the authority."
+        } else {
+            "This device does not hold a certificate yet."
+        });
+        match &server {
+            Some(server) => ui.label(format!("Authority: {server}")),
+            None => ui.label("No authority is configured on this device."),
+        };
+        if let Some(problem) = self.provisioning.problem() {
+            ui.colored_label(android_nfc::error_colour(), problem.to_string());
+        }
+        ui.add_space(Self::min_size(ui).y);
+
+        if ui.button("Read a card").clicked() {
+            self.nfc_response = None;
+            if self.send.send(NfcCardCommand::BasicInfo).is_ok() {
+                self.waiting_nfc_response = true;
+            } else {
+                self.note("The card reader is not available.");
+            }
+        }
+        // Registration normally arrives over the authority's deep link, but the holder still
+        // needs a way back to what is installed after leaving that screen.
+        if enrolled && server.is_some() {
+            if ui.button("Enrolment and connection").clicked() {
+                if let Some(server) = server.clone() {
+                    *lock(&android_nfc::RegisterData) =
+                        Some(android_nfc::RegistrationStep::CheckCertificate(server));
+                }
+            }
+        }
+        if self.waiting_nfc_response {
+            ui.label("Hold the card against the back of the phone.");
+        }
+        match &self.nfc_response {
+            Some(NfcCardResponse::BasicInfo { applications }) => {
+                if applications.is_empty() {
+                    ui.label("The card holds no applications.");
+                } else {
+                    ui.label(format!("Applications on the card: {}", applications.len()));
+                    for aid in applications {
+                        ui.label(format!("  {}", android_nfc::certificate::colon_hex(aid)));
+                    }
+                }
+            }
+            Some(NfcCardResponse::Failed { message }) => {
+                ui.colored_label(android_nfc::error_colour(), message.clone());
+            }
+            None => {}
+        }
+    }
+
+    /// The library version and similar, behind a header nobody has to open.
+    fn diagnostics(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(Self::min_size(ui).y);
+        ui.collapsing("Diagnostics", |ui| {
+            let ver = self.nfc.get_version();
+            match ver {
+                Ok(ver) => ui.label(format!("Card library version: {ver}")),
+                Err(_) => ui.label("Card library version: unavailable"),
+            };
         });
     }
 }

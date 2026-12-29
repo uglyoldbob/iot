@@ -518,63 +518,103 @@ expensive after cards are in wallets.
 
 *P0 - before any card is issued*
 
-- [ ] Remove `danger_accept_invalid_hostnames(true)` from the three clients built in
-      `nfc-desfire/src/android_nfc/mod.rs` (120, 208, 261). It disables the one check
-      that proves the phone is talking to its own authority, and the endpoint it
-      disables it against signs client certificates.
-- [ ] Trust the issuer explicitly instead of trusting the hostname check away: bundle
-      the issuing CA into the app at build time (`provisioning/issuer-ca.pem`, pulled in
-      with `include_str!`) and pin it. A private CA is invisible to the system trust
-      store, which is presumably why the flag was set in the first place.
-- [ ] Allow-list issuer hosts. `RegisterActivity` is `exported` on the custom scheme
-      `registerscheme` (`nfc-desfire/manifest.yaml:46`), so any page, QR code or app can
-      hand the phone an arbitrary URL, which is currently stored verbatim as
-      `settings.server_url`. Reject a host that is not provisioned.
-- [ ] Validate the certificate the authority sends back before storing it. Today the
-      response body of the status poll becomes `settings.certificate` with no parsing,
-      no serial check against the serial issued at submission, and no confirmation
-      screen. Render the fingerprint and require an explicit yes.
-- [ ] Stop writing the device private key to `config.toml` in the clear
-      (`AppConfig::cert_keypair`, `nfc-desfire/src/lib.rs:145`). Wrap it with a
-      non-exportable Android Keystore key, migrate the existing plaintext key on load,
-      and zeroize after use.
-- [ ] `android:allowBackup="false"` plus data-extraction rules, and drop
-      `WRITE_EXTERNAL_STORAGE` (`nfc-desfire/manifest.yaml:13`), which nothing uses and
-      which widens the reach of the file above.
-- [ ] Stop authenticating with the all-zero factory key. `DEFAULT_PICC_KEY`
-      (`desfire.rs:11`) is applied whenever the caller passes `None`, and `lib.rs:69`
-      does exactly that with `TWO_KEY_THREEDES` - the cipher suite the authority refuses
-      to issue. Make a missing key an error, and make a failed authentication terminal
-      instead of logging it and listing applications anyway.
-- [ ] Fix `make_keydata` (`desfire.rs:18`), which takes a `keytype` argument and never
-      reads it, always building `SecretKeySpec(_, "AES")`. A triple-DES key is therefore
-      labelled AES, and the type the tag is told to use disagrees with the key object it
-      is handed. Derive the JCE algorithm from the key type and check the length.
-- [ ] Authenticate to a key slot. The slot number is hardcoded `JValue::Int(0)`
-      (`desfire.rs:146`), so the fifteen application key slots in `card_applications`
-      have exactly one usable slot from the client.
+- [x] Removed `danger_accept_invalid_hostnames(true)` from the three clients built in
+      `nfc-desfire/src/android_nfc/mod.rs`. There is now one way to get an http client,
+      `Provisioning::client`, so there is no client that can be built without the pinning
+      and with hostname verification left off.
+- [x] Trust the issuer explicitly instead of trusting the hostname check away: the issuing
+      CA is bundled with `include_str!` from `nfc-desfire/provisioning/issuer-ca.pem` and is
+      the only trust anchor - `tls_built_in_root_certs(false)` removes the public bundle too,
+      so a certificate for the authority's hostname issued by a public CA is refused as well.
+      Both files ship as placeholders and an unprovisioned build **fails closed**: it makes no
+      request at all and shows the reason, rather than falling back to trusting whatever
+      answers. Note that `reqwest::Certificate::from_pem` does not parse anything on the
+      rustls backend (it defers to client construction), so each block is decoded with
+      `x509-cert` before it is accepted as an anchor.
+- [x] Allow-list issuer hosts. `provisioning/allowed_hosts.txt` is bundled the same way and
+      checked in `start_registration` before anything is written to the settings, so the
+      exported `registerscheme:` deep link can no longer choose the authority. Matching is
+      exact against the URL authority after `issuer_host()` has stripped scheme, path, query
+      and userinfo, so `pki.example.com.attacker.invalid` and
+      `https://pki.example.com@attacker.invalid/` are both seen for what they are.
+- [x] Validate the certificate the authority sends back before storing it
+      (`nfc-desfire/src/android_nfc/certificate.rs`): the response must parse, its serial
+      must be the one acknowledged at submission, and its `subjectPublicKeyInfo` must be the
+      public half of the device key - `reqwest::Identity::from_pem` accepts a certificate and
+      a key that have nothing to do with each other, which the test in that file asserts, so
+      the comparison has to be explicit. A poll that returns an error page is now "not
+      approved yet" rather than a stored certificate. The holder then sees subject, issuer,
+      serial, validity and the SHA-256 fingerprint and has to press *Install certificate*.
+- [x] Stopped writing the device private key to `config.toml` in the clear. It is sealed by a
+      non-exportable AES-GCM key generated inside `AndroidKeyStore`
+      (`nfc-desfire/src/android_nfc/keystore.rs`); the configuration holds alias, IV and
+      ciphertext, an existing plaintext key is wrapped on load, and the plaintext paths go
+      through `Zeroizing`. This needed `min_sdk_version` 23 (Keystore AES-GCM), which also
+      flips AGP's `useLegacyPackaging` default, so the *debug* APK stores its unstripped
+      native library uncompressed (67 MB -> 245 MB); the stripped release build is unaffected.
+- [x] `android:allowBackup="false"`, `res/xml/backup_rules.xml` and
+      `res/xml/data_extraction_rules.xml` (the last one is what governs device-to-device
+      transfer on API 31+, where `allowBackup` no longer applies), and
+      `WRITE_EXTERNAL_STORAGE` dropped from `nfc-desfire/manifest.yaml`. Verified in the
+      merged manifest inside the APK. **This one required changes to the `xbuild` fork**, not
+      just the app: `allow_backup`, `full_backup_content` and `data_extraction_rules` on
+      `apk::manifest::Application` (which is `deny_unknown_fields`) and a `res_dir` knob
+      mirroring `java_code_dir` in `xbuild`. See *Build dependencies* below.
+- [x] Stopped authenticating with the all-zero factory key. `DEFAULT_PICC_KEY` is gone, and
+      `CardTrait::authenticate` takes the key and the slot it belongs to; a failed
+      authentication is terminal and is reported to the holder instead of being logged and
+      followed by listing applications. The consequence is deliberate and worth stating: the
+      authority still has no way to hand a phone an application key, so *Read a card* now
+      says it cannot authenticate rather than reading a card that has its factory key
+      unchanged. That is the per-card key material item under P2, not something to paper over
+      with zeros.
+- [x] Fixed `make_keydata`, which now takes the key type as a value rather than a `JObject`
+      it ignored: the `SecretKeySpec` is labelled from the key type's JCE algorithm
+      (`AES` or `DESede`) and the key length is checked against it. The table of types is
+      `nfc-desfire/src/android_nfc/keytypes.rs`, the client copy of the authority's
+      `src/applets/desfire/keytypes.rs` contract, with the drift tests that module asks for.
+- [x] Authenticate to a key slot: `slot` is threaded through `CardTrait::authenticate` to
+      the library's `authenticate(int, ...)` instead of the hardcoded `JValue::Int(0)`.
+
+*Android client pass (2026-12-29):* the P0 items above and the P1 items below are done in
+the app, the `CardType` name drift under P2 is fixed, and nothing here changes the authority.
+21 tests came with the change (`keytypes`, `provisioning`, `certificate`) plus the card type
+table tests in `android_nfc/mod.rs`. The crate cannot be compiled for the host at all (`jni`
+is an android-only dependency and `mod android_nfc` is unconditional), so the
+platform-independent modules were verified by including them verbatim in a throwaway host
+crate, and the `CARD_TYPES` table was diffed against `javap` on `classes.jar` inside the
+shipped AAR: 61 names, matching in both directions.
+
+**Build dependencies this introduces.** `nfc-desfire` now needs the fork of
+`https://github.com/uglyoldbob/xbuild` to carry the manifest attributes and `res_dir`
+above; as of this pass those are uncommitted local changes in the fork checkout, so a build
+against upstream (or a fresh clone of the fork) fails on `deny_unknown_fields` until they are
+committed and pushed.
 
 *P1 - usable by someone who did not write it*
 
-- [ ] Replace the developer chrome in `nfc-desfire/src/lib.rs:316-368` with task
-      oriented screens. It currently shows `Size 1: {pixels_per_point}`, the TapLinx
-      version, `{applications:x?}`, and a hex dump of the whole CSR PEM
-      (`android_nfc/mod.rs:203`). Say what to do, then say whether it worked.
-- [ ] Get network and key generation off the UI thread. `reqwest::blocking` runs inside
-      `eframe::App::update` (`lib.rs:336`, `mod.rs:219`, `mod.rs:265`), which is an
-      application-not-responding dialog waiting to happen.
-- [ ] Issue device keys as ECDSA P-384 rather than RSA-4096 (`mod.rs:63`). The
-      authority already accepts `ecdsa-with-SHA384`, and a 4096 bit RSA key on a phone
-      is the reason the UI has to apologise with "this will take a while".
-- [ ] Stop using panics as control flow: 43 `unwrap()`/`expect()` call sites, including
-      inside the JNI tag callback `notifyOnTag`, where a panic kills the app mid-tap, and
-      `load_config`'s `str::from_utf8(...).unwrap()` (`lib.rs:262`), where one corrupt
-      byte makes every launch crash. A bad config should be set aside and rebuilt.
-- [ ] Use the log levels that exist. Everything is `log::error!` with the filter set to
-      `Error`, so a real fault is indistinguishable from status chatter, and card and
-      server data go to logcat. `RUST_BACKTRACE=full` is set unconditionally.
-- [ ] `decode_hex` (`mod.rs:102`) slices `&s[i..i + 2]` and panics on odd-length input,
-      which is a server-controlled string.
+- [x] Replaced the developer chrome with one screen per step: what the device's state is,
+      the action for that state, and the outcome in the holder's terms. `pixels_per_point` is
+      gone, the CSR is never rendered, the TapLinx version moved into a collapsed
+      *Diagnostics* header, and application ids are printed as AIDs rather than `{:#?}`.
+- [x] Got network and key generation off the UI thread. Requests go to a worker thread as a
+      `Job` and come back as a `JobResult` that the next frame applies; `reqwest::blocking`
+      is no longer called from `eframe::App::update`.
+- [x] Issue device keys as ECDSA P-384 (`rcgen::PKCS_ECDSA_P384_SHA384`) rather than
+      RSA-4096. The "this will take a while" apology is gone with it, along with the `rsa`,
+      `rand` and `rand_chacha` dependencies that existed only to generate that key.
+- [x] Stopped using panics as control flow. The two named hazards are closed: `notifyOnTag`
+      runs inside `catch_unwind` so a bug cannot take the app down mid-tap (and reports a
+      failure to the screen instead), and a `config.toml` that cannot be read is renamed to
+      `config.corrupt` and rebuilt rather than crashing every launch. Production code is down
+      from 43 `unwrap()`/`expect()` sites to two, both JVM bootstrap in `Java::make` where
+      there is no way to carry on anyway.
+- [x] Used the log levels that exist: `Info` in debug builds and `Warn` in release, real
+      faults at `error!`, and card, certificate and server payloads no longer written to
+      logcat (serials and counts instead). `RUST_BACKTRACE=full` is only set for debug builds.
+- [x] `decode_hex` validates the whole string before indexing it and returns a `HexError`
+      instead of panicking on odd length, non-hex digits, or a multi byte character landing
+      on a slice boundary.
 
 *P2 - enterprise grade*
 
@@ -584,6 +624,14 @@ expensive after cards are in wallets.
       `getNTAG424DNA`. The Rust enum also drifted from the Java enum it mirrors
       (`Ntag210` against `NTag210`, `PlusEv1Sl0` against `PlusEV1SL0`), so most names
       could not match even if they were handled.
+      *Half done (2026-12-29):* the drift is gone - `CARD_TYPES` in `android_nfc/mod.rs`
+      pairs all 61 `com.nxp.nfclib.CardType` constants with a Rust variant in both
+      directions, checked against `javap` on the shipped `classes.jar`, with variants added
+      for the names the enum was missing (`MifareDUOX`, `NTagXDNA`, `ICode3`, `ICode3TT`,
+      `NTagI2C1K`) and `MifareClassicV2` corrected to `MifareClassicEv1`. EV2, EV3 and EV3C
+      are now readable, because those interfaces extend `IDESFireEV1`. `DESFireLight` and
+      the NTAG DNA parts are still refused by name rather than mishandled: `IDESFireLight`
+      and `INTAG424DNA` do not extend `IDESFireEV1`, so they need wrappers of their own.
 - [ ] Implement the operations that make a card, not just read one: `createApplication`,
       `deleteApplication`, `createFile`, `readData`, `writeData`, `getValue`, `credit`,
       `debit`, `changeFileSettings`, `getFileSettings`, `changeKey`, `format`,
@@ -618,3 +666,8 @@ expensive after cards are in wallets.
       `THREE_KEY_THREEDES`, `AES128`, `AES256`, `UNKNOWN`, and the client currently
       invents a fifth (`"AES"` reaches `get_static_field` and can only fail). The
       mapping belongs in `cert-common`, which both sides already depend on.
+      *Client half done (2026-12-29):* the client can no longer invent a name - it takes a
+      `CardKeyType` and asks it for the library constant and the JCE algorithm, from
+      `nfc-desfire/src/android_nfc/keytypes.rs`, a checked copy of the authority's
+      `src/applets/desfire/keytypes.rs` `CONTRACT`. Moving both to `cert-common` is still the
+      point; that is a second repository.

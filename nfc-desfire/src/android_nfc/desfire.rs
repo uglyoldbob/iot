@@ -1,25 +1,45 @@
 //! Desfire related cards
 
+use super::keytypes::{CardKeyAuth, CardKeyType};
 use jni::objects::{JObject, JValue};
+use std::io;
 
 pub struct Ev1 {
     /// This is the com/nxp/nfclib/desfire/IDESFireEV1 object
     inner: jni::objects::GlobalRef,
 }
 
-/// The default encryption key for the entire card
-static DEFAULT_PICC_KEY: &[u8] = &[0; 16];
+/// The application selected when the caller does not name one: the PICC master
+/// application, which is what `getApplicationIDs` reads.
+pub const PICC_AID: [u8; 3] = [0, 0, 0];
 
 impl Ev1 {
     pub fn new(g: jni::objects::GlobalRef) -> Self {
         Self { inner: g }
     }
 
-    fn make_keydata<'a, 'b>(
-        env: &'a mut jni::JNIEnv<'b>,
-        keytype: &jni::objects::JObject<'a>,
+    /// Build the `com.nxp.nfclib.defaultimpl.KeyData` the library expects.
+    ///
+    /// The `SecretKeySpec` has to be labelled with the JCE algorithm that matches both the
+    /// key length and the `KeyType` handed to `authenticate`. Labelling every key `AES` -
+    /// which is what this function used to do while ignoring its `keytype` argument - makes
+    /// a triple DES key into an object the tag has been told is something else.
+    fn make_keydata<'b>(
+        env: &mut jni::JNIEnv<'b>,
+        keytype: CardKeyType,
         key: &[u8],
-    ) -> Result<jni::objects::JObject<'b>, std::io::Error> {
+    ) -> Result<JObject<'b>, io::Error> {
+        if key.len() != keytype.length() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} keys are {} bytes, got {}",
+                    keytype.as_str(),
+                    keytype.length(),
+                    key.len()
+                ),
+            ));
+        }
         let keydata_obj = env
             .new_object("com/nxp/nfclib/defaultimpl/KeyData", "()V", &[])
             .map_err(|e| super::jerr(env, e))?;
@@ -29,15 +49,16 @@ impl Ev1 {
         let secret_key_class = env
             .find_class("javax/crypto/spec/SecretKeySpec")
             .map_err(|e| super::jerr(env, e))?;
-        let aes_str = env.new_string("AES");
-        let aes_str = aes_str.map_err(|e| super::jerr(env, e))?;
+        let algorithm = env
+            .new_string(keytype.jce_algorithm())
+            .map_err(|e| super::jerr(env, e))?;
         let secret_key_obj = env
             .new_object(
                 secret_key_class,
                 "([BLjava/lang/String;)V",
                 &[
                     JValue::Object(&JObject::from(key_array)),
-                    JValue::Object(&aes_str.into()),
+                    JValue::Object(&algorithm.into()),
                 ],
             )
             .map_err(|e| super::jerr(env, e))?;
@@ -57,8 +78,14 @@ impl super::CardTrait for Ev1 {
         &self,
         env: &mut jni::JNIEnv,
         app: Option<&[u8]>,
-    ) -> Result<(), std::io::Error> {
-        let app = app.unwrap_or(&[0; 3]);
+    ) -> Result<(), io::Error> {
+        let app = app.unwrap_or(&PICC_AID);
+        if app.len() != 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("DESFire application ids are 3 bytes, got {}", app.len()),
+            ));
+        }
         let picc_aid = env
             .byte_array_from_slice(app)
             .map_err(|e| super::jerr(env, e))?;
@@ -73,7 +100,7 @@ impl super::CardTrait for Ev1 {
         Ok(())
     }
 
-    fn list_applications(&self, env: &mut jni::JNIEnv) -> Result<Vec<Vec<u8>>, std::io::Error> {
+    fn list_applications(&self, env: &mut jni::JNIEnv) -> Result<Vec<Vec<u8>>, io::Error> {
         let result = env
             .call_method(
                 self.inner.as_obj(),
@@ -110,19 +137,18 @@ impl super::CardTrait for Ev1 {
     fn authenticate(
         &self,
         env: &mut jni::JNIEnv,
-        auth: &str,
-        keytype: &str,
-        key: Option<&[u8]>,
-    ) -> Result<(), std::io::Error> {
-        let key = key.unwrap_or(DEFAULT_PICC_KEY);
-
+        auth: CardKeyAuth,
+        keytype: CardKeyType,
+        slot: u8,
+        key: &[u8],
+    ) -> Result<(), io::Error> {
         let auth_type_class = env
             .find_class("com/nxp/nfclib/desfire/IDESFireEV1$AuthType")
             .map_err(|e| super::jerr(env, e))?;
         let aes = env
             .get_static_field(
                 auth_type_class,
-                auth,
+                auth.as_str(),
                 "Lcom/nxp/nfclib/desfire/IDESFireEV1$AuthType;",
             )
             .map_err(|e| super::jerr(env, e))?
@@ -132,21 +158,27 @@ impl super::CardTrait for Ev1 {
         let key_type_class = env
             .find_class("com/nxp/nfclib/KeyType")
             .map_err(|e| super::jerr(env, e))?;
-        let keytype = env
-            .get_static_field(key_type_class, keytype, "Lcom/nxp/nfclib/KeyType;")
+        // `keytype.nxp_key_type()`, never the name the authority stores: `KeyType` has no
+        // constant called `AES`, and used to be looked up under it.
+        let jkeytype = env
+            .get_static_field(
+                key_type_class,
+                keytype.nxp_key_type(),
+                "Lcom/nxp/nfclib/KeyType;",
+            )
             .map_err(|e| super::jerr(env, e))?
             .l()
             .map_err(|e| super::jerr(env, e))?;
 
-        let key = Self::make_keydata(env, &keytype, key)?;
+        let keydata = Self::make_keydata(env, keytype, key)?;
 
         env.call_method(self.inner.as_obj(),
-            "authenticate", 
-            "(ILcom/nxp/nfclib/desfire/IDESFireEV1$AuthType;Lcom/nxp/nfclib/KeyType;Lcom/nxp/nfclib/interfaces/IKeyData;)V", 
-            &[jni::objects::JValue::Int(0),
+            "authenticate",
+            "(ILcom/nxp/nfclib/desfire/IDESFireEV1$AuthType;Lcom/nxp/nfclib/KeyType;Lcom/nxp/nfclib/interfaces/IKeyData;)V",
+            &[jni::objects::JValue::Int(slot as i32),
                 jni::objects::JValue::Object(&aes),
-                jni::objects::JValue::Object(&keytype),
-                jni::objects::JValue::Object(&key),
+                jni::objects::JValue::Object(&jkeytype),
+                jni::objects::JValue::Object(&keydata),
             ]).map_err(|e| super::jerr(env, e))?;
         Ok(())
     }

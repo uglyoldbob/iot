@@ -1,16 +1,21 @@
 android:
   aars: [libs/NxpNfcAndroidLib-release-protected]
   java_code_dir: java
+  # res/xml: the backup and device-to-device transfer rules below.
+  res_dir: res
   dependencies: [
     com.google.firebase:firebase-core:21.1.1
   ]
   gradle: true
   manifest:
     package: "com.uglyoldbob.RustIotNfc"
+    sdk:
+      # 23 is the first API level with AES-GCM in the Android Keystore, which is what seals
+      # the device private key.
+      min_sdk_version: 23
     uses_permission: [
       name: android.permission.NFC,
       name: android.permission.INTERNET,
-      name: android.permission.WRITE_EXTERNAL_STORAGE,
       name: android.permission.ACCESS_NETWORK_STATE,
       name: android.permission.READ_DEVICE_CONFIG,
     ]
@@ -19,10 +24,15 @@ android:
     ]
     xmlns_tools: 'http://schemas.android.com/tools'
     application:
-      tools_replace: 'android:label'
+      tools_replace: 'android:label,android:allowBackup'
       theme: '@android:style/Theme.NoTitleBar.Fullscreen'
       label: "Rust Iot NFC"
       has_code: true
+      # The internal data directory holds the device certificate, the authority host and the
+      # wrapped device key. Nothing in it may be restored onto another device.
+      allow_backup: false
+      full_backup_content: '@xml/backup_rules'
+      data_extraction_rules: '@xml/data_extraction_rules'
       meta_data: [
         { name: android:name, value: android.app.lib_name},
         { name: android:value, value: rust_iot_nfc},

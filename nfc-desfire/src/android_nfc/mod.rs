@@ -1,35 +1,103 @@
 use ::jni::objects::GlobalRef;
-use ::jni::sys::_jobject;
+use eframe::egui;
 #[cfg(target_os = "android")]
 use egui_winit::winit;
 use jni_min_helper::*;
-use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
 use winit::platform::android::activity::AndroidApp;
+use zeroize::Zeroizing;
 
+pub mod certificate;
 mod desfire;
+pub mod keystore;
+pub mod keytypes;
+pub mod provisioning;
 
+use certificate::CertSummary;
+use keytypes::{CardKeyAuth, CardKeyType};
+use provisioning::{issuer_host, Provisioning};
+
+/// Where registration has got to.
+///
+/// The states are the screens of the flow: nothing is stored in the configuration at a
+/// transition the holder has not seen, and the two steps that touch the network
+/// ([`RegistrationStep::Submitting`] and [`RegistrationStep::CheckingStatus`]) hold no work
+/// of their own because the work happens on a worker thread.
 pub enum RegistrationStep {
+    /// Registration could not go ahead; the string is the reason to show the holder.
+    Refused(String),
+    /// A deep link named an authority this build is willing to talk to.
     GotUrl(String),
+    /// Asking who the device belongs to.
     GettingUserInput {
         name: String,
         email: String,
         phone: String,
         url: String,
     },
+    /// Working out whether this device already holds a certificate.
     CheckCertificate(String),
+    /// Generating the device key pair and its request.
     CreatingCsr,
+    /// The request exists; the key is sealed and it is about to be sent.
     SubmitCsr {
         url: String,
         csr: String,
-        pkey: Vec<u8>,
+        pkey: Zeroizing<Vec<u8>>,
         name: String,
         email: String,
         phone: String,
     },
+    /// The request is with the authority.
+    Submitting(String),
+    /// Submitted; waiting for an operator to approve it.
     WaitingForApproval(String),
+    /// Asking the authority whether the certificate has been issued.
+    CheckingStatus(String),
+    /// The authority returned a certificate. Nothing is installed until the holder says so.
+    ConfirmCertificate {
+        url: String,
+        summary: Box<CertSummary>,
+    },
+    /// A certificate is installed.
     AlreadyRegistered,
+}
+
+/// A piece of work for the network thread.
+///
+/// Everything here is owned by the job, including key material, so the UI thread never
+/// blocks on a request: `reqwest::blocking` used to be called from inside
+/// `eframe::App::update`, which is an application-not-responding dialog waiting to happen.
+pub enum Job {
+    SubmitCsr {
+        url: String,
+        csr: String,
+        name: String,
+        email: String,
+        phone: String,
+    },
+    CheckStatus {
+        url: String,
+        serial: Vec<u8>,
+        /// The device private key, needed to prove the returned certificate is ours.
+        key_der: Zeroizing<Vec<u8>>,
+    },
+    /// Prove the installed certificate and key actually work against the authority.
+    Ping {
+        url: String,
+        identity_pem: Zeroizing<Vec<u8>>,
+    },
+}
+
+/// What a [`Job`] came back with.
+pub enum JobResult {
+    /// `Ok(serial)` is the serial the authority issued the request under.
+    Submitted(Result<Vec<u8>, String>),
+    /// `Ok(None)` means the request is still waiting for approval.
+    Status(Result<Option<CertSummary>, String>),
+    Ping(Result<String, String>),
 }
 
 lazy_static::lazy_static! {
@@ -38,72 +106,148 @@ lazy_static::lazy_static! {
     pub static ref RegisterData : Arc<Mutex<Option<RegistrationStep>>> = Arc::new(Mutex::new(None));
 }
 
-fn get_context<'a>() -> Result<jni::objects::JObject<'a>, std::io::Error> {
-    let mut ac = Application.lock().unwrap();
-    let ac: Option<&mut AndroidApp> = ac.as_mut();
-    if let Some(ac) = ac {
-        let context = unsafe {
-            jni::objects::JObject::from_raw(ac.activity_as_ptr() as *mut jni::sys::_jobject)
-        };
-        Ok(context)
-    } else {
-        Err(std::io::Error::other("Context not created yet"))
-    }
+/// Lock one of the process wide statics above.
+///
+/// A poisoned lock means some earlier operation panicked while holding it; the state behind
+/// it is still the state the app has to carry on from, and panicking here would turn one
+/// failure into a crash loop.
+fn lock<T>(m: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The colour a message is drawn in when it reports a failure to the holder.
+pub fn error_colour() -> egui::Color32 {
+    egui::Color32::from_rgb(200, 80, 80)
+}
+
+/// Hand the registration deep link to the flow.
+///
+/// `RegisterActivity` is `exported` on the custom `registerscheme:` uri, so any page, QR
+/// code or application on the device can arrive here with any host. It used to be stored
+/// verbatim as the authority to register against. Only a host named in
+/// `provisioning/allowed_hosts.txt` gets further, and the refusal says why.
 pub fn start_registration(url: String) {
-    let mut rd = RegisterData.lock().unwrap();
-    rd.replace(RegistrationStep::GotUrl(url));
+    let provisioning = Provisioning::bundled();
+    let host = url.strip_prefix("registerscheme://").unwrap_or(&url);
+    let step = match provisioning.problem() {
+        Some(problem) => {
+            log::warn!("refusing registration, this build is not provisioned: {problem}");
+            RegistrationStep::Refused(problem.to_string())
+        }
+        None => match issuer_host(host) {
+            Some(host) if provisioning.allows(&host) => {
+                log::info!("registering against the provisioned issuer {host}");
+                RegistrationStep::GotUrl(host)
+            }
+            Some(host) => {
+                log::warn!("refusing registration against unprovisioned host {host}");
+                RegistrationStep::Refused(format!(
+                    "{host} is not this build's certificate authority. Registration was \
+                     refused; nothing was stored."
+                ))
+            }
+            None => {
+                log::warn!("refusing registration with an unusable host");
+                RegistrationStep::Refused(
+                    "the registration link did not name a usable host".to_string(),
+                )
+            }
+        },
+    };
+    *lock(&RegisterData) = Some(step);
 }
 
-fn generate_keypair() -> (rcgen::KeyPair, zeroize::Zeroizing<Vec<u8>>) {
-    use pkcs8::EncodePrivateKey;
-    use rand::rngs::OsRng;
-    let mut rng = OsRng;
-    let private_key = rsa::RsaPrivateKey::new(&mut rng, 4096).unwrap();
-    let private_key_der = private_key.to_pkcs8_der().unwrap();
-    let pkey = zeroize::Zeroizing::new(private_key_der.as_bytes().to_vec());
-    let key_pair = rcgen::KeyPair::try_from(private_key_der.as_bytes()).unwrap();
-    (key_pair, pkey)
+/// The device key pair for a new registration.
+///
+/// ECDSA P-384. The prototype generated RSA-4096 on the phone, which takes long enough that
+/// the UI had to apologise with "this will take a while", and buys nothing over the
+/// elliptic curve suite the authority already accepts (ecdsa-with-SHA384).
+fn generate_keypair() -> Result<(rcgen::KeyPair, Zeroizing<Vec<u8>>), String> {
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| format!("unable to generate the device key: {e}"))?;
+    let der = key_pair.serialize_der();
+    Ok((key_pair, Zeroizing::new(der)))
 }
 
 fn generate_csr(action: String, name: String, email: String, phone: String) {
-    let mut params = rcgen::CertificateParams::new(vec![name.clone()]).unwrap();
+    let step = match build_csr(&name) {
+        Ok((csr, pkey)) => RegistrationStep::SubmitCsr {
+            url: action,
+            csr,
+            pkey,
+            name,
+            email,
+            phone,
+        },
+        Err(e) => {
+            log::error!("unable to prepare the certificate request: {e}");
+            RegistrationStep::Refused(e)
+        }
+    };
+    *lock(&RegisterData) = Some(step);
+}
+
+/// The request itself, separated from the thread that runs it so it can be tested.
+fn build_csr(name: &str) -> Result<(String, Zeroizing<Vec<u8>>), String> {
+    let (key_pair, pkey) = generate_keypair()?;
+    let mut params = rcgen::CertificateParams::new(vec![name.to_string()])
+        .map_err(|e| format!("unable to build the certificate request: {e}"))?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, &name);
+        .push(rcgen::DnType::CommonName, name);
+    // The request is self-signed with the subject key, so the suite is the key pair's own:
+    // ECDSA P-384 with SHA-384, which is what the authority accepts for issuance.
     params.not_before = time::OffsetDateTime::now_utc();
     params.not_after = params.not_before + time::Duration::days(30);
-    //params.custom_extensions.append(&mut extensions);
-    use rand::rngs::OsRng;
-    use rand::RngCore;
-    let mut rng = OsRng;
-    let mut sn = [0u8; 20];
-    rng.fill_bytes(&mut sn);
-    let keypair = generate_keypair();
     let req = params
-        .serialize_request(&keypair.0)
-        .expect("Failed to generate csr");
-    //req.params.serial_number = Some(rcgen::SerialNumber::from_slice(&sn));
-    let der = req.pem().expect("Failed to build pem for csr");
-    let mut rd = RegisterData.lock().unwrap();
-    rd.replace(RegistrationStep::SubmitCsr {
-        url: action,
-        csr: der,
-        pkey: keypair.1.to_vec(),
-        name,
-        email,
-        phone,
-    });
+        .serialize_request(&key_pair)
+        .map_err(|e| format!("unable to sign the certificate request: {e}"))?;
+    let der = req
+        .pem()
+        .map_err(|e| format!("unable to encode the certificate request: {e}"))?;
+    Ok((der, pkey))
 }
 
-/// Decode a hex string to a vec of bytes
-pub fn decode_hex(s: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
-        .collect()
+/// An error out of [`decode_hex`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum HexError {
+    /// Hex comes two characters to a byte.
+    OddLength,
+    /// A character that is not a hex digit.
+    Invalid(char),
+}
+
+impl std::fmt::Display for HexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HexError::OddLength => write!(f, "hex string has an odd number of characters"),
+            HexError::Invalid(c) => write!(f, "{c:?} is not a hex digit"),
+        }
+    }
+}
+
+/// Decode a hex string to a vec of bytes.
+///
+/// The input is server controlled: it is the serial the authority acknowledged, and it
+/// arrives in a response body. The old implementation sliced `&s[i..i + 2]` two characters
+/// at a time, so an odd length - or a multi byte character landing on a boundary - panicked
+/// inside the registration flow.
+pub fn decode_hex(s: &str) -> Result<Vec<u8>, HexError> {
+    if s.len() % 2 != 0 {
+        return Err(HexError::OddLength);
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks(2) {
+        let hi = char::from(pair[0])
+            .to_digit(16)
+            .ok_or(HexError::Invalid(char::from(pair[0])))?;
+        let lo = char::from(pair[1])
+            .to_digit(16)
+            .ok_or(HexError::Invalid(char::from(pair[1])))?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Ok(out)
 }
 
 /// Encode a vec of bytes to a hex string with no separators
@@ -112,188 +256,492 @@ pub fn encode_hex(d: &[u8]) -> String {
     serhex.join("")
 }
 
-pub fn get_client(app: &super::DemoApp) -> Option<reqwest::blocking::Client> {
-    if let Ok(settings) = &app.settings {
-        if let Some(id) = settings.get_identity() {
-            let client = reqwest::blocking::ClientBuilder::new().identity(id);
-            if let Ok(client) = client
-                .danger_accept_invalid_hostnames(true)
-                .use_rustls_tls()
-                .build()
+/// Run a job on a worker thread, sending the outcome back to the application.
+///
+/// Every request goes through the pinned client built from this build's provisioning, so
+/// there is no path to the network that accepts an unverified server.
+pub(crate) fn dispatch(
+    provisioning: &Provisioning,
+    results: &std::sync::mpsc::Sender<JobResult>,
+    job: Job,
+) {
+    let provisioning = provisioning.clone();
+    let results = results.clone();
+    let started = std::thread::Builder::new()
+        .name("nfc-enrollment".to_string())
+        .spawn(move || {
+            let result = run_job(&provisioning, job);
+            if results.send(result).is_err() {
+                log::warn!("the application went away before a request could be reported");
+            }
+        });
+    if let Err(e) = started {
+        log::error!("unable to start the request thread: {e}");
+    }
+}
+
+/// The blocking half of enrollment. Runs on a worker thread, never on the UI thread.
+fn run_job(provisioning: &Provisioning, job: Job) -> JobResult {
+    match job {
+        Job::SubmitCsr {
+            url,
+            csr,
+            name,
+            email,
+            phone,
+        } => {
+            let client = match provisioning.client(reqwest::blocking::ClientBuilder::new()) {
+                Ok(c) => c,
+                Err(e) => return JobResult::Submitted(Err(e)),
+            };
+            let mut form = std::collections::HashMap::new();
+            form.insert("csr", csr);
+            form.insert("name", name);
+            form.insert("email", email);
+            form.insert("phone", phone);
+            form.insert("smartcard", "1".to_string());
+            match client
+                .post(format!("https://{url}?action=register_android"))
+                .form(&form)
+                .send()
             {
-                return Some(client);
+                Err(e) => JobResult::Submitted(Err(format!("could not reach the authority: {e}"))),
+                Ok(response) => {
+                    log::debug!("the authority answered the request with a status");
+                    match response.bytes() {
+                        Err(e) => JobResult::Submitted(Err(format!(
+                            "the authority did not send a complete answer: {e}"
+                        ))),
+                        Ok(body) => {
+                            let body = String::from_utf8_lossy(&body).into_owned();
+                            // The answer is `serial=<hex>`; anything else, including a
+                            // plausible looking error page, is a failure to submit.
+                            let parsed = url_encoded_data::UrlEncodedData::parse_str(&body);
+                            let serials = parsed.get("serial");
+                            match serials.as_ref().and_then(|s| s.first()) {
+                                Some(serial) => match decode_hex(serial) {
+                                    Ok(serial) if !serial.is_empty() => {
+                                        log::info!("request submitted under a new serial");
+                                        JobResult::Submitted(Ok(serial))
+                                    }
+                                    Ok(_) => JobResult::Submitted(Err(
+                                        "the authority acknowledged an empty serial".to_string(),
+                                    )),
+                                    Err(e) => JobResult::Submitted(Err(format!(
+                                        "the serial the authority returned is not usable: {e}"
+                                    ))),
+                                },
+                                None => JobResult::Submitted(Err(
+                                    "the authority did not acknowledge the request".to_string(),
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Job::CheckStatus {
+            url,
+            serial,
+            key_der,
+        } => {
+            let client = match provisioning.client(reqwest::blocking::ClientBuilder::new()) {
+                Ok(c) => c,
+                Err(e) => return JobResult::Status(Err(e)),
+            };
+            let request = format!(
+                "https://{url}?action=register_android&check=1&type=pem&serial={}",
+                encode_hex(&serial)
+            );
+            match client.get(request).send() {
+                Err(e) => JobResult::Status(Err(format!("could not reach the authority: {e}"))),
+                Ok(response) => match response.bytes() {
+                    Err(e) => JobResult::Status(Err(format!(
+                        "the authority did not send a complete answer: {e}"
+                    ))),
+                    Ok(body) => {
+                        let body = String::from_utf8_lossy(&body).into_owned();
+                        // Not approved yet is a normal answer to a poll, and the text of an
+                        // error page must not be mistaken for a certificate.
+                        if !body.contains("-----BEGIN CERTIFICATE-----") {
+                            log::debug!("the request has not been approved yet");
+                            return JobResult::Status(Ok(None));
+                        }
+                        match certificate::validate(&body, &serial, &key_der) {
+                            Ok(summary) => JobResult::Status(Ok(Some(summary))),
+                            Err(e) => {
+                                log::warn!("refusing the certificate the authority returned");
+                                JobResult::Status(Err(e))
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Job::Ping { url, identity_pem } => {
+            let identity = match reqwest::Identity::from_pem(identity_pem.as_slice()) {
+                Ok(i) => i,
+                Err(_) => {
+                    return JobResult::Ping(Err(
+                        "the installed certificate and key cannot be used together".to_string(),
+                    ))
+                }
+            };
+            let client = match provisioning
+                .client(reqwest::blocking::ClientBuilder::new().identity(identity))
+            {
+                Ok(c) => c,
+                Err(e) => return JobResult::Ping(Err(e)),
+            };
+            log::info!("checking the installed credential against the authority");
+            match client.get(format!("https://{url}")).send() {
+                Err(e) => JobResult::Ping(Err(format!("could not reach the authority: {e}"))),
+                Ok(response) => {
+                    let status = response.status();
+                    JobResult::Ping(Ok(format!("the authority answered with {status}")))
+                }
             }
         }
     }
-    None
 }
 
+/// Draw the current registration state and advance it.
+///
+/// Returns whether registration is in progress at all.
 pub fn handle_register(app: &mut super::DemoApp, ui: &mut eframe::egui::Ui) -> bool {
-    let mut rd = RegisterData.lock().unwrap();
-    let rd = rd.as_mut();
-    if let Some(a) = rd {
-        match a {
-            RegistrationStep::GotUrl(b) => {
-                let mut save_config = false;
-                if let Some(c) = b.strip_prefix("registerscheme://") {
-                    let c2 = c.to_owned();
-                    log::error!("Need to register with {c}");
-                    *a = RegistrationStep::CheckCertificate(c.to_string());
-                    let settings = app.settings.as_mut().expect("No settings found");
-                    settings.server_url.replace(c2);
-                    save_config = true;
-                }
-                if save_config {
-                    app.save_config().expect("Failed to save config");
-                }
-            }
-            RegistrationStep::GettingUserInput {
-                name,
-                email,
-                phone,
-                url,
-            } => {
-                ui.label("NAME:");
-                ui.text_edit_singleline(name);
-                ui.label("EMAIL:");
-                ui.text_edit_singleline(email);
-                ui.label("PHONE:");
-                ui.text_edit_singleline(phone);
-                let url2 = url.to_string();
-                let name2 = name.to_string();
-                let email2 = email.to_string();
-                let phone2 = phone.to_string();
-                if ui.button("SUBMIT").clicked() {
-                    std::thread::spawn(|| {
-                        generate_csr(url2, name2, email2, phone2);
-                    });
-                    *a = RegistrationStep::CreatingCsr;
+    let mut rd = lock(&RegisterData);
+    let Some(a) = rd.as_mut() else {
+        return false;
+    };
+
+    // Anything the worker thread finished since the last frame, applied before drawing.
+    while let Ok(result) = app.job_results.try_recv() {
+        match result {
+            JobResult::Submitted(res) => {
+                if let RegistrationStep::Submitting(url) = a {
+                    let url = url.clone();
+                    match res {
+                        Ok(serial) => {
+                            if let Ok(settings) = app.settings.as_mut() {
+                                settings.cert_serial.replace(serial);
+                            }
+                            app.save_settings();
+                            *a = RegistrationStep::WaitingForApproval(url);
+                        }
+                        Err(e) => *a = RegistrationStep::Refused(e),
+                    }
                 }
             }
-            RegistrationStep::CheckCertificate(action) => {
-                let settings = app.settings.as_mut().expect("No settings found");
-                let action2 = action.to_owned();
-                log::error!("Checking for certificate and csr");
-                if settings.get_cert().is_none() {
-                    if settings.csr_der.is_none() {
-                        *a = RegistrationStep::GettingUserInput {
+            JobResult::Status(res) => {
+                if let RegistrationStep::CheckingStatus(url) = a {
+                    let url = url.clone();
+                    match res {
+                        Ok(Some(summary)) => {
+                            *a = RegistrationStep::ConfirmCertificate {
+                                url,
+                                summary: Box::new(summary),
+                            };
+                        }
+                        Ok(None) => {
+                            app.note("Still waiting for the operator to approve the request.");
+                            *a = RegistrationStep::WaitingForApproval(url);
+                        }
+                        Err(e) => {
+                            app.note(e);
+                            *a = RegistrationStep::WaitingForApproval(url);
+                        }
+                    }
+                }
+            }
+            JobResult::Ping(res) => match res {
+                Ok(message) => app.note(message),
+                Err(e) => app.note(e),
+            },
+        }
+    }
+
+    // Set by a button handler and applied once the borrow of the state above is over.
+    let mut dismiss = false;
+
+    match a {
+        RegistrationStep::Refused(reason) => {
+            ui.colored_label(
+                error_colour(),
+                egui::RichText::new(reason.clone()).size(crate::DemoApp::font_size()),
+            );
+            ui.label(
+                "Nothing was stored. If you expected to register here, the authority for \
+                 this installation has to be provisioned in the build.",
+            );
+            if ui.button("Dismiss").clicked() {
+                dismiss = true;
+            }
+        }
+        RegistrationStep::GotUrl(host) => {
+            // Nothing to draw for this state; it exists so the host is recorded before the
+            // details are asked for.
+            let host = host.clone();
+            if let Ok(settings) = app.settings.as_mut() {
+                settings.server_url.replace(host.clone());
+            }
+            app.save_settings();
+            *a = RegistrationStep::CheckCertificate(host);
+        }
+        RegistrationStep::GettingUserInput {
+            name,
+            email,
+            phone,
+            url,
+        } => {
+            ui.label("This device is not enrolled yet.");
+            ui.label("Name");
+            ui.text_edit_singleline(name);
+            ui.label("Email");
+            ui.text_edit_singleline(email);
+            ui.label("Phone");
+            ui.text_edit_singleline(phone);
+            let url2 = url.to_string();
+            let name2 = name.to_string();
+            let email2 = email.to_string();
+            let phone2 = phone.to_string();
+            if ui.button("Request certificate").clicked() {
+                // Key generation runs on its own thread so the screen stays responsive.
+                std::thread::spawn(move || generate_csr(url2, name2, email2, phone2));
+                *a = RegistrationStep::CreatingCsr;
+            }
+        }
+        RegistrationStep::CheckCertificate(action) => {
+            let action2 = action.to_owned();
+            let next = match app.settings.as_mut() {
+                Ok(settings) => {
+                    if settings.get_cert().is_some() {
+                        RegistrationStep::AlreadyRegistered
+                    } else if settings.csr_der.is_none() {
+                        RegistrationStep::GettingUserInput {
                             name: String::new(),
                             email: String::new(),
                             phone: String::new(),
                             url: action2,
-                        };
+                        }
                     } else {
-                        *a = RegistrationStep::WaitingForApproval(action.clone());
-                    }
-                } else {
-                    *a = RegistrationStep::AlreadyRegistered;
-                }
-            }
-            RegistrationStep::CreatingCsr => {
-                ui.label("Creating CSR. This will take a while.");
-            }
-            RegistrationStep::SubmitCsr {
-                url,
-                csr,
-                pkey,
-                name,
-                email,
-                phone,
-            } => {
-                ui.label(format!("Need to submit generated csr {csr:x?}"));
-                let settings = app.settings.as_mut().expect("No settings found");
-                settings.cert_keypair.replace(pkey.to_owned());
-                let client = reqwest::blocking::ClientBuilder::new();
-                if let Ok(client) = client
-                    .danger_accept_invalid_hostnames(true)
-                    .use_rustls_tls()
-                    .build()
-                {
-                    let mut form = HashMap::new();
-                    form.insert("csr", csr.to_owned());
-                    form.insert("name", name.to_string());
-                    form.insert("email", email.to_string());
-                    form.insert("phone", phone.to_string());
-                    form.insert("smartcard", "1".to_string());
-                    settings.csr_der.replace(csr.to_owned());
-                    let res = client
-                        .post(format!("https://{}?action=register_android", url))
-                        .form(&form)
-                        .send();
-                    log::error!("The submission result is {:?}", res);
-                    if let Ok(r) = res {
-                        let b = r.bytes().expect("Unable to read response").to_vec();
-                        if let Ok(d) = String::from_utf8(b) {
-                            log::error!("Response is {d}");
-                            let h = url_encoded_data::UrlEncodedData::parse_str(&d);
-                            let serial = h.get("serial");
-                            if let Some(serial) = serial {
-                                if let Some(serial) = serial.first() {
-                                    if let Ok(serial) = decode_hex(serial) {
-                                        log::error!("The serial is {:02x?}", serial);
-                                        settings.cert_serial.replace(serial);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    *a = RegistrationStep::WaitingForApproval(url.clone());
-                }
-                app.save_config().expect("Failed to save config");
-            }
-            RegistrationStep::WaitingForApproval(action) => {
-                let action2 = action.to_owned();
-                let mut save_config = false;
-                let settings = app.settings.as_mut().expect("No settings found");
-                if ui.button("Delete CSR").clicked() {
-                    settings.csr_der.take();
-                    *a = RegistrationStep::CheckCertificate(action2.clone());
-                }
-                if let Some(serial) = &settings.cert_serial {
-                    if ui.button("Check status").clicked() {
-                        let url = format!(
-                            "https://{}?action=register_android&check=1&type=pem&serial={}",
-                            action2,
-                            encode_hex(serial)
-                        );
-                        let client = reqwest::blocking::ClientBuilder::new();
-                        if let Ok(client) = client
-                            .danger_accept_invalid_hostnames(true)
-                            .use_rustls_tls()
-                            .build()
-                        {
-                            let res = client.get(url).send();
-                            log::error!("Check returned {res:?}");
-                            if let Ok(r) = res {
-                                if let Ok(data) = r.bytes() {
-                                    let data = data.to_vec();
-                                    if let Ok(s) = str::from_utf8(&data) {
-                                        log::error!("Status is {s}");
-                                        let cert = s.to_string();
-                                        settings.certificate.replace(cert);
-                                        *a = RegistrationStep::AlreadyRegistered;
-                                        save_config = true;
-                                    }
-                                }
-                            }
-                        }
+                        RegistrationStep::WaitingForApproval(action2)
                     }
                 }
-                ui.label(format!(
-                    "Waiting for approval of login details: cert serial {0:x?}",
-                    settings.cert_serial
-                ));
-                if save_config {
-                    app.save_config().expect("Failed to save config");
+                Err(_) => RegistrationStep::Refused(app_settings_missing()),
+            };
+            *a = next;
+        }
+        RegistrationStep::CreatingCsr => {
+            ui.label("Creating a key pair for this device…");
+        }
+        RegistrationStep::SubmitCsr {
+            url,
+            csr,
+            pkey,
+            name,
+            email,
+            phone,
+        } => {
+            ui.label("Sending the request to the authority…");
+            // The private key is sealed before the request leaves the phone, so a submission
+            // that dies half way through still leaves a usable device, and the key never
+            // reaches the configuration file in the clear.
+            match app.nfc.wrap_device_key(pkey.as_slice()) {
+                Ok(wrapped) => {
+                    let url = url.clone();
+                    let csr = csr.clone();
+                    let name = name.to_string();
+                    let email = email.to_string();
+                    let phone = phone.to_string();
+                    if let Ok(settings) = app.settings.as_mut() {
+                        settings.device_key.replace(wrapped);
+                        // Any key left over from before this one is no longer usable.
+                        settings.cert_keypair.take();
+                        settings.csr_der.replace(csr.clone());
+                    }
+                    app.save_settings();
+                    dispatch(
+                        &app.provisioning,
+                        &app.job_results_send,
+                        Job::SubmitCsr {
+                            url: url.clone(),
+                            csr,
+                            name,
+                            email,
+                            phone,
+                        },
+                    );
+                    *a = RegistrationStep::Submitting(url);
                 }
-            }
-            RegistrationStep::AlreadyRegistered => {
-                ui.label("Currently registered");
+                Err(e) => {
+                    log::error!("unable to protect the new device key: {e}");
+                    *a = RegistrationStep::Refused(format!(
+                        "This device could not protect its new private key ({e}). Nothing was \
+                         sent to the authority."
+                    ));
+                }
             }
         }
-        true
+        RegistrationStep::Submitting(_) => {
+            ui.label("Sending the request to the authority…");
+        }
+        RegistrationStep::WaitingForApproval(action) => {
+            let action2 = action.to_owned();
+            let serial = app
+                .settings
+                .as_ref()
+                .ok()
+                .and_then(|s| s.cert_serial.clone());
+            ui.label("The request has been sent.");
+            match &serial {
+                Some(serial) => ui.label(format!("Serial {}", certificate::colon_hex(serial))),
+                None => ui.label("Serial unknown"),
+            };
+            ui.label("An operator has to approve it before this device gets a certificate.");
+            if ui.button("Check now").clicked() {
+                let url = action2.clone();
+                match (serial, app.device_key_der()) {
+                    (Some(serial), Ok(key_der)) => {
+                        dispatch(
+                            &app.provisioning,
+                            &app.job_results_send,
+                            Job::CheckStatus {
+                                url: url.clone(),
+                                serial,
+                                key_der,
+                            },
+                        );
+                        *a = RegistrationStep::CheckingStatus(url);
+                    }
+                    (_, Err(e)) => {
+                        app.note(format!("Cannot check the request without its key: {e}"));
+                    }
+                    (None, _) => {
+                        app.note("The serial of this device's request was never recorded.");
+                    }
+                }
+            }
+            if ui.button("Start over").clicked() {
+                if let Ok(settings) = app.settings.as_mut() {
+                    settings.csr_der.take();
+                }
+                app.save_settings();
+                *a = RegistrationStep::CheckCertificate(action2);
+            }
+        }
+        RegistrationStep::CheckingStatus(_) => {
+            ui.label("Asking the authority about the request…");
+        }
+        RegistrationStep::ConfirmCertificate { url, summary } => {
+            ui.label(
+                egui::RichText::new("The authority has issued a certificate.")
+                    .size(crate::DemoApp::font_size()),
+            );
+            ui.label(format!("Issued to: {}", summary.subject));
+            ui.label(format!("By: {}", summary.issuer));
+            ui.label(format!("Serial: {}", summary.serial));
+            ui.label(format!(
+                "Valid: {} to {}",
+                summary.not_before, summary.not_after,
+            ));
+            ui.label(format!("Fingerprint: {}", summary.fingerprint));
+            ui.label(
+                "Compare the fingerprint with the one the operator approved. Only install \
+                 this certificate if they match.",
+            );
+            // Decided and copied out before anything reassigns the state, because `url` and
+            // `summary` above borrow from it.
+            let install = ui.button("Install certificate").clicked();
+            let reject = ui.button("Not this certificate").clicked();
+            let pem = summary.pem.clone();
+            if install {
+                if let Ok(settings) = app.settings.as_mut() {
+                    settings.certificate.replace(pem);
+                }
+                app.save_settings();
+                *a = RegistrationStep::AlreadyRegistered;
+            } else if reject {
+                app.note("The certificate was not installed. The request is still pending.");
+                *a = RegistrationStep::WaitingForApproval(url.clone());
+            }
+        }
+        RegistrationStep::AlreadyRegistered => {
+            ui.label("This device is enrolled.");
+            if let Some(certificate) = app
+                .settings
+                .as_ref()
+                .ok()
+                .and_then(|s| s.certificate.clone())
+            {
+                match certificate::summarize(&certificate) {
+                    Ok(s) => {
+                        ui.label(format!("Issued to: {}", s.subject));
+                        ui.label(format!("Valid until: {}", s.not_after));
+                        ui.label(format!("Fingerprint: {}", s.fingerprint));
+                    }
+                    Err(e) => {
+                        ui.colored_label(
+                            error_colour(),
+                            format!("The installed certificate cannot be read: {e}"),
+                        );
+                    }
+                }
+            }
+            if app
+                .settings
+                .as_ref()
+                .ok()
+                .and_then(|s| s.server_url.clone())
+                .is_some()
+            {
+                if ui.button("Check connection").clicked() {
+                    match (
+                        app.settings
+                            .as_ref()
+                            .ok()
+                            .and_then(|s| s.server_url.clone()),
+                        app.identity_pem(),
+                    ) {
+                        (Some(url), Ok(identity_pem)) => {
+                            dispatch(
+                                &app.provisioning,
+                                &app.job_results_send,
+                                Job::Ping { url, identity_pem },
+                            );
+                        }
+                        (None, _) => app.note("No authority is configured on this device."),
+                        (_, Err(e)) => app.note(format!("Cannot prove the connection: {e}")),
+                    }
+                }
+                // Registration is finished, so let the holder back out to the card screen;
+                // without this the flow would keep owning the display for ever.
+                if ui.button("Read a card").clicked() {
+                    dismiss = true;
+                }
+            }
+        }
+    }
+    if dismiss {
+        rd.take();
+    }
+    true
+}
+
+fn app_settings_missing() -> String {
+    "The app could not read its own settings, so it cannot enrol.".to_string()
+}
+
+/// The activity context, for calls the library needs it for.
+fn get_context<'a>() -> Result<jni::objects::JObject<'a>, io::Error> {
+    let mut ac = lock(&Application);
+    let ac: Option<&mut AndroidApp> = ac.as_mut();
+    if let Some(ac) = ac {
+        let context = unsafe {
+            jni::objects::JObject::from_raw(ac.activity_as_ptr() as *mut jni::sys::_jobject)
+        };
+        Ok(context)
     } else {
-        false
+        Err(io::Error::other("Context not created yet"))
     }
 }
 
@@ -301,7 +749,7 @@ pub fn handle_register(app: &mut super::DemoApp, ui: &mut eframe::egui::Ui) -> b
 /// (`From<jni::errors::Error>` cannot be implemented for `std::io::Error`
 /// here because of the orphan rule). Side effect: `jni_last_cleared_ex()`.
 #[inline(always)]
-pub(crate) fn jerr(env: &mut jni::JNIEnv, err: jni::errors::Error) -> std::io::Error {
+pub(crate) fn jerr(env: &mut jni::JNIEnv, err: jni::errors::Error) -> io::Error {
     use ::jni::errors::Error::*;
     if let JavaException = err {
         let err = jni_min_helper::jni_clear_ex(err);
@@ -310,16 +758,16 @@ pub(crate) fn jerr(env: &mut jni::JNIEnv, err: jni::errors::Error) -> std::io::E
             .and_then(|ex| Ok((ex.get_class_name(env)?, ex.get_throwable_msg(env)?)))
             .map(|(cls, msg)| {
                 if cls.contains("SecurityException") {
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+                    io::Error::new(io::ErrorKind::PermissionDenied, msg)
                 } else if cls.contains("IllegalArgumentException") {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
+                    io::Error::new(io::ErrorKind::InvalidInput, msg)
                 } else {
-                    std::io::Error::other(format!("{cls}: {msg}"))
+                    io::Error::other(format!("{cls}: {msg}"))
                 }
             })
-            .unwrap_or(std::io::Error::other(err))
+            .unwrap_or(io::Error::other(err))
     } else {
-        std::io::Error::other(err)
+        io::Error::other(err)
     }
 }
 
@@ -327,7 +775,7 @@ fn get_class<'a, 'b>(
     env: &'a mut jni::JNIEnv<'b>,
     context: jni::objects::JObject,
     name: &str,
-) -> Result<jni::objects::JClass<'b>, std::io::Error> {
+) -> Result<jni::objects::JClass<'b>, io::Error> {
     let context2 = unsafe { jni::objects::JObject::from_raw(context.as_raw()) };
     let activity_class = env.get_object_class(context2).map_err(|e| jerr(env, e))?;
     let get_class_loader_method = env
@@ -392,7 +840,7 @@ impl Java {
     /// Make a new java object using the androidapp object
     pub fn make(app: &AndroidApp) -> Self {
         {
-            let mut ac = Application.lock().unwrap();
+            let mut ac = lock(&Application);
             *ac = Some(app.clone());
         }
         let vm = unsafe {
@@ -413,7 +861,7 @@ fn try_call_object_method<'a, 'b>(
     obj: jni::objects::JObject<'b>,
     method_id: jni::objects::JMethodID,
     args: &[jni::sys::jvalue],
-) -> Result<jni::objects::JObject<'a>, std::io::Error> {
+) -> Result<jni::objects::JObject<'a>, io::Error> {
     // XXX: Wow, it's pretty terrible that any function call that returns an object requires allocating a String for the JavaType...
     let e = match unsafe {
         env.call_method_unchecked(obj, method_id, jni::signature::ReturnType::Object, args)
@@ -421,14 +869,14 @@ fn try_call_object_method<'a, 'b>(
         Err(jni::errors::Error::JavaException) => {
             env.exception_describe().map_err(|e| jerr(env, e))?;
             env.exception_clear().map_err(|e| jerr(env, e))?;
-            Err(std::io::Error::other(anyhow::anyhow!("JNI: Exception")))
+            Err(io::Error::other(anyhow::anyhow!("JNI: Exception")))
         }
-        Err(err) => Err(std::io::Error::other(err)),
+        Err(err) => Err(io::Error::other(err)),
         Ok(ok) => Ok(ok),
     };
     match e? {
         jni::objects::JValueGen::Object(o) => Ok(o),
-        _ => Err(std::io::Error::other(anyhow::anyhow!(
+        _ => Err(io::Error::other(anyhow::anyhow!(
             "JNI: unexpected return type"
         ))),
     }
@@ -447,13 +895,12 @@ impl TapLinx {
 
     /// constructs a new Self with the protected java instance
     fn new(java: Arc<Mutex<Java>>) -> Self {
-        let s = Self { java };
-        s
+        Self { java }
     }
 
     /// Get the taplinx version
-    pub fn get_version(&self) -> Result<String, std::io::Error> {
-        let mut java = self.java.lock().unwrap();
+    pub fn get_version(&self) -> Result<String, io::Error> {
+        let mut java = lock(&self.java);
         java.use_env(|env, context| {
             let session_class = get_class(env, context, "com/nxp/nfclib/NxpNfcLib")?;
             let ver = env
@@ -466,13 +913,28 @@ impl TapLinx {
                 .map_err(|e| jerr(env, e))?;
             let ver = ver.l().map_err(|e| jerr(env, e))?;
             let ver = ver.get_string(env).map_err(|e| jerr(env, e))?;
-            Ok::<String, std::io::Error>(ver)
+            Ok::<String, io::Error>(ver)
         })
     }
 
+    /// Seal a device private key with this install's Android Keystore key.
+    pub fn wrap_device_key(&self, plaintext: &[u8]) -> Result<keystore::Wrapped, io::Error> {
+        let mut java = lock(&self.java);
+        java.use_env(|env, _context| keystore::wrap(env, keystore::DEVICE_KEY_ALIAS, plaintext))
+    }
+
+    /// Recover a device private key sealed by [`Self::wrap_device_key`].
+    pub fn unwrap_device_key(
+        &self,
+        wrapped: &keystore::Wrapped,
+    ) -> Result<Zeroizing<Vec<u8>>, io::Error> {
+        let mut java = lock(&self.java);
+        java.use_env(|env, _context| keystore::unwrap(env, wrapped))
+    }
+
     /// Get the taplinx instance
-    pub fn load_instance(&mut self) -> Result<(), std::io::Error> {
-        let mut java = self.java.lock().unwrap();
+    pub fn load_instance(&mut self) -> Result<(), io::Error> {
+        let mut java = lock(&self.java);
         java.use_env(|env, context| {
             let session_class = get_class(env, context, "com/nxp/nfclib/NxpNfcLib")?;
             let ver = env
@@ -487,24 +949,27 @@ impl TapLinx {
             let ver = env.new_global_ref(&ver).map_err(|e| jerr(env, e))?;
             let i = NxpNfcLib { inner: ver.into() };
             {
-                let mut m = NxpNfcInstance.lock().unwrap();
+                let mut m = lock(&NxpNfcInstance);
                 *m = Some(i);
             }
-            Ok::<(), std::io::Error>(())
+            Ok::<(), io::Error>(())
         })
     }
 
     /// Register the activity
-    pub fn register_activity(&mut self, key: &str, keyo: &str) -> Result<(), std::io::Error> {
-        let mut m = NxpNfcInstance.lock().unwrap();
+    pub fn register_activity(&mut self, key: &str, keyo: &str) -> Result<(), io::Error> {
+        let mut m = lock(&NxpNfcInstance);
         let m: Option<&mut NxpNfcLib> = m.as_mut();
         if let Some(i) = m {
-            let mut java = self.java.lock().unwrap();
+            let mut java = lock(&self.java);
             let r = i.register_activity(&mut java, key, keyo);
-            log::error!("REGISTERED ACTIVITY {:?}", r);
+            match &r {
+                Ok(()) => log::debug!("registered with the nfclib"),
+                Err(e) => log::error!("unable to register with the nfclib: {e}"),
+            }
             r
         } else {
-            Err(std::io::Error::other("NxpNfcLib not created yet"))
+            Err(io::Error::other("NxpNfcLib not created yet"))
         }
     }
 }
@@ -514,6 +979,23 @@ pub struct NxpNfcLib {
     inner: GlobalRef,
 }
 
+/// What it takes to authenticate to one key slot of a card application.
+#[derive(Clone, Debug)]
+pub struct CardCredentials {
+    /// The application to select before authenticating.
+    pub aid: Vec<u8>,
+    /// The authentication scheme the slot uses.
+    pub auth: CardKeyAuth,
+    /// The kind of key the slot holds.
+    pub key_type: CardKeyType,
+    /// Which of the application's key slots to authenticate to. DESFire applications have
+    /// up to fifteen; they are not interchangeable, and the authority picks one when it
+    /// defines the application.
+    pub slot: u8,
+    /// The key itself.
+    pub key: Zeroizing<Vec<u8>>,
+}
+
 #[enum_dispatch::enum_dispatch]
 pub trait CardTrait {
     /// Select the card application
@@ -521,17 +1003,24 @@ pub trait CardTrait {
         &self,
         env: &mut jni::JNIEnv,
         app: Option<&[u8]>,
-    ) -> Result<(), std::io::Error>;
-    /// Authenticate to the entire card, with an optional non-default key
+    ) -> Result<(), io::Error>;
+    /// Authenticate to one key slot of the selected application.
+    ///
+    /// There is no default key. Authenticating with the all-zero factory key - which the
+    /// library applied whenever a caller passed `None` - proves only that nobody has ever
+    /// put a key on the card, and it is indistinguishable to the holder from real
+    /// authentication. A card that refuses the key is a card this app cannot use, and that
+    /// has to be reported rather than worked around.
     fn authenticate(
         &self,
         env: &mut jni::JNIEnv,
-        auth: &str,
-        keytype: &str,
-        key: Option<&[u8]>,
-    ) -> Result<(), std::io::Error>;
+        auth: CardKeyAuth,
+        key_type: CardKeyType,
+        slot: u8,
+        key: &[u8],
+    ) -> Result<(), io::Error>;
     /// List applications
-    fn list_applications(&self, env: &mut jni::JNIEnv) -> Result<Vec<Vec<u8>>, std::io::Error>;
+    fn list_applications(&self, env: &mut jni::JNIEnv) -> Result<Vec<Vec<u8>>, io::Error>;
 }
 
 #[enum_dispatch::enum_dispatch(CardTrait)]
@@ -539,13 +1028,22 @@ pub enum CardInstance {
     DesFireEv1(desfire::Ev1),
 }
 
-#[derive(Debug)]
+/// The card families the shipped NXP library can report.
+///
+/// The names of the variants are the Rust spelling; [`CardType::java_name`] gives the
+/// `com.nxp.nfclib.CardType` constant each one corresponds to, and that mapping is the
+/// whole point of the enum: `getCardType` hands back the Java enum's `name()`, and the
+/// client used to recognise exactly one string (`"DESFireEV1"`), so everything else became
+/// `Unknown` and was rejected as "unhandled card type".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardType {
     DesFireEv1,
     DesFireEv2,
     DesFireEv3,
     DesFireEv3C,
     DesFireLight,
+    ICode3,
+    ICode3Tt,
     ICodeDna,
     ICodeSLI,
     ICodeSLIL,
@@ -555,7 +1053,8 @@ pub enum CardType {
     ICodeSLIXL,
     ICodeSLIXS,
     MifareClassic,
-    MifareClassicV2,
+    MifareClassicEv1,
+    MifareDuox,
     MifareIdentity,
     MifareUltralightAes,
     Ntag203x,
@@ -566,21 +1065,23 @@ pub enum CardType {
     Ntag213f,
     Ntag213TagTamper,
     Ntag215,
-    NTag216,
+    Ntag216,
     Ntag216f,
     Ntag223Dna,
-    Ntag223DnaStatusDefect,
+    Ntag223DnaStatusDetect,
     Ntag224Dna,
-    Ntag224DnaStatusDefect,
+    Ntag224DnaStatusDetect,
     Ntag413Dna,
     Ntag424Dna,
     Ntag424DnaTagTamper,
     Ntag5Boost,
     Ntag5Link,
     Ntag5Switch,
+    NtagI2c1k,
     NtagI2c2k,
     NtagI2cPlus1k,
     NtagI2cPlus2k,
+    NtagXdna,
     PlusEv1Sl0,
     PlusEv1Sl1,
     PlusEv1Sl3,
@@ -594,17 +1095,127 @@ pub enum CardType {
     UltraLightC,
     UltraLightEv1_11,
     UltraLightEv1_21,
-    UltraLigthNano40,
-    UltraLigthNano48,
+    UltraLightNano40,
+    UltraLightNano48,
     Unknown,
 }
 
-impl From<&str> for CardType {
-    fn from(value: &str) -> Self {
-        match value {
-            "DESFireEV1" => Self::DesFireEv1,
-            _ => Self::Unknown,
+/// `(java constant, rust type)` for every `com.nxp.nfclib.CardType` in the shipped library.
+///
+/// Read off `classes.jar` inside `libs/NxpNfcAndroidLib-release-protected.aar` with `javap`,
+/// not from memory. The tests below keep both directions honest.
+const CARD_TYPES: [(&str, CardType); 61] = [
+    ("DESFireEV1", CardType::DesFireEv1),
+    ("DESFireEV2", CardType::DesFireEv2),
+    ("DESFireEV3", CardType::DesFireEv3),
+    ("DESFireEV3C", CardType::DesFireEv3C),
+    ("MifareDUOX", CardType::MifareDuox),
+    ("MIFAREIdentity", CardType::MifareIdentity),
+    ("Ultralight", CardType::UltraLight),
+    ("UltralightC", CardType::UltraLightC),
+    ("UltralightEV1_11", CardType::UltraLightEv1_11),
+    ("UltralightEV1_21", CardType::UltraLightEv1_21),
+    ("NTag203X", CardType::Ntag203x),
+    ("NTag210", CardType::Ntag210),
+    ("NTag210u", CardType::Ntag210u),
+    ("NTag213", CardType::Ntag213),
+    ("NTag212", CardType::Ntag212),
+    ("NTag215", CardType::Ntag215),
+    ("NTag216", CardType::Ntag216),
+    ("NTag213F", CardType::Ntag213f),
+    ("NTag216F", CardType::Ntag216f),
+    ("NTagI2C1K", CardType::NtagI2c1k),
+    ("NTagI2C2K", CardType::NtagI2c2k),
+    ("NTagI2CPlus1K", CardType::NtagI2cPlus1k),
+    ("NTagI2CPlus2K", CardType::NtagI2cPlus2k),
+    ("NTag413DNA", CardType::Ntag413Dna),
+    ("NTagXDNA", CardType::NtagXdna),
+    ("NTag213TagTamper", CardType::Ntag213TagTamper),
+    ("UnknownCard", CardType::Unknown),
+    ("MIFAREClassic", CardType::MifareClassic),
+    ("MIFAREClassicEV1", CardType::MifareClassicEv1),
+    ("ICodeSLI", CardType::ICodeSLI),
+    ("ICodeSLIL", CardType::ICodeSLIL),
+    ("ICodeSLIS", CardType::ICodeSLIS),
+    ("ICodeSLIX", CardType::ICodeSLIX),
+    ("ICodeSLIX2", CardType::ICodeSLIX2),
+    ("ICode3", CardType::ICode3),
+    ("ICode3TT", CardType::ICode3Tt),
+    ("ICodeSLIXL", CardType::ICodeSLIXL),
+    ("ICodeSLIXS", CardType::ICodeSLIXS),
+    ("ICodeDNA", CardType::ICodeDna),
+    ("NTAG5Boost", CardType::Ntag5Boost),
+    ("NTAG5Link", CardType::Ntag5Link),
+    ("NTAG5Switch", CardType::Ntag5Switch),
+    ("PlusSL3", CardType::PlusSl3),
+    ("PlusSL0", CardType::PlusSl0),
+    ("PlusSL1", CardType::PlusSl1),
+    ("PlusEV1SL3", CardType::PlusEv1Sl3),
+    ("PlusEV1SL0", CardType::PlusEv1Sl0),
+    ("PlusEV1SL1", CardType::PlusEv1Sl1),
+    ("PlusEV2SL3", CardType::PlusEv2Sl3),
+    ("PlusEV2SL0", CardType::PlusEv2Sl0),
+    ("PlusEV2SL1", CardType::PlusEv2Sl1),
+    ("UltralightNano_40", CardType::UltraLightNano40),
+    ("UltralightNano_48", CardType::UltraLightNano48),
+    ("DESFireLight", CardType::DesFireLight),
+    ("NTAG424DNA", CardType::Ntag424Dna),
+    ("NTAG424DNATagTamper", CardType::Ntag424DnaTagTamper),
+    ("NTAG223DNA", CardType::Ntag223Dna),
+    ("NTAG223DNAStatusDetect", CardType::Ntag223DnaStatusDetect),
+    ("NTAG224DNA", CardType::Ntag224Dna),
+    ("NTAG224DNAStatusDetect", CardType::Ntag224DnaStatusDetect),
+    ("MIFAREUltralightAES", CardType::MifareUltralightAes),
+];
+
+impl CardType {
+    /// The `com.nxp.nfclib.CardType` constant this variant is.
+    pub fn java_name(&self) -> Option<&'static str> {
+        CARD_TYPES.iter().find(|(_, t)| t == self).map(|(n, _)| *n)
+    }
+
+    /// The DESFire families whose interfaces extend `IDESFireEV1`, and so can be driven by
+    /// [`desfire::Ev1`].
+    ///
+    /// `DESFireLight` and the NTAG DNA parts are deliberately not here: `IDESFireLight` and
+    /// `INTAG424DNA` do not extend `IDESFireEV1`, so the application and key methods used
+    /// below are not on their interfaces and would fail in the Java layer. Talking to those
+    /// needs wrappers of their own.
+    fn desfire_interface(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            CardType::DesFireEv1 => Some((
+                "getDESFire",
+                "(Lcom/nxp/nfclib/CustomModules;)Lcom/nxp/nfclib/desfire/IDESFireEV1;",
+            )),
+            CardType::DesFireEv2 => Some((
+                "getDESFireEV2",
+                "(Lcom/nxp/nfclib/CustomModules;)Lcom/nxp/nfclib/desfire/IDESFireEV2;",
+            )),
+            CardType::DesFireEv3 => Some((
+                "getDESFireEV3",
+                "(Lcom/nxp/nfclib/CustomModules;)Lcom/nxp/nfclib/desfire/IDESFireEV3;",
+            )),
+            CardType::DesFireEv3C => Some((
+                "getDESFireEV3C",
+                "(Lcom/nxp/nfclib/CustomModules;)Lcom/nxp/nfclib/desfire/IDESFireEV3C;",
+            )),
+            _ => None,
         }
+    }
+}
+
+impl From<&str> for CardType {
+    /// Map a `com.nxp.nfclib.CardType` constant name.
+    ///
+    /// Exact match: the Java names differ from the Rust ones in case and spelling
+    /// (`MIFAREClassic`, `NTag213F`, `PlusEV1SL0`), and matching them case insensitively
+    /// would quietly conflate families with different key schemes.
+    fn from(value: &str) -> Self {
+        CARD_TYPES
+            .iter()
+            .find(|(name, _)| *name == value)
+            .map(|(_, t)| *t)
+            .unwrap_or(CardType::Unknown)
     }
 }
 
@@ -613,17 +1224,17 @@ impl CardType {
         &self,
         env: &mut jni::JNIEnv,
         lib: &mut NxpNfcLib,
-    ) -> Result<CardInstance, std::io::Error> {
-        match self {
-            Self::DesFireEv1 => {
+    ) -> Result<CardInstance, io::Error> {
+        match self.desfire_interface() {
+            Some((method, signature)) => {
                 let cm = lib.get_custom_modules(env)?;
                 let factory = DesfireFactory::get_instance(env)?;
-                let ev1 = factory.get_desfire_ev1(env, cm)?;
-                Ok(ev1.into())
+                let card = factory.get_desfire(env, cm, method, signature)?;
+                Ok(card.into())
             }
-            _ => Err(std::io::Error::other(format!(
-                "Unhandled card type {:?}",
-                self
+            None => Err(io::Error::other(format!(
+                "{} is not supported by this application yet",
+                self.java_name().unwrap_or("an unknown card")
             ))),
         }
     }
@@ -638,11 +1249,11 @@ impl NxpNfcLib {
         java: &mut Java,
         key: &str,
         keyo: &str,
-    ) -> Result<(), std::io::Error> {
+    ) -> Result<(), io::Error> {
         java.use_env(|env, context| {
             let context2 = unsafe { jni::objects::JObject::from_raw(context.as_raw()) };
-            let arg = key.new_jobject(env).map_err(|e| jerr(env, e)).unwrap();
-            let arg2 = keyo.new_jobject(env).map_err(|e| jerr(env, e)).unwrap();
+            let arg = key.new_jobject(env).map_err(|e| jerr(env, e))?;
+            let arg2 = keyo.new_jobject(env).map_err(|e| jerr(env, e))?;
             env.call_method(
                 self.inner.as_obj(),
                 "registerActivity",
@@ -655,10 +1266,7 @@ impl NxpNfcLib {
     }
 
     /// Get custom modules
-    pub fn get_custom_modules<'a>(
-        &self,
-        env: &'a mut jni::JNIEnv,
-    ) -> Result<GlobalRef, std::io::Error> {
+    pub fn get_custom_modules<'a>(&self, env: &'a mut jni::JNIEnv) -> Result<GlobalRef, io::Error> {
         let ver = env
             .call_method(
                 self.inner.as_obj(),
@@ -676,8 +1284,8 @@ impl NxpNfcLib {
         &mut self,
         env: &mut jni::JNIEnv,
         tag: jni::objects::JObject,
-    ) -> Result<CardType, std::io::Error> {
-        let context = get_context()?;
+    ) -> Result<CardType, io::Error> {
+        let _context = get_context()?;
         let ct = env
             .call_method(
                 self.inner.as_obj(),
@@ -692,15 +1300,16 @@ impl NxpNfcLib {
             .map_err(|e| jerr(env, e))?;
         let ver = ver.l().map_err(|e| jerr(env, e))?;
         let ver = ver.get_string(env).map_err(|e| jerr(env, e))?;
-        log::error!("Card enum is {}", ver);
-        Ok(ver.as_str().into())
+        let card_type: CardType = ver.as_str().into();
+        log::debug!("detected card type {:?}", card_type);
+        Ok(card_type)
     }
 
     pub fn get_card_type(
         &mut self,
         env: &mut jni::JNIEnv,
         intent: jni::objects::JObject,
-    ) -> Result<CardType, std::io::Error> {
+    ) -> Result<CardType, io::Error> {
         let ct = env
             .call_method(
                 self.inner.as_obj(),
@@ -715,8 +1324,9 @@ impl NxpNfcLib {
             .map_err(|e| jerr(env, e))?;
         let ver = ver.l().map_err(|e| jerr(env, e))?;
         let ver = ver.get_string(env).map_err(|e| jerr(env, e))?;
-        log::error!("Card enum is {}", ver);
-        Ok(ver.as_str().into())
+        let card_type: CardType = ver.as_str().into();
+        log::debug!("detected card type {:?}", card_type);
+        Ok(card_type)
     }
 }
 
@@ -725,7 +1335,7 @@ pub struct DesfireFactory {
 }
 
 impl DesfireFactory {
-    pub fn get_instance(env: &mut jni::JNIEnv) -> Result<Self, std::io::Error> {
+    pub fn get_instance(env: &mut jni::JNIEnv) -> Result<Self, io::Error> {
         let context = get_context()?;
         let class = get_class(env, context, "com/nxp/nfclib/desfire/DESFireFactory")?;
         let ver = env
@@ -741,22 +1351,90 @@ impl DesfireFactory {
         Ok(Self { inner: ver })
     }
 
-    pub fn get_desfire_ev1(
+    /// Ask the factory for one of the DESFire families.
+    ///
+    /// The EV1, EV2, EV3 and EV3C interfaces all derive from `IDESFireEV1`, so the same
+    /// wrapper drives them; only the factory method and its return descriptor differ.
+    pub fn get_desfire(
         &self,
         env: &mut jni::JNIEnv,
         cm: GlobalRef,
-    ) -> Result<desfire::Ev1, std::io::Error> {
+        method: &str,
+        signature: &str,
+    ) -> Result<desfire::Ev1, io::Error> {
         let ver = env
-            .call_method(
-                self.inner.as_obj(),
-                "getDESFire",
-                "(Lcom/nxp/nfclib/CustomModules;)Lcom/nxp/nfclib/desfire/IDESFireEV1;",
-                &[(&cm).into()],
-            )
+            .call_method(self.inner.as_obj(), method, signature, &[(&cm).into()])
             .get_object(env)
             .map_err(|e| jerr(env, e))?;
         Ok(desfire::Ev1::new(
             env.new_global_ref(&ver).map_err(|e| jerr(env, e))?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The client must know every name the shipped library can hand back. A family that
+    /// falls through to `Unknown` reads to the holder as "unsupported card".
+    #[test]
+    fn every_library_name_maps_to_a_type() {
+        assert_eq!(CARD_TYPES.len(), 61);
+        for (name, expected) in CARD_TYPES {
+            let got: CardType = name.into();
+            assert_eq!(got, expected, "{name} mapped wrong");
+        }
+        assert_eq!(CardType::from("not a card"), CardType::Unknown);
+        assert_eq!(CardType::from("desfireEV1"), CardType::Unknown);
+    }
+
+    #[test]
+    fn the_mapping_round_trips() {
+        for (name, card) in CARD_TYPES {
+            assert_eq!(card.java_name(), Some(name), "{name} has no reverse");
+        }
+    }
+
+    #[test]
+    fn only_the_desfire_families_use_the_ev1_interface() {
+        for card in [
+            CardType::DesFireEv1,
+            CardType::DesFireEv2,
+            CardType::DesFireEv3,
+            CardType::DesFireEv3C,
+        ] {
+            assert!(
+                card.desfire_interface().is_some(),
+                "{card:?} cannot be read"
+            );
+        }
+        // Verified against classes.jar: these do not extend IDESFireEV1.
+        for card in [
+            CardType::DesFireLight,
+            CardType::Ntag424Dna,
+            CardType::MifareClassic,
+            CardType::Unknown,
+        ] {
+            assert!(card.desfire_interface().is_none(), "{card:?} claims EV1");
+        }
+    }
+
+    /// The serial comes from a response body. It used to be sliced two characters at a
+    /// time, which panicked on odd input.
+    #[test]
+    fn decode_hex_survives_server_input() {
+        assert_eq!(decode_hex("00ff10").unwrap(), vec![0x00, 0xff, 0x10]);
+        assert_eq!(decode_hex("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_hex("abc"), Err(HexError::OddLength));
+        assert_eq!(decode_hex("gg"), Err(HexError::Invalid('g')));
+        assert_eq!(decode_hex("a€"), Err(HexError::Invalid('â')));
+        assert_eq!(decode_hex("a\n"), Err(HexError::Invalid('\n')));
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        let bytes = [0u8, 1, 127, 128, 255];
+        assert_eq!(decode_hex(&encode_hex(&bytes)).unwrap(), bytes.to_vec());
     }
 }
